@@ -653,7 +653,7 @@ impl Console {
                 .cloned();
             let line = block_request_line(&text, block.as_ref());
             if block != this.active_block || text.len() != this.active_len {
-                this.paint.set_active(block.clone(), cx);
+                this.paint.set_active(block.clone(), &text, cx);
                 this.active_block = block;
                 this.active_len = text.len();
             }
@@ -3715,13 +3715,22 @@ impl Render for Console {
                                                     .test_support()
                                                     .p_2()
                                                     .child(
-                                                        Editor::new(&self.editor)
-                                                            .bordered(false)
-                                                            .h_full()
-                                                            .context_menu(editor_menu(
-                                                                self.editor.clone(),
-                                                                true,
-                                                            )),
+                                                        // The overlay is a sibling after the
+                                                        // editor, so it paints over this frame's
+                                                        // layout, not the last one's.
+                                                        div()
+                                                            .relative()
+                                                            .size_full()
+                                                            .child(
+                                                                Editor::new(&self.editor)
+                                                                    .bordered(false)
+                                                                    .h_full()
+                                                                    .context_menu(editor_menu(
+                                                                        self.editor.clone(),
+                                                                        true,
+                                                                    )),
+                                                            )
+                                                            .child(self.paint.frame_overlay()),
                                                     );
                                                 let content = if response {
                                                     self.render_response(cx, show_body)

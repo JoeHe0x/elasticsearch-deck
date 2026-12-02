@@ -6,16 +6,16 @@ use std::ops::Range;
 
 use es_dsl_core::{Token, json_tokens, tokens};
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::input::{
-    EditorState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, TextDecoration,
-    TextDecorationCollection,
-};
-use gpui_kit::{App, Entity, FontWeight, HighlightStyle, Hsla, rgb};
+use gpui_kit::component::input::{EditorState, TextDecoration, TextDecorationCollection};
+use gpui_kit::{App, Entity, FontWeight, HighlightStyle, Hsla, IntoElement, rgb};
+
+use crate::active_frame::{self, Lines};
 
 pub struct Paint {
     colors: TextDecorationCollection,
-    /// A tint behind the request the cursor is in.
-    active: RangeDecorationCollection,
+    editor: Entity<EditorState>,
+    /// The lines of the request the cursor is in, for [`crate::active_frame::overlay`].
+    frame: Lines,
     /// A response body: plain JSON, with no request lines.
     json_only: bool,
     /// Keys the user chose, from the last schema-aware pass; they lag edits until the next one.
@@ -76,8 +76,14 @@ impl Paint {
             json_only,
             custom: RefCell::default(),
             colors: state.create_decorations_collection(Vec::new(), cx),
-            active: state.create_range_decorations_collection(Vec::new(), cx),
+            editor: editor.clone(),
+            frame: Lines::default(),
         })
+    }
+
+    /// The outline over the editor; place it in a `relative` container with the editor.
+    pub fn frame_overlay(&self) -> impl IntoElement + use<> {
+        active_frame::overlay(self.editor.clone(), self.frame.clone())
     }
 
     /// Records the schema's classes of keys and repaints.
@@ -109,18 +115,15 @@ impl Paint {
         self.colors.set(colors, cx);
     }
 
-    /// Tints `block`, or clears the tint. Callers skip unchanged ranges: setting notifies the editor.
-    /// A frame would follow each line's own width and step along the request's ragged right edge,
-    /// so the request is filled instead; the purple is light enough to sit behind the text colors.
-    pub fn set_active(&self, block: Option<Range<usize>>, cx: &mut App) {
-        let alpha = if cx.theme().is_dark() { 0.18 } else { 0.10 };
-        let color = Hsla::from(rgb(0x8B5CF6)).opacity(alpha);
-        let tint = block.map(|r| {
-            RangeDecoration::new(r)
-                .with_style(RangeDecorationStyle::Fill)
-                .with_color(color)
-        });
-        self.active.set(tint.into_iter().collect(), cx);
+    /// Marks `block` (a byte range of `text`) as the request the caret is in, or clears it. Callers
+    /// skip unchanged blocks: this notifies the editor so the outline repaints.
+    ///
+    /// The outline is a hairline, not a fill: a fill, saturated or not, became the loudest thing in
+    /// the editor and muddied the syntax colors over it. See [`crate::active_frame`] for why it is
+    /// painted over the editor instead of using the kit's range frame.
+    pub fn set_active(&self, block: Option<Range<usize>>, text: &str, cx: &mut App) {
+        *self.frame.borrow_mut() = block.map(|b| active_frame::line_ranges(text, b));
+        self.editor.update(cx, |_, cx| cx.notify());
     }
 }
 

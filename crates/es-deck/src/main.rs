@@ -1,6 +1,7 @@
 // Release builds on Windows are GUI programs; without this, Windows opens a console window behind the app.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod active_frame;
 mod appearance;
 mod assets;
 mod completion;
