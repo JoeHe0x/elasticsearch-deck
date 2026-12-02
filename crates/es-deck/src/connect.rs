@@ -13,6 +13,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::live_region::LiveRegion;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
@@ -34,6 +36,10 @@ pub struct Connected {
 
 impl EventEmitter<Connected> for ConnectPanel {}
 
+/// The notification id of a connection-form failure. One per window: a later failure replaces
+/// the last toast instead of stacking another.
+struct ConnectFailure;
+
 const AUTH: [(AuthKind, &str); 4] = [
     (AuthKind::None, "None"),
     (AuthKind::Basic, "Basic"),
@@ -51,11 +57,14 @@ pub struct ConnectPanel {
     timeout: Entity<InputState>,
     insecure: bool,
     auth: AuthKind,
-    /// The last failure, shown next to the actions; cleared by the next attempt.
-    failure: Option<SharedString>,
+    /// A connections file that could not be read, shown with the form; action failures are
+    /// reported as toasts.
+    load_warning: Option<SharedString>,
+    /// The last action failure, for the live region only: toasts do not reach the a11y tree.
+    announcement: Option<SharedString>,
     /// The saved connection the form was filled from; Save renames it instead of adding a new one.
     editing: Option<String>,
-    /// The last success of Test or Save, shown where the failure would be.
+    /// The last success of Test or Save, shown with the actions.
     notice: Option<SharedString>,
     busy: bool,
     saved: Vec<Connection>,
@@ -81,7 +90,8 @@ impl ConnectPanel {
             timeout: input("30", window, cx),
             insecure: false,
             auth: AuthKind::None,
-            failure: None,
+            load_warning: None,
+            announcement: None,
             notice: None,
             editing: None,
             busy: false,
@@ -92,7 +102,7 @@ impl ConnectPanel {
             Some(first) => panel.fill(&first, window, cx),
             None => panel.fill(&blank(), window, cx),
         }
-        panel.failure = unreadable;
+        panel.load_warning = unreadable;
         panel
     }
 
@@ -112,7 +122,7 @@ impl ConnectPanel {
             String::new()
         };
         set(&self.timeout, &secs, window, cx);
-        (self.auth, self.insecure, self.failure) = (c.auth, c.insecure, None);
+        (self.auth, self.insecure, self.load_warning) = (c.auth, c.insecure, None);
         self.editing = self
             .saved
             .iter()
@@ -131,7 +141,7 @@ impl ConnectPanel {
         let name = format!("{} copy", self.name(cx));
         self.name.update(cx, |s, cx| s.set_value(name, window, cx));
         self.secret.update(cx, |s, cx| s.set_value("", window, cx));
-        (self.failure, self.editing) = (None, None);
+        (self.load_warning, self.editing) = (None, None);
         cx.notify();
     }
 
@@ -188,11 +198,32 @@ impl ConnectPanel {
         self.start(conn, typed, false, window, cx);
     }
 
+    /// Reports a form action's failure as a toast. `announcement` keeps it for the live region:
+    /// the toast itself is not in the accessibility tree.
+    fn report_failure(
+        &mut self,
+        window: &mut Window,
+        title: &'static str,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let message = message.into();
+        self.announcement = Some(format!("{title}. {message}").into());
+        // One connection-form failure at a time: a later one replaces the last toast.
+        window.push_notification(
+            Notification::error(message)
+                .title(title)
+                .id::<ConnectFailure>(),
+            cx,
+        );
+        cx.notify();
+    }
+
     /// Checks that the cluster answers with the form's settings; nothing is saved or switched.
     fn test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (conn, typed) = self.read_form(cx);
         self.busy = true;
-        (self.failure, self.notice) = (None, None);
+        (self.load_warning, self.announcement, self.notice) = (None, None, None);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             // The keychain may block on the platform service, so it stays off the UI thread.
@@ -203,7 +234,7 @@ impl ConnectPanel {
                 Ok(client) => client.version().await.map_err(|e| e.to_string()),
                 Err(e) => Err(e),
             };
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match outcome {
                     Ok(v) => {
@@ -212,7 +243,7 @@ impl ConnectPanel {
                                 .into(),
                         )
                     }
-                    Err(e) => this.failure = Some(format!("Could not connect. {e}").into()),
+                    Err(e) => this.report_failure(window, "Could not connect", e, cx),
                 }
                 cx.notify();
             })
@@ -224,10 +255,9 @@ impl ConnectPanel {
     /// Writes the form to the saved list and the keychain without connecting.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (conn, typed) = self.read_form(cx);
-        (self.failure, self.notice) = (None, None);
+        (self.load_warning, self.announcement, self.notice) = (None, None, None);
         if conn.name.is_empty() {
-            self.failure = Some("Name is required.".into());
-            cx.notify();
+            self.report_failure(window, "Could not save", "A name is required.", cx);
             return;
         }
         let path = self.path.clone();
@@ -238,7 +268,7 @@ impl ConnectPanel {
             let done = cx
                 .background_spawn(async move { persist(&path, &conn, &typed, old.as_deref()) })
                 .await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match done {
                     Ok(saved) => {
@@ -246,7 +276,7 @@ impl ConnectPanel {
                         this.editing = Some(name);
                         this.notice = Some("Saved.".into());
                     }
-                    Err(e) => this.failure = Some(format!("Could not save. {e}").into()),
+                    Err(e) => this.report_failure(window, "Could not save", e.to_string(), cx),
                 }
                 cx.notify();
             })
@@ -255,8 +285,8 @@ impl ConnectPanel {
         .detach();
     }
 
-    /// Connects in the background. `quiet` means no dialog is open, so a failure is pushed as a
-    /// notification instead of shown in the form.
+    /// Connects in the background. `quiet` means no dialog is open, so success must not try to
+    /// close one; a failure is reported as a notification either way.
     fn start(
         &mut self,
         conn: Connection,
@@ -267,7 +297,7 @@ impl ConnectPanel {
     ) {
         let path = self.path.clone();
         self.busy = true;
-        (self.failure, self.notice) = (None, None);
+        (self.load_warning, self.announcement, self.notice) = (None, None, None);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             // The keychain may block on the platform service, so it stays off the UI thread.
@@ -308,10 +338,7 @@ impl ConnectPanel {
                             window.close_dialog(cx);
                         }
                     }
-                    Err(e) if quiet => {
-                        window.push_notification(format!("Could not connect. {e}"), cx)
-                    }
-                    Err(e) => this.failure = Some(format!("Could not connect. {e}").into()),
+                    Err(e) => this.report_failure(window, "Could not connect", e, cx),
                 }
                 cx.notify();
             })
@@ -339,7 +366,7 @@ impl ConnectPanel {
     }
 
     /// Removes the connection, then shows the next saved one (or a blank form) so the dialog visibly
-    /// changes; a failure is also pushed as a notification, since the form's own message is easy to miss.
+    /// changes; a failure is reported as a notification rather than in the form.
     fn delete(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.path.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -353,11 +380,7 @@ impl ConnectPanel {
                         this.fill(&next, window, cx);
                         window.push_notification(format!("Deleted connection {name}."), cx);
                     }
-                    Err(e) => {
-                        let msg = format!("Could not delete. {e}");
-                        window.push_notification(msg.clone(), cx);
-                        this.failure = Some(msg.into());
-                    }
+                    Err(e) => this.report_failure(window, "Could not delete", e.to_string(), cx),
                 }
                 cx.notify();
             })
@@ -560,11 +583,11 @@ impl ConnectPanel {
             }))
     }
 
-    /// The result of the last Test, Save or Connect, on its own line so a long error never squeezes
-    /// the buttons. A failure and a notice never coexist: every attempt clears both first.
+    /// A connections file that could not be read, or the last Test/Save success, on its own line so
+    /// it never squeezes the buttons. Action failures are toasts instead.
     fn render_status(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let (icon, color, text) = match (&self.failure, &self.notice) {
-            (Some(failure), _) => (IconName::TriangleAlert, cx.theme().danger, failure),
+        let (icon, color, text) = match (&self.load_warning, &self.notice) {
+            (Some(warning), _) => (IconName::TriangleAlert, cx.theme().danger, warning),
             (None, Some(notice)) => (IconName::CircleCheck, cx.theme().success, notice),
             (None, None) => return None,
         };
@@ -752,6 +775,18 @@ impl Render for ConnectPanel {
                     .child(self.render_form(cx)),
             )
             .child(self.render_actions(cx))
+            // Toasts do not reach the accessibility tree; this carries the last action failure to
+            // it as a change of text without drawing anything.
+            .child(
+                LiveRegion::new(
+                    "connect-announcement",
+                    self.announcement.clone().unwrap_or_default(),
+                )
+                .absolute()
+                .size_0()
+                .overflow_hidden()
+                .assertive(),
+            )
     }
 }
 

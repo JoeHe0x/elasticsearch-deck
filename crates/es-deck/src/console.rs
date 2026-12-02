@@ -438,6 +438,10 @@ fn status_region(run: &Run, notice: Option<&SharedString>) -> LiveRegion {
 /// The notification id of a request that was stopped before it ran; see [`Console::fail`].
 struct FailureNote;
 
+/// The notification id of a send that failed with no response. One per window: a later failure
+/// replaces the last toast instead of stacking another.
+struct SendFailure;
+
 fn tree_item(node: &es_client::Node, open: bool) -> TreeItem {
     TreeItem::new(node.path.clone(), node.label.clone())
         .expanded(open)
@@ -1080,9 +1084,12 @@ impl Console {
         self.remember(&req, cx);
         self.run = Run::Sending;
         self.notice = None;
+        // A new send replaces the failure it may be repeating.
+        window.remove_notification::<SendFailure>(cx);
         // A new answer should be visible even when the last one was folded away.
         self.result_layout = ResultLayout::Split;
         let started = Instant::now();
+        let base = http.base_url().to_string();
         let call = http.send(req);
         self.sending = Some(cx.spawn_in(window, async move |this, cx| {
             let result = call.await;
@@ -1144,7 +1151,21 @@ impl Console {
                             found,
                         };
                     }
-                    Err(e) => this.run = Run::Failed(format!("Request failed. {e}").into()),
+                    Err(e) => {
+                        // The bar keeps a short status; the reason, including the cluster when the
+                        // request never reached it, is reported as a toast like the Data Browser's.
+                        let message = match e {
+                            es_client::Error::Cancelled => "The request was cancelled.".to_string(),
+                            e => format!("Could not reach {base}: {}", e.reason()),
+                        };
+                        this.run = Run::Failed(message.clone().into());
+                        window.push_notification(
+                            Notification::error(message)
+                                .title("Request failed")
+                                .id::<SendFailure>(),
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -1320,9 +1341,8 @@ impl Console {
                 .background_spawn(async move { std::fs::write(&path, body) })
                 .await;
             if let Err(e) = written {
-                let _ = this.update(cx, |this, cx| {
-                    this.run = Run::Failed(format!("Could not save the response. {e}").into());
-                    cx.notify();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.fail(window, "Could not save the response", e.to_string(), cx);
                 });
             }
         })
@@ -1356,16 +1376,17 @@ impl Console {
         cx.notify();
     }
 
-    /// Reports a request that was stopped before it ran. This is a toast rather than a run state:
-    /// the status bar tracks requests, and the last response should stay in the panel while the
-    /// user fixes the line the toast points at.
+    /// Reports a failure that is not a run outcome (a request stopped before it ran, or a response
+    /// that could not be written) as a toast. The status bar tracks requests, and the last response
+    /// should stay in the panel while the user fixes what the toast points at.
     fn fail(
         &mut self,
         window: &mut Window,
         title: &'static str,
-        message: &'static str,
+        message: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
+        let message = message.into();
         // Platforms announce a change of text, so the same failure twice in a row is heard once.
         self.notice = Some(format!("{title}. {message}").into());
         // One toast per kind of failure: pressing send again replaces the toast it already shows
@@ -2982,16 +3003,8 @@ impl Console {
                     .child("Sending")
                     .into_any_element(),
             ),
-            Run::Failed(why) => Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(danger)
-                    .child(Icon::new(IconName::CircleX).xsmall().text_color(danger))
-                    .child(why.clone())
-                    .into_any_element(),
-            ),
+            // A failed send is reported by its toast; the bar does not repeat it.
+            Run::Failed(_) => None,
             Run::Done {
                 status,
                 took,

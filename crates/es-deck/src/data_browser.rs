@@ -16,16 +16,22 @@ use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, TextDecoration, TextDecorationCollection,
 };
 use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::table::{ColumnSort, TableEvent, TableState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Task, Window, div, px,
+    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Task, Window, div, px,
 };
 
 use crate::completion::{FieldCompletion, highlight_subsequence};
 use crate::hits_table::{self, HitsTable};
 use crate::paint::Paint;
+
+/// The notification id of a failed page load. One per browser, so a retry replaces the last toast
+/// instead of stacking another.
+struct LoadFailure;
 
 /// The choices of the page-size button, which cycles through them.
 const SIZES: [u64; 4] = [25, 50, 100, 200];
@@ -90,6 +96,15 @@ fn paint_filter(colors: &TextDecorationCollection, text: &str, cx: &mut gpui_kit
         TextDecoration::new(range, style)
     });
     colors.set(spans.collect(), cx);
+}
+
+/// Why a page did not load when the request never produced a response: the cluster address, which
+/// transport errors drop, and the cause hidden under reqwest's top-level "error sending request".
+fn transport_failure(base: &str, e: &es_client::Error) -> String {
+    match e {
+        es_client::Error::Cancelled => "The request was cancelled.".to_string(),
+        e => format!("Could not reach {base}: {}", e.reason()),
+    }
 }
 
 impl DataBrowser {
@@ -215,8 +230,25 @@ impl DataBrowser {
         }
     }
 
+    /// Records a failed page load and reports it as a toast rather than filling the table: the
+    /// failure needs no decision. A page already on screen stays, so a failed refresh does not
+    /// throw it away.
+    fn fail(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.state = State::Failed(message.clone().into());
+        window.push_notification(
+            Notification::error(message)
+                .title("Could not load documents")
+                // One toast per browser: retrying replaces the failure it repeats instead of
+                // stacking another copy.
+                .id1::<LoadFailure>(self.target.clone()),
+            cx,
+        );
+    }
+
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let call = self.client.send(self.current().request());
+        // Transport errors drop the URL, so the cluster is named from here.
+        let base = self.client.base_url().to_string();
         let started = Instant::now();
         self.state = State::Loading;
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
@@ -235,6 +267,8 @@ impl DataBrowser {
                 this.load = None;
                 match (result, parsed) {
                     (Ok(r), Some(hits)) if r.status < 300 => {
+                        // A successful page makes the failure it replaces stale.
+                        window.remove_notification1::<LoadFailure>(this.target.clone(), cx);
                         this.total = hits
                             .total
                             .as_deref()
@@ -253,11 +287,9 @@ impl DataBrowser {
                     (Ok(r), _) => {
                         let reason = browse::error_reason(&r.body)
                             .unwrap_or_else(|| r.body.chars().take(300).collect());
-                        this.state = State::Failed(format!("{}: {reason}", r.status).into());
+                        this.fail(format!("{}: {reason}", r.status), window, cx);
                     }
-                    (Err(e), _) => {
-                        this.state = State::Failed(format!("Request failed. {e}").into())
-                    }
+                    (Err(e), _) => this.fail(transport_failure(&base, &e), window, cx),
                 }
                 cx.notify();
             });
@@ -376,7 +408,7 @@ fn column_sort(order: Order) -> ColumnSort {
 impl Render for DataBrowser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let muted = theme.muted_foreground;
         let toolbar = div()
             .flex()
             .items_center()
@@ -430,10 +462,12 @@ impl Render for DataBrowser {
                     .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
             );
         let body = match (&self.state, &self.table) {
-            (State::Failed(message), _) => div()
-                .p_2()
-                .text_color(danger)
-                .child(message.clone())
+            // The toast reports the failure; the table area stays empty instead of repeating it.
+            // The alert node carries the reason to assistive technology, invisibly.
+            (State::Failed(message), None) => div()
+                .id("browse-failed")
+                .role(Role::Alert)
+                .aria_label(message.clone())
                 .into_any_element(),
             (State::Ready { rows: 0, .. }, _) => div()
                 .p_2()
@@ -739,6 +773,35 @@ mod tests {
         settle(cx);
         cx.update(|cx| match &browser.read(cx).state {
             State::Failed(m) => assert_eq!(m.as_ref(), "400: Failed to parse query [a:]"),
+            _ => panic!("expected a failure"),
+        });
+    }
+
+    /// A cluster that is down is named, with the cause, instead of a bare transport error.
+    #[gpui_kit::test]
+    fn an_unreachable_cluster_is_named_with_the_cause(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Bind and drop a port, so nothing listens there when the request goes out.
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let url = format!("http://127.0.0.1:{port}");
+        let client = Arc::new(Client::new(es_client::Config::new(url.clone())).unwrap());
+        let (_, browser) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, window, cx))
+                })
+            })
+            .unwrap();
+        settle(cx);
+        cx.update(|cx| match &browser.read(cx).state {
+            State::Failed(m) => {
+                assert!(m.starts_with(&format!("Could not reach {url}: ")), "{m}");
+                // The useful cause, not reqwest's phase name.
+                assert!(!m.contains("error sending request"), "{m}");
+            }
             _ => panic!("expected a failure"),
         });
     }
