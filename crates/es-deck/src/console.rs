@@ -53,6 +53,7 @@ use crate::appearance::{self, Pref};
 use crate::completion::{LspCompletion, LspHover};
 use crate::connect::{ConnectPanel, Connected, row_id};
 use crate::data_browser::DataBrowser;
+use crate::flagged_lines::FlaggedLines;
 use crate::history_list::HistoryList;
 use crate::hits_table::{self, HitsTable};
 use crate::library::{Changed, Library};
@@ -437,6 +438,8 @@ pub struct Console {
     appearance_file: PathBuf,
     /// Diagnostics in the editor text as of the last check; `None` before the first one.
     problems: Option<usize>,
+    /// The rows of the editor text the last check flagged, painted as bands with a gutter icon.
+    flagged: FlaggedLines,
     /// JSON path at the cursor, as shown in the status bar; empty outside a body.
     crumbs: Vec<es_dsl_core::Seg>,
     /// The request under the cursor, as framed in the editor.
@@ -547,6 +550,9 @@ impl Console {
         .detach();
         let paint = Paint::new(&editor, false, cx);
         paint.refresh(text, cx);
+        // The collection lives as long as the editor, so its handle is not kept.
+        let flagged = FlaggedLines::default();
+        let _ = flagged.install(&editor, cx);
         // Any editor notification may be a cursor move, so what depends on the cursor is recomputed
         // and compared; setting a decoration notifies the editor again.
         cx.observe(&editor, |this, editor, cx| {
@@ -755,6 +761,7 @@ impl Console {
             theme,
             appearance_file,
             problems: None,
+            flagged,
             crumbs: Vec::new(),
             active_block: None,
             active_len: 0,
@@ -858,12 +865,15 @@ impl Console {
             };
             let _ = this.update(cx, |this, cx| {
                 let count = found.len();
+                let flagged = this.flagged.clone();
                 let current = this.editor.update(cx, |state, cx| {
                     // The text moved on while the server worked; the next edit schedules a fresh check.
                     if state.value() != text {
                         return false;
                     }
                     let rope = state.text().clone();
+                    // The rows are replaced with the underlines, and the notify below repaints both.
+                    flagged.set(&found);
                     if let Some(set) = state.diagnostics_mut() {
                         set.reset(&rope);
                         set.extend(found);
@@ -1285,6 +1295,9 @@ impl Console {
         }
         // A check still waiting would save the old text under the new name.
         self.lint = None;
+        // The rows flagged in the old text mean nothing in the new one, and the editor does not
+        // move them: they would sit on whatever lines the new text has there until the next check.
+        self.flagged.clear();
         let leaving = std::mem::replace(&mut self.active, name.clone());
         let shown = (leaving != name).then(|| self.swap_pane(leaving, &name, cx));
         let response = self.response.clone();
@@ -4060,6 +4073,40 @@ mod tests {
         let shown = cx.update(|cx| editor.read(cx).diagnostics().map(|d| d.len()));
         assert_eq!(shown, Some(1));
         assert_eq!(cx.update(|cx| console.read(cx).problems), Some(1));
+    }
+
+    /// The check that underlines an unknown key flags its row too, and the flag does not outlive
+    /// the text: the editor keeps rows where they were, so another console would inherit it.
+    #[gpui_kit::test]
+    fn a_flagged_row_follows_the_check_and_leaves_with_the_text(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        let doc = "POST idx/_search\n{\"nope\": 1";
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            editor.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_value(doc, window, cx);
+                state.set_selected_range(doc.len()..doc.len(), cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.input("}", cx))
+            .unwrap();
+        cx.executor().advance_clock(LINT_DELAY * 2);
+        cx.run_until_parked();
+        let flagged = cx.update(|cx| console.read(cx).flagged.clone());
+        assert_eq!(flagged.get(0), None, "the request line is fine");
+        assert!(flagged.get(1).is_some(), "the unknown key is on row 1");
+
+        cx.update_window(window, |_, _, cx| {
+            console.update(cx, |this, cx| {
+                this.open_console("other".into(), String::new(), cx)
+            })
+        })
+        .unwrap();
+        assert_eq!(flagged.get(1), None);
     }
 
     /// A client that answers nothing; `switch_to` is handed a `Connected` directly, so the switch

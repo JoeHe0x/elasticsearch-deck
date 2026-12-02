@@ -7,6 +7,7 @@ mod completion;
 mod connect;
 mod console;
 mod data_browser;
+mod flagged_lines;
 mod history_list;
 mod hits_table;
 mod library;
