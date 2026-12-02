@@ -272,6 +272,21 @@ enum Run {
     Failed(SharedString),
 }
 
+/// A tab-menu item that runs `run` for the tab called `name`. The name, not an index, is what the
+/// menu keeps: tabs can move between the right click and the choice.
+fn tab_menu_item(
+    label: &'static str,
+    console: &Entity<Console>,
+    name: &str,
+    disabled: bool,
+    run: fn(&mut Console, &str, &mut Context<Console>),
+) -> PopupMenuItem {
+    let (console, name) = (console.clone(), name.to_string());
+    PopupMenuItem::new(label)
+        .disabled(disabled)
+        .on_click(move |_, _, cx| console.update(cx, |this, cx| run(this, &name, cx)))
+}
+
 /// The notification id of a request that was stopped before it ran; see [`Console::fail`].
 struct FailureNote;
 
@@ -1379,6 +1394,40 @@ impl Console {
         }
     }
 
+    /// Closes every tab but `keep`, which becomes the shown one.
+    fn close_other_tabs(&mut self, keep: &str, cx: &mut Context<Self>) {
+        let closing = self.tabs.iter().filter(|t| *t != keep).cloned().collect();
+        self.close_tabs(closing, keep, cx);
+    }
+
+    /// Closes every tab after `name`, which becomes the shown one when the shown tab was among them.
+    fn close_tabs_right_of(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(ix) = self.tabs.iter().position(|t| t == name) else {
+            return;
+        };
+        let closing = self.tabs[ix + 1..].to_vec();
+        self.close_tabs(closing, name, cx);
+    }
+
+    /// Closes `closing` while `stay` remains. The shown tab is moved to `stay` first when it is
+    /// among them: closing it directly would open its neighbour, which may be closed next.
+    fn close_tabs(&mut self, closing: Vec<String>, stay: &str, cx: &mut Context<Self>) {
+        if closing.contains(&self.active) {
+            let Some(ix) = self.tabs.iter().position(|t| t == stay) else {
+                return;
+            };
+            self.select_tab(ix, cx);
+            // With no connection chosen there is no text to load and the selection stays put;
+            // closing the shown tab then would leave the editor on a tab that is gone.
+            if self.active != stay {
+                return;
+            }
+        }
+        for name in closing {
+            self.close_named_tab(&name, cx);
+        }
+    }
+
     /// Moves the selection `step` tabs forward or back, wrapping around the ends.
     fn cycle_tab(&mut self, step: isize, cx: &mut Context<Self>) {
         if self.tabs.len() < 2 {
@@ -1488,6 +1537,7 @@ impl Console {
                 let active = *name == self.active;
                 let tab = div()
                     .id(("console-tab", row_id(name)))
+                    .test_support()
                     .flex_none()
                     .h(rems(1.75))
                     .px_2()
@@ -1539,27 +1589,53 @@ impl Console {
                         .child(Icon::new(IconName::Close).size_3())
                 }));
                 // The default console can be neither renamed nor deleted, and a Data Browser is not
-                // a saved console, so neither has a menu.
-                if name == saved::AUTO_CONSOLE || browsing {
-                    return tab.into_any_element();
-                }
+                // a saved console, so only the closing commands apply to them.
+                let saved_console = name != saved::AUTO_CONSOLE && !browsing;
+                let has_right = ix + 1 < self.tabs.len();
+                let (close_menu, close_name) = (console.clone(), name.clone());
                 tab.context_menu(move |menu, _, _| {
                     let (rename, rename_name) = (rename.clone(), rename_name.clone());
                     let (delete, delete_name) = (delete.clone(), delete_name.clone());
-                    menu.item(
-                        PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
-                            let name = rename_name.clone();
-                            rename.update(cx, |this, cx| this.rename_console(name, window, cx))
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new("Delete")
-                            .danger()
-                            .on_click(move |_, _, cx| {
-                                let name = delete_name.clone();
-                                delete.update(cx, |this, cx| this.delete_console(name, cx))
+                    let menu = menu
+                        .item(tab_menu_item(
+                            "Close",
+                            &close_menu,
+                            &close_name,
+                            !closable,
+                            Console::close_named_tab,
+                        ))
+                        .item(tab_menu_item(
+                            "Close others",
+                            &close_menu,
+                            &close_name,
+                            !closable,
+                            Console::close_other_tabs,
+                        ))
+                        .item(tab_menu_item(
+                            "Close tabs to the right",
+                            &close_menu,
+                            &close_name,
+                            !has_right,
+                            Console::close_tabs_right_of,
+                        ));
+                    if !saved_console {
+                        return menu;
+                    }
+                    menu.separator()
+                        .item(
+                            PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+                                let name = rename_name.clone();
+                                rename.update(cx, |this, cx| this.rename_console(name, window, cx))
                             }),
-                    )
+                        )
+                        .item(
+                            PopupMenuItem::new("Delete")
+                                .danger()
+                                .on_click(move |_, _, cx| {
+                                    let name = delete_name.clone();
+                                    delete.update(cx, |this, cx| this.delete_console(name, cx))
+                                }),
+                        )
                 })
                 .into_any_element()
             }))
@@ -4883,6 +4959,134 @@ mod tests {
             );
             assert_eq!(console.active, "console");
         });
+    }
+
+    /// Three tabs on a connection, `active` shown; the menu tests right-click `logs`.
+    fn three_tabs(
+        cx: &mut TestAppContext,
+        active: &str,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<Console>) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            console.update(cx, |this, _| {
+                this.summary = Some(Summary {
+                    name: "c1".into(),
+                    version: "".into(),
+                });
+                this.tabs = vec!["Default".into(), "logs".into(), "metrics".into()];
+                this.active = active.into();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (window, console)
+    }
+
+    /// Opens the context menu of the tab called `name`.
+    fn open_tab_menu(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, name: &str) {
+        cx.update_window(window, |_, window, cx| {
+            window.right_click(("console-tab", row_id(name)), cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    /// The tab menu closes the tabs after the one clicked, and leaves the shown tab alone.
+    #[gpui_kit::test]
+    fn the_tab_menu_closes_the_tabs_to_the_right(cx: &mut TestAppContext) {
+        let (window, console) = three_tabs(cx, "Default");
+        open_tab_menu(cx, window, "logs");
+        cx.update_window(window, |_, window, cx| {
+            let menu = window.within("popup-menu");
+            assert_eq!(menu.find(0usize).label(), Some("Close"));
+            assert_eq!(menu.find(1usize).label(), Some("Close others"));
+            assert_eq!(menu.find(2usize).label(), Some("Close tabs to the right"));
+            window.within("popup-menu").click(2usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(console.tabs, vec!["Default".to_string(), "logs".into()]);
+            assert_eq!(console.active, "Default");
+        });
+    }
+
+    /// Closing the others moves the shown tab to the one the menu belongs to first, so the editor
+    /// never sits on a tab that was closed.
+    #[gpui_kit::test]
+    fn the_tab_menu_closes_the_others_and_shows_the_one_kept(cx: &mut TestAppContext) {
+        let (window, console) = three_tabs(cx, "metrics");
+        open_tab_menu(cx, window, "logs");
+        cx.update_window(window, |_, window, cx| {
+            window.within("popup-menu").click(1usize, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(console.tabs, vec!["logs".to_string()]);
+            assert_eq!(console.active, "logs");
+        });
+    }
+
+    /// Without a connection no tab can be loaded, so the shown tab cannot be moved; closing it
+    /// anyway would leave the editor on a tab that is gone, so nothing closes.
+    #[gpui_kit::test]
+    fn closing_the_others_without_a_connection_closes_nothing(cx: &mut TestAppContext) {
+        let (window, console) = three_tabs(cx, "metrics");
+        cx.update(|cx| console.update(cx, |this, _| this.summary = None));
+        cx.update(|cx| {
+            console.update(cx, |this, cx| this.close_other_tabs("logs", cx));
+        });
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(console.tabs.len(), 3);
+            assert_eq!(console.active, "metrics");
+        });
+        let _ = window;
+    }
+
+    /// The default console and a lone tab have no rename or delete, and a tab that cannot close
+    /// shows its closing commands as unavailable instead of hiding them.
+    #[gpui_kit::test]
+    fn the_tab_menu_offers_rename_and_delete_only_for_saved_consoles(cx: &mut TestAppContext) {
+        let (window, _console) = three_tabs(cx, "Default");
+        open_tab_menu(cx, window, "Default");
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find_by_label("Close others").is_some());
+            assert!(window.try_find_by_label("Rename…").is_none());
+            assert!(window.try_find_by_label("Delete").is_none());
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        open_tab_menu(cx, window, "logs");
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find_by_label("Rename…").is_some());
+            assert!(window.try_find_by_label("Delete").is_some());
+        })
+        .unwrap();
+    }
+
+    /// The last tab has nothing to its right, so that command is unavailable there.
+    #[gpui_kit::test]
+    fn the_last_tab_cannot_close_tabs_to_its_right(cx: &mut TestAppContext) {
+        let (window, _console) = three_tabs(cx, "Default");
+        open_tab_menu(cx, window, "metrics");
+        cx.update_window(window, |_, window, _| {
+            let menu = window.within("popup-menu");
+            // An enabled item reports no disabled state at all.
+            assert_ne!(menu.find(0usize).disabled(), Some(true));
+            assert_eq!(menu.find(2usize).disabled(), Some(true));
+        })
+        .unwrap();
     }
 
     /// The result folds to its header row and back, and takes the whole height for reading.
