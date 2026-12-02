@@ -10,6 +10,8 @@ pub struct Item {
     pub label: String,
     /// The request that shows this object.
     pub request: String,
+    /// Bytes the object occupies, where the listing reports it (a node's disk use).
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,6 +36,7 @@ fn item(label: &str, prefix: &str, name: &str) -> Item {
     Item {
         label: label.into(),
         request: format!("GET {prefix}{path}"),
+        size: None,
     }
 }
 
@@ -46,13 +49,23 @@ fn sorted(mut items: Vec<Item>) -> Vec<Item> {
     items
 }
 
-/// From `GET _cat/nodes?format=json&h=name`.
+/// A byte count from a `_cat` column read with `bytes=b`: a JSON number or a string of digits,
+/// and nothing for a missing, null or unparsable cell (a closed index has no size).
+pub(crate) fn bytes(cell: &Value) -> Option<u64> {
+    cell.as_u64()
+        .or_else(|| cell.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// From `GET _cat/nodes?format=json&bytes=b&h=name,disk.used`.
 pub fn parse_nodes(body: &str) -> Vec<Item> {
-    let names = json(body);
-    let names = names.as_array().into_iter().flatten();
-    let items = names
-        .filter_map(|n| n["name"].as_str())
-        .map(|n| item(n, "_nodes/", n))
+    let rows = json(body);
+    let rows = rows.as_array().into_iter().flatten();
+    let items = rows
+        .filter_map(|n| Some((n["name"].as_str()?, bytes(&n["disk.used"]))))
+        .map(|(name, size)| Item {
+            size,
+            ..item(name, "_nodes/", name)
+        })
         .collect();
     sorted(items)
 }
@@ -113,7 +126,7 @@ impl Catalog {
         };
         let (composable, legacy) = (get("_index_template").await, get("_template").await);
         Self {
-            nodes: parse_nodes(&get("_cat/nodes?format=json&h=name").await),
+            nodes: parse_nodes(&get("_cat/nodes?format=json&bytes=b&h=name,disk.used").await),
             templates: parse_templates(&composable, &legacy),
             tasks: parse_tasks(&get("_tasks").await),
             pipelines: parse_pipelines(&get("_ingest/pipeline").await),
@@ -139,6 +152,18 @@ mod tests {
         assert!(parse_nodes("not json").is_empty());
         let spaced = parse_nodes(r#"[{"name":"my node/1"}]"#);
         assert_eq!(spaced[0].request, "GET _nodes/my%20node%2F1");
+    }
+
+    /// A node's size is its disk use, read with `bytes=b`; a node that does not report it still
+    /// lists, without one.
+    #[test]
+    fn nodes_carry_their_disk_use() {
+        let nodes = parse_nodes(
+            r#"[{"name":"a","disk.used":"1048576"},{"name":"b","disk.used":null},{"name":"c"},
+                {"name":"d","disk.used":2048}]"#,
+        );
+        let sizes: Vec<_> = nodes.iter().map(|n| n.size).collect();
+        assert_eq!(sizes, [Some(1_048_576), None, None, Some(2048)]);
     }
 
     #[test]

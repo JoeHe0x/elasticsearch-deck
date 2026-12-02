@@ -1933,7 +1933,7 @@ impl Console {
                 .map(|s| Row {
                     label: s.name.clone(),
                     text: s.text.clone(),
-                    closed: false,
+                    ..Default::default()
                 })
                 .collect()
         };
@@ -2274,7 +2274,8 @@ impl Console {
                         .map(|i| Row {
                             label: i.label,
                             text: i.request,
-                            closed: false,
+                            size: i.size,
+                            ..Default::default()
                         })
                         .collect()
                 };
@@ -2417,6 +2418,7 @@ impl Console {
                 let names = es_dsl_core::Fields::names(&meta);
                 let aliases = es_dsl_core::Fields::aliases(&meta);
                 let closed = meta.closed();
+                let sizes = meta.sizes();
                 let indices = names
                     .into_iter()
                     .filter(|n| aliases.binary_search(n).is_err());
@@ -2426,6 +2428,7 @@ impl Console {
                         .map(|n| Row {
                             text: search_text(&n),
                             closed: closed.contains(&n),
+                            size: sizes.get(&n).copied(),
                             label: n,
                         })
                         .collect()
@@ -4450,7 +4453,7 @@ mod tests {
                         vec![Row {
                             label: "n1".into(),
                             text: "GET _nodes/n1".into(),
-                            closed: false,
+                            ..Default::default()
                         }],
                     );
                     cx.notify();
@@ -4716,7 +4719,7 @@ mod tests {
                     vec![Row {
                         label: "logs".into(),
                         text: "GET logs/_search".into(),
-                        closed: false,
+                        ..Default::default()
                     }],
                 );
                 cx.notify();
@@ -5000,7 +5003,7 @@ mod tests {
                     vec![Row {
                         label: "n1".into(),
                         text: "GET _nodes/n1".into(),
-                        closed: false,
+                        ..Default::default()
                     }],
                 );
                 // The folder starts closed; opening it puts its only row on line 2, after the
@@ -5061,7 +5064,7 @@ mod tests {
                     vec![Row {
                         label: "logs".into(),
                         text: "GET logs/_search".into(),
-                        closed: false,
+                        ..Default::default()
                     }],
                 );
                 // The Consoles folder is always shown; Indices follows it and starts open, so the

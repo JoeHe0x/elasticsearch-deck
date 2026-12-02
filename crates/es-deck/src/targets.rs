@@ -92,13 +92,49 @@ pub enum ConsoleOp {
 pub type ConsoleMenu = std::rc::Rc<dyn Fn(ConsoleOp, String, &mut Window, &mut App)>;
 
 /// One entry in a folder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Row {
     pub label: String,
     /// What a click puts in the editor.
     pub text: String,
     /// A closed index: listed, but drawn dimmed.
     pub closed: bool,
+    /// Bytes on disk, drawn as a badge at the end of the row; `None` draws no badge.
+    pub size: Option<u64>,
+}
+
+/// A byte count as the badge shows it: three significant digits and the largest unit that keeps
+/// the number at 1 or more, in the kibibyte steps Elasticsearch itself uses (`2.68MB`, `80KB`).
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        return format!("{bytes}B");
+    }
+    loop {
+        // Three significant digits. The thresholds sit where rounding would add a fourth.
+        let digits: usize = if value < 9.995 {
+            2
+        } else if value < 99.95 {
+            1
+        } else {
+            0
+        };
+        let scale = 10f64.powi(digits as i32);
+        let rounded = (value * scale).round() / scale;
+        // A value that rounds up to 1000 steps to the next unit instead of reading `1000KB`.
+        if rounded >= 1000.0 && unit < UNITS.len() - 1 {
+            value = rounded / 1024.0;
+            unit += 1;
+            continue;
+        }
+        return format!("{rounded:.digits$}{}", UNITS[unit]);
+    }
 }
 
 /// One mapping field of an index or alias, as an expanded row lists it.
@@ -654,9 +690,9 @@ impl ListDelegate for Targets {
                 )
             }
             Line::Item(slot, i) => {
-                let (label, closed) = {
+                let (label, closed, size) = {
                     let r = self.shown[slot].get(i)?;
-                    (r.label.clone(), r.closed)
+                    (r.label.clone(), r.closed, r.size)
                 };
                 let id = row_id(&format!("{slot}/{label}"));
                 // A closed index has no readable mapping, so it does not offer to expand.
@@ -722,7 +758,20 @@ impl ListDelegate for Targets {
                             .truncate()
                             .when(closed, |d| d.text_color(muted))
                             .child(SharedString::from(label.clone())),
-                    );
+                    )
+                    // Mono keeps the digits of a column of sizes the same width; the tint sets
+                    // the badge apart from the name without a second text color to read.
+                    .children(size.map(|bytes| {
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .rounded(radius)
+                            .bg(muted.opacity(0.12))
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(format_size(bytes))
+                    }));
                 let entry = item(("tree-item", id as usize));
                 match (&self.menu, FOLDERS[slot]) {
                     (Some(menu), Folder::Indices | Folder::Aliases) => {
@@ -932,7 +981,27 @@ mod tests {
         Row {
             label: label.into(),
             text: format!("GET {label}"),
-            closed: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sizes_read_in_three_digits_and_the_unit_that_keeps_them_at_one_or_more() {
+        for (bytes, shown) in [
+            (0, "0B"),
+            (512, "512B"),
+            (1024, "1.00KB"),
+            (80 * 1024, "80.0KB"),
+            (12 * 1024, "12.0KB"),
+            (1_274_000, "1.21MB"),
+            (2_810_000, "2.68MB"),
+            (150 * 1024 * 1024, "150MB"),
+            // Rounding must not read as four digits: 1023.9KB is 1.00MB.
+            (1023 * 1024 + 950, "1.00MB"),
+            // No unit above TB: the largest value still prints and does not overflow the loop.
+            (u64::MAX, "16777216TB"),
+        ] {
+            assert_eq!(format_size(bytes), shown, "{bytes} bytes");
         }
     }
 

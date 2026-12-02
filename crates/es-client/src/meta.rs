@@ -24,6 +24,8 @@ struct State {
     names: Vec<String>,
     aliases: Vec<String>,
     closed: Vec<String>,
+    /// Bytes on disk by index name, from the same listing as the names.
+    sizes: HashMap<String, u64>,
     mappings: HashMap<String, Mapping>,
     wanted: HashSet<String>,
     names_at: Option<Instant>,
@@ -58,7 +60,9 @@ impl ClusterMeta {
         };
         let stale = self.lock().names_at.is_none_or(|t| t.elapsed() > NAMES_TTL);
         if stale {
-            let cat = get("_cat/indices?format=json&h=index,status").await?;
+            // The size rides on the request that already lists the names; a second round trip per
+            // refresh would double the load for a column the tree shows.
+            let cat = get("_cat/indices?format=json&bytes=b&h=index,status,store.size").await?;
             let alias = get("_alias").await?;
             let ok = |r: crate::Response| {
                 if r.status == 200 {
@@ -69,9 +73,10 @@ impl ClusterMeta {
             };
             let (cat, alias) = (ok(cat), ok(alias));
             let (names, aliases) = (parse_names(&cat, &alias), parse_aliases(&alias));
-            let closed = parse_closed(&cat);
+            let (closed, sizes) = (parse_closed(&cat), parse_sizes(&cat));
             let mut s = self.lock();
             s.closed = closed;
+            s.sizes = sizes;
             s.names = names;
             s.aliases = aliases;
             s.names_at = Some(Instant::now());
@@ -105,6 +110,12 @@ impl ClusterMeta {
     /// The indices that are closed, from the last name read.
     pub fn closed(&self) -> Vec<String> {
         self.lock().closed.clone()
+    }
+
+    /// Bytes on disk by index name, from the last name read. A closed index, or one the cluster
+    /// did not report a size for, is absent.
+    pub fn sizes(&self) -> HashMap<String, u64> {
+        self.lock().sizes.clone()
     }
 
     /// The mapping fields of `target` when they have been read; `None` when they have not
@@ -149,7 +160,20 @@ impl ClusterMeta {
     }
 }
 
-/// From `GET _cat/indices?format=json&h=index,status`: the names whose status is `close`.
+/// From `GET _cat/indices?format=json&bytes=b&h=index,status,store.size`: size by index name.
+fn parse_sizes(cat: &str) -> HashMap<String, u64> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(cat).unwrap_or_default();
+    rows.iter()
+        .filter_map(|r| {
+            Some((
+                r["index"].as_str()?.to_string(),
+                crate::catalog::bytes(&r["store.size"])?,
+            ))
+        })
+        .collect()
+}
+
+/// From the same listing: the names whose status is `close`.
 fn parse_closed(cat: &str) -> Vec<String> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(cat).unwrap_or_default();
     rows.iter()
@@ -209,6 +233,18 @@ mod tests {
         let cat = r#"[{"index":"a","status":"open"},{"index":"b","status":"close"}]"#;
         assert_eq!(parse_closed(cat), ["b"]);
         assert!(parse_closed("nope").is_empty());
+    }
+
+    /// With `bytes=b` the size is a string of digits; a closed index reports none.
+    #[test]
+    fn sizes_are_read_by_index_and_skip_what_has_none() {
+        let cat = r#"[{"index":"a","status":"open","store.size":"2048"},
+            {"index":"b","status":"close","store.size":null},
+            {"index":"c","status":"open","store.size":7}, {"index":"d","status":"open"}]"#;
+        let sizes = parse_sizes(cat);
+        assert_eq!(sizes.len(), 2);
+        assert_eq!((sizes["a"], sizes["c"]), (2048, 7));
+        assert!(parse_sizes("nope").is_empty());
     }
     use crate::Config;
     use httpmock::prelude::*;
