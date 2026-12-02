@@ -50,6 +50,22 @@ impl From<reqwest::Error> for Error {
     }
 }
 
+impl Error {
+    /// The most specific underlying cause, for text shown to a person. A transport failure reads
+    /// "error sending request" at the top level and only names what actually went wrong
+    /// ("Connection refused (os error 61)") deeper in the chain; other variants are their own reason.
+    pub fn reason(&self) -> String {
+        let Self::Http(e) = self else {
+            return self.to_string();
+        };
+        let mut cause: &(dyn std::error::Error + 'static) = e;
+        while let Some(next) = cause.source() {
+            cause = next;
+        }
+        cause.to_string()
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Default)]
@@ -213,6 +229,12 @@ impl Client {
             auth: config.auth,
             rt: Some(rt),
         })
+    }
+
+    /// The cluster URL as configured, without a trailing slash. [`Client::new`] rejects URLs that
+    /// carry credentials, so this is safe to show.
+    pub fn base_url(&self) -> &str {
+        &self.base
     }
 
     pub fn send(&self, req: Request) -> Task<Response> {
@@ -476,6 +498,31 @@ mod tests {
         let task = c.send(slow());
         task.abort();
         assert!(matches!(task.await, Err(Error::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_reports_its_underlying_cause() {
+        // Bind and drop a port, so nothing listens there when the request goes out.
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let url = format!("http://127.0.0.1:{port}");
+        let c = Client::new(Config::new(url.clone())).unwrap();
+        assert_eq!(c.base_url(), url);
+        let err = c
+            .send(Request {
+                method: "GET".into(),
+                path: "".into(),
+                body: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Http(_)), "{err}");
+        let reason = err.reason();
+        // Not reqwest's phase name, and not empty: the OS error that explains the refusal.
+        assert_ne!(reason, "error sending request");
+        assert!(reason.to_lowercase().contains("connection"), "{reason}");
     }
 
     #[test]
