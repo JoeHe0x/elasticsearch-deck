@@ -19,7 +19,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{AlertDialog, DialogFooter};
 use gpui_kit::component::input::{
     Editor, EditorState, Enter, Input, InputEditsEvent, InputEvent, InputState, ShowCompletions,
-    ShowHover,
+    ShowHover, default_context_menu,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::list::ListItem;
@@ -28,6 +28,7 @@ use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::{
     AppMenuBar, ContextMenuExt as _, DropdownMenu as _, PopupMenuItem,
 };
+use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::spinner::Spinner;
@@ -43,9 +44,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, KeyBinding, Keystroke, Menu, MenuItem, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Render, Role, SharedString,
+    Action, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, Keystroke, Menu, MenuItem,
+    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledText, Task, TestSupportExt as _, Window,
     actions, div, rems,
 };
@@ -312,6 +313,40 @@ fn key_caps(keys: &'static str) -> Vec<Kbd> {
             Err(_) => Kbd::label(stroke.to_string()),
         })
         .collect()
+}
+
+/// What an editor's right-click menu leads with, `None` being a separator. The request editor
+/// gets its own commands first; both get the folding pair. Every entry is an action that already
+/// has a key and a menu-bar item, so the menu is another way to the same command.
+fn editor_menu_entries(request: bool) -> Vec<Option<(&'static str, Box<dyn Action>)>> {
+    let mut entries: Vec<Option<(&'static str, Box<dyn Action>)>> = Vec::new();
+    if request {
+        entries.push(Some(("Send request", Box::new(Send))));
+        entries.push(Some(("Format body", Box::new(Format))));
+        entries.push(Some(("Show documentation", Box::new(ShowHover))));
+        entries.push(None);
+    }
+    entries.push(Some(("Fold all", Box::new(FoldAll))));
+    entries.push(Some(("Unfold all", Box::new(UnfoldAll))));
+    entries.push(None);
+    entries
+}
+
+/// The builder for an editor's right-click menu: [`editor_menu_entries`], then the kit's own
+/// items (Cut, Copy, Paste, Select all), which a custom menu would otherwise drop.
+fn editor_menu(
+    state: Entity<EditorState>,
+    request: bool,
+) -> impl Fn(NativeMenu, &mut Window, &mut App) -> NativeMenu + 'static {
+    move |menu, _, cx| {
+        let menu = editor_menu_entries(request)
+            .into_iter()
+            .fold(menu, |menu, entry| match entry {
+                Some((label, action)) => menu.menu(label, action),
+                None => menu.separator(),
+            });
+        default_context_menu(menu, state.read(cx).context_menu_capabilities())
+    }
 }
 
 /// A tab-menu item that runs `run` for the tab called `name`. The name, not an index, is what the
@@ -3430,6 +3465,7 @@ impl Console {
                         .bordered(false)
                         .readonly(true)
                         .h_full()
+                        .context_menu(editor_menu(self.response.clone(), false))
                         .into_any_element(),
                 }),
             );
@@ -3675,7 +3711,11 @@ impl Render for Console {
                                                     .child(
                                                         Editor::new(&self.editor)
                                                             .bordered(false)
-                                                            .h_full(),
+                                                            .h_full()
+                                                            .context_menu(editor_menu(
+                                                                self.editor.clone(),
+                                                                true,
+                                                            )),
                                                     );
                                                 let content = if response {
                                                     self.render_response(cx, show_body)
@@ -5431,6 +5471,39 @@ mod tests {
         }
         assert_eq!(key_caps(SEND_KEY).len(), 1);
         assert_eq!(key_caps(HOVER_KEY).len(), 2);
+    }
+
+    /// What each editor's right-click menu leads with: the request editor its own commands, both
+    /// the folding pair, and every entry is the action that already has a key.
+    #[test]
+    fn the_editor_menus_lead_with_the_commands_the_editor_already_has() {
+        fn shown(request: bool) -> Vec<Option<(&'static str, &'static str)>> {
+            editor_menu_entries(request)
+                .into_iter()
+                .map(|entry| entry.map(|(label, action)| (label, action.name())))
+                .collect()
+        }
+        assert_eq!(
+            shown(true),
+            vec![
+                Some(("Send request", Send.name())),
+                Some(("Format body", Format.name())),
+                Some(("Show documentation", ShowHover.name())),
+                None,
+                Some(("Fold all", FoldAll.name())),
+                Some(("Unfold all", UnfoldAll.name())),
+                None,
+            ]
+        );
+        // The response is read, not run: nothing to send or format there.
+        assert_eq!(
+            shown(false),
+            vec![
+                Some(("Fold all", FoldAll.name())),
+                Some(("Unfold all", UnfoldAll.name())),
+                None,
+            ]
+        );
     }
 
     /// Whether the editor still hides a line: opening what covers it is the only way to ask, and
