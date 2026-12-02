@@ -940,6 +940,10 @@ impl Console {
 
     /// Re-checks the document shortly after the last edit and shows the result as underlines.
     fn lint(&mut self, cx: &mut Context<Self>) {
+        // The editor opens its diagnostic bubble on mouse move and leaves it there; a key press
+        // means the user is writing, so drop it before it covers the line being typed.
+        self.editor
+            .update(cx, |state, cx| state.clear_diagnostic_popover(cx));
         // Every text change, typed or set by code, ends up here, so the colors are redone too.
         let text = self.editor.read(cx).value().to_string();
         // Classified on the spot, not after the lint delay: keys would otherwise show the default
@@ -4324,6 +4328,33 @@ mod tests {
         })
         .unwrap();
         assert_eq!(flagged.get(1), None);
+    }
+
+    /// The editor opens its diagnostic bubble when the pointer crosses a flagged range and does
+    /// not close it on its own; typing over that text must take it away instead of covering it.
+    #[gpui_kit::test]
+    fn typing_dismisses_the_diagnostic_bubble(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            editor.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_value("POST idx/_search\n{}", window, cx);
+            });
+        })
+        .unwrap();
+        cx.update(|cx| {
+            editor.update(cx, |state, cx| {
+                state.present_diagnostic(gpui_kit::base::input::DiagnosticEntry::default(), cx)
+            })
+        });
+        assert!(cx.update(|cx| editor.read(cx).diagnostic_popover().is_some()));
+
+        cx.update_window(window, |_, window, cx| window.input(" ", cx))
+            .unwrap();
+
+        assert!(cx.update(|cx| editor.read(cx).diagnostic_popover().is_none()));
     }
 
     /// A client that answers nothing; `switch_to` is handed a `Connected` directly, so the switch
