@@ -19,6 +19,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{AlertDialog, DialogFooter};
 use gpui_kit::component::input::{
     Editor, EditorState, Enter, Input, InputEditsEvent, InputEvent, InputState, ShowCompletions,
+    ShowHover,
 };
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::list::{List, ListEvent, ListState};
@@ -113,6 +114,7 @@ fn view_menu(pref: Pref, readonly: bool, settings: bool) -> Menu {
         MenuItem::action("Cancel", CancelRequest),
         MenuItem::separator(),
         MenuItem::action("Format body", Format),
+        MenuItem::action("Show documentation", ShowHover),
         MenuItem::separator(),
         MenuItem::action("Toggle tree", ToggleTree),
         MenuItem::action("History…", ShowHistory),
@@ -190,11 +192,14 @@ pub fn set_menus(cx: &mut App, pref: Pref, readonly: bool) {
 
 /// Binds Ctrl/Cmd+Enter to [`Send`] and Ctrl/Cmd+Shift+F to [`Format`] inside editors. It must run
 /// after `gpui_kit::init`: a later binding wins over the editor's own Ctrl/Cmd+Enter, which would
-/// insert a newline. Ctrl+Space asks for completions where no character has been typed yet.
+/// insert a newline. Ctrl+Space asks for completions where no character has been typed yet. The
+/// kit gives [`ShowHover`] no key, so the chord that opens the documentation at the caret is
+/// bound here.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(SEND_KEY, Send, Some("Input")),
         KeyBinding::new(FORMAT_KEY, Format, Some("Input")),
+        KeyBinding::new(HOVER_KEY, ShowHover, Some("Input && mode == editor")),
         KeyBinding::new("enter", Newline, Some("Input")),
         KeyBinding::new("tab", AcceptCompletion, Some("Input")),
         KeyBinding::new(
@@ -227,6 +232,12 @@ const SEND_KEY: &str = "ctrl-enter";
 const FORMAT_KEY: &str = "cmd-shift-f";
 #[cfg(not(target_os = "macos"))]
 const FORMAT_KEY: &str = "ctrl-shift-f";
+
+/// A chord, as in VS Code: a single key would take one from the editor's own text editing.
+#[cfg(target_os = "macos")]
+const HOVER_KEY: &str = "cmd-k cmd-i";
+#[cfg(not(target_os = "macos"))]
+const HOVER_KEY: &str = "ctrl-k ctrl-i";
 
 #[cfg(target_os = "macos")]
 const CLOSE_TAB_KEY: &str = "cmd-w";
@@ -2053,7 +2064,11 @@ impl Console {
                     .flex_col()
                     .gap_1()
                     .child(line(SEND_SHORTCUT.into(), "Send the request at the cursor"))
-                    .child(line(FORMAT_SHORTCUT.into(), "Re-indent the request body")),
+                    .child(line(FORMAT_SHORTCUT.into(), "Re-indent the request body"))
+                    .child(line(
+                        HOVER_SHORTCUT.into(),
+                        "Show documentation for the word at the cursor",
+                    )),
             )
         });
     }
@@ -3318,6 +3333,11 @@ impl Console {
 const FORMAT_SHORTCUT: &str = "Cmd+Shift+F";
 #[cfg(not(target_os = "macos"))]
 const FORMAT_SHORTCUT: &str = "Ctrl+Shift+F";
+
+#[cfg(target_os = "macos")]
+const HOVER_SHORTCUT: &str = "Cmd+K Cmd+I";
+#[cfg(not(target_os = "macos"))]
+const HOVER_SHORTCUT: &str = "Ctrl+K Ctrl+I";
 
 #[cfg(target_os = "macos")]
 const SEND_SHORTCUT: &str = "Cmd+Enter";
@@ -5146,6 +5166,61 @@ mod tests {
             assert_eq!(menu.find(2usize).disabled(), Some(true));
         })
         .unwrap();
+    }
+
+    /// The chord asks the hover provider about the word at the caret and opens its popover, as
+    /// resting the pointer on the word does, so the documentation needs no pointer.
+    #[gpui_kit::test]
+    fn the_hover_chord_opens_the_documentation_at_the_caret(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The app's own bindings, so the chord reaches the editor as it does there.
+        cx.update(bind_keys);
+        let documented = || {
+            let mut index = sample_index();
+            index.endpoints[0].body[0].doc = Some("The search definition".into());
+            index
+        };
+        let client = LspClient::start(documented(), None, es_dsl_core::NoFields).unwrap();
+        let (window, console) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    let library = cx.new(|_| Library::blank());
+                    cx.new(|cx| {
+                        Console::new(
+                            "",
+                            documented(),
+                            client,
+                            library,
+                            PathBuf::from("unused.json"),
+                            window,
+                            cx,
+                        )
+                    })
+                })
+            })
+            .unwrap();
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        let doc = "POST idx/_search\n{\n  \"query\": {}\n}";
+        let caret = doc.find("query").unwrap() + 2;
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            editor.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_value(doc, window, cx);
+                state.set_selected_range(caret..caret, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(editor.read(cx).hover_popover().is_none()));
+        cx.update_window(window, |_, window, cx| {
+            for key in HOVER_KEY.split(' ') {
+                window.press(key, cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(editor.read(cx).hover_popover().is_some()));
     }
 
     /// What the status region says for each state of the last request, and which are urgent.
