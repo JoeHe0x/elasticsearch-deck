@@ -19,13 +19,13 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::table::{ColumnSort, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, div, px,
+    AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Task, Window, div, px,
 };
 
 use crate::completion::{FieldCompletion, highlight_subsequence};
 use crate::hits_table::{self, HitsTable};
+use crate::paint::Paint;
 
 /// The choices of the page-size button, which cycles through them.
 const SIZES: [u64; 4] = [25, 50, 100, 200];
@@ -63,6 +63,10 @@ pub struct DataBrowser {
     hidden: HashSet<String>,
     /// The row whose whole document the side panel shows.
     detail: Option<usize>,
+    /// The side panel's text. A read-only editor rather than a text element, so the document has
+    /// line numbers, folding, selection and the same colors as the Console's response.
+    doc_view: Entity<EditorState>,
+    doc_paint: Paint,
     state: State,
     /// Dropping a task cancels its request, so a newer one replaces the older.
     load: Option<Task<()>>,
@@ -149,10 +153,19 @@ impl DataBrowser {
                 cx.notify();
             });
         });
+        let doc_view = cx.new(|cx| {
+            // The panel is narrow; a long string wraps instead of scrolling sideways.
+            EditorState::new(window, cx)
+                .language("json")
+                .soft_wrap(true)
+        });
+        let doc_paint = Paint::new(&doc_view, true, cx);
         let mut this = Self {
             client,
             meta,
             target,
+            doc_view,
+            doc_paint,
             filter,
             applied: String::new(),
             page: 0,
@@ -281,12 +294,26 @@ impl DataBrowser {
             }),
         );
         let table = cx.new(|cx| TableState::new(table, window, cx));
-        cx.subscribe(&table, |this, _, ev: &TableEvent, cx| {
-            if let TableEvent::SelectRow(ix) = ev {
-                this.detail = Some(*ix);
-                cx.notify();
-            }
-        })
+        cx.subscribe_in(
+            &table,
+            window,
+            |this, table, ev: &TableEvent, window, cx| {
+                if let TableEvent::SelectRow(ix) = ev {
+                    this.detail = Some(*ix);
+                    let text = table
+                        .read(cx)
+                        .delegate()
+                        .doc(*ix)
+                        .unwrap_or_default()
+                        .to_string();
+                    // `set_value` emits no change event, so the colors are refreshed by hand.
+                    this.doc_view
+                        .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+                    this.doc_paint.refresh(&text, cx);
+                    cx.notify();
+                }
+            },
+        )
         .detach();
         self.table = Some(table);
         cx.notify();
@@ -418,7 +445,7 @@ impl Render for DataBrowser {
                     .detail
                     .and_then(|ix| table.read(cx).delegate().doc(ix))
                     .map(|d| SharedString::from(d.to_string()));
-                let (border, mono) = (theme.border, theme.mono_font_family.clone());
+                let border = theme.border;
                 div()
                     .size_full()
                     .flex()
@@ -470,15 +497,12 @@ impl Render for DataBrowser {
                                     ),
                             )
                             .child(
-                                div()
-                                    .id("detail-body")
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .p_2()
-                                    .text_xs()
-                                    .font_family(mono)
-                                    .child(doc),
+                                div().flex_1().min_h_0().child(
+                                    Editor::new(&self.doc_view)
+                                        .bordered(false)
+                                        .readonly(true)
+                                        .h_full(),
+                                ),
                             )
                     }))
                     .into_any_element()
@@ -645,15 +669,10 @@ mod tests {
         cx.update(|cx| {
             let b = browser.read(cx);
             assert_eq!(b.detail, Some(1));
-            assert!(
-                b.table
-                    .as_ref()
-                    .unwrap()
-                    .read(cx)
-                    .delegate()
-                    .doc(1)
-                    .is_some()
-            );
+            let doc = b.table.as_ref().unwrap().read(cx).delegate().doc(1);
+            assert!(doc.is_some());
+            // The side panel's editor holds the selected row's whole document.
+            assert_eq!(b.doc_view.read(cx).value().as_ref(), doc.unwrap());
         });
         cx.update_window(window, |_, window, cx| {
             browser.update(cx, |b, cx| {

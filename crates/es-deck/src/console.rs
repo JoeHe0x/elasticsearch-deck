@@ -1085,7 +1085,10 @@ impl Console {
                             })
                         });
                         this.response
-                            .update(cx, |state, cx| state.set_value(shown, window, cx));
+                            .update(cx, |state, cx| state.set_value(shown.clone(), window, cx));
+                        // `set_value` emits no change event, which is what repaints the response;
+                        // without this call the body kept the kit's own colors, with keys unpainted.
+                        this.response_paint.refresh(&shown, cx);
                         let found = parsed.as_ref().map(|h| match &h.total {
                             Some(t) => format!("{} of {t} hits", h.rows.len()),
                             None => format!("{} hits", h.rows.len()),
@@ -1377,6 +1380,8 @@ impl Console {
         let leaving = std::mem::replace(&mut self.active, name.clone());
         let shown = (leaving != name).then(|| self.swap_pane(leaving, &name, cx));
         let response = self.response.clone();
+        // Kept to repaint the response once it is written: `set_value` emits no change event.
+        let shown_text = shown.clone();
         let cursor = cursor
             .unwrap_or_else(|| es_dsl_core::block_at(&text, 0).map_or(0, |block| block.line.start));
         // Opened from a list click, the window is busy with that event and refuses a direct update,
@@ -1392,7 +1397,12 @@ impl Console {
                     state.focus(window, cx);
                 });
             });
-            let _ = this.update(cx, |this, cx| this.lint(cx));
+            let _ = this.update(cx, |this, cx| {
+                if let Some(text) = &shown_text {
+                    this.response_paint.refresh(text, cx);
+                }
+                this.lint(cx)
+            });
         })
         .detach();
     }
