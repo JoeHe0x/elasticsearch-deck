@@ -100,97 +100,115 @@ actions!(
         Quit,
         NextTab,
         PreviousTab,
-        CloseTab,
-        UseSystemAppearance,
-        UseLightAppearance,
-        UseDarkAppearance
+        CloseTab
     ]
 );
 
 /// The product name, as the macOS application menu shows it.
 const APP_NAME: &str = "elasticsearch-deck";
 
-/// `settings` adds the Settings item, which belongs in this menu only where the platform has no
-/// application menu to hold it. The request commands lead it: they used to have a menu of their
-/// own, but three items did not need a top-level title and the toolbar already shows them.
-fn view_menu(pref: Pref, readonly: bool, settings: bool) -> Menu {
-    let mut items = vec![
-        MenuItem::action("Send", Send),
-        MenuItem::action("Cancel", CancelRequest),
-        MenuItem::separator(),
-        MenuItem::action("Format body", Format),
-        MenuItem::action("Show documentation", ShowHover),
-        MenuItem::action("Fold all", FoldAll),
-        MenuItem::action("Unfold all", UnfoldAll),
-        MenuItem::separator(),
-        MenuItem::action("Toggle tree", ToggleTree),
-        MenuItem::action("History…", ShowHistory),
-        MenuItem::action("Readonly", ToggleReadonly).checked(readonly),
-        MenuItem::separator(),
-        MenuItem::action("Follow system appearance", UseSystemAppearance)
-            .checked(pref == Pref::System),
-        MenuItem::action("Light appearance", UseLightAppearance).checked(pref == Pref::Light),
-        MenuItem::action("Dark appearance", UseDarkAppearance).checked(pref == Pref::Dark),
-        MenuItem::separator(),
-        MenuItem::action("Next tab", NextTab),
-        MenuItem::action("Previous tab", PreviousTab),
-        MenuItem::action("Close tab", CloseTab),
-    ];
-    if settings {
+/// Where each command lives. A command appears in exactly one menu: the toolbar, the tab strip and
+/// the editor's right-click menu are shortcuts to these, not a second list. The appearance is not
+/// here at all: it is a setting, and Settings is where it is chosen.
+///
+/// `desktop` adds the items the macOS application menu holds instead: Settings in File and About in
+/// Help, for the platforms where the window draws the only menu bar.
+fn file_menu(desktop: bool) -> Menu {
+    let mut items = vec![MenuItem::action("Close tab", CloseTab)];
+    if desktop {
         items.push(MenuItem::separator());
         items.push(MenuItem::action("Settings…", OpenSettings));
     }
-    Menu::new("Tools").items(items)
+    Menu::new("File").items(items)
 }
 
-fn help_menu() -> Menu {
-    Menu::new("Help").items([MenuItem::action("Shortcuts", ShowShortcuts)])
+/// What acts on the request in the editor, and the one switch that decides whether a request may
+/// change the cluster.
+fn request_menu(readonly: bool) -> Menu {
+    Menu::new("Request").items([
+        MenuItem::action("Send", Send),
+        MenuItem::action("Cancel", CancelRequest),
+        MenuItem::action("Format body", Format),
+        MenuItem::action("Show documentation", ShowHover),
+        MenuItem::separator(),
+        MenuItem::action("Readonly", ToggleReadonly).checked(readonly),
+    ])
+}
+
+/// What changes what the window shows: panels, past requests, folded blocks and which tab is up.
+fn view_menu() -> Menu {
+    Menu::new("View").items([
+        MenuItem::action("Toggle tree", ToggleTree),
+        MenuItem::action("History…", ShowHistory),
+        MenuItem::separator(),
+        MenuItem::action("Fold all", FoldAll),
+        MenuItem::action("Unfold all", UnfoldAll),
+        MenuItem::separator(),
+        MenuItem::action("Next tab", NextTab),
+        MenuItem::action("Previous tab", PreviousTab),
+    ])
+}
+
+fn help_menu(desktop: bool) -> Menu {
+    let mut items = vec![MenuItem::action("Shortcuts", ShowShortcuts)];
+    if desktop {
+        items.push(MenuItem::separator());
+        items.push(MenuItem::action(format!("About {APP_NAME}"), ShowAbout));
+    }
+    Menu::new("Help").items(items)
 }
 
 /// The macOS application menu. AppKit shows the first menu under the application's name; without
-/// one, the first menu (`Tools`) is taken for it and loses its title, leaving only `Help` beside
-/// the Apple menu.
+/// one, the first menu (`File`) is taken for it and loses its title.
 #[cfg(target_os = "macos")]
 fn application_menu() -> Menu {
     Menu::new(APP_NAME).items([
-        MenuItem::action("About elasticsearch-deck", ShowAbout),
+        MenuItem::action(format!("About {APP_NAME}"), ShowAbout),
         MenuItem::separator(),
         MenuItem::action("Settings…", OpenSettings),
         MenuItem::separator(),
         MenuItem::os_submenu("Services", gpui_kit::SystemMenuType::Services),
         MenuItem::separator(),
-        MenuItem::action("Quit elasticsearch-deck", Quit),
+        MenuItem::action(format!("Quit {APP_NAME}"), Quit),
     ])
 }
 
 /// The commands the window's own menu bar draws, used on Windows and Linux where there is no
 /// application menu.
-fn window_menus(pref: Pref, readonly: bool) -> Vec<Menu> {
-    vec![view_menu(pref, readonly, true), help_menu()]
+fn window_menus(readonly: bool) -> Vec<Menu> {
+    vec![
+        file_menu(true),
+        request_menu(readonly),
+        view_menu(),
+        help_menu(true),
+    ]
 }
 
-/// The menus the platform shows. On macOS that starts with the application menu; elsewhere the
-/// window draws the same commands itself.
-fn platform_menus(pref: Pref, readonly: bool) -> Vec<Menu> {
+/// The menus the platform shows. On macOS that starts with the application menu, which takes over
+/// Settings and About; elsewhere the window draws the same commands itself.
+fn platform_menus(readonly: bool) -> Vec<Menu> {
     #[cfg(target_os = "macos")]
     {
-        let mut menus = vec![application_menu()];
-        // Settings has a home in the application menu; a second copy in Tools would duplicate it.
-        menus.extend([view_menu(pref, readonly, false), help_menu()]);
-        menus
+        vec![
+            application_menu(),
+            file_menu(false),
+            request_menu(readonly),
+            view_menu(),
+            help_menu(false),
+        ]
     }
     #[cfg(not(target_os = "macos"))]
     {
-        window_menus(pref, readonly)
+        window_menus(readonly)
     }
 }
 
 /// Installs the menus in both places they appear: the platform menu bar and the `AppMenuBar` the
 /// title bar draws off macOS. Every toggle that carries a check mark rebuilds them.
-pub fn set_menus(cx: &mut App, pref: Pref, readonly: bool) {
-    cx.set_menus(platform_menus(pref, readonly));
+pub fn set_menus(cx: &mut App, readonly: bool) {
+    cx.set_menus(platform_menus(readonly));
     GlobalState::global_mut(cx).set_app_menus(
-        window_menus(pref, readonly)
+        window_menus(readonly)
             .into_iter()
             .map(|m| m.owned())
             .collect(),
@@ -1616,7 +1634,7 @@ impl Console {
 
     /// Rebuilds both menu bars after anything they show as a check mark changes.
     fn refresh_menus(&self, cx: &mut Context<Self>) {
-        set_menus(cx, self.theme, self.readonly);
+        set_menus(cx, self.readonly);
         self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
     }
 
@@ -1625,10 +1643,8 @@ impl Console {
         self.theme
     }
 
-    /// Applies and remembers the appearance. Both menus are rebuilt because they are where the
-    /// current choice is shown, and a native menu keeps the check marks it was built with. The
-    /// Settings field has no window to hand, which only matters for following the system on
-    /// platforms that report the appearance per window.
+    /// Applies and remembers the appearance. The Settings field has no window to hand, which only
+    /// matters for following the system on platforms that report the appearance per window.
     pub(crate) fn set_theme(
         &mut self,
         pref: Pref,
@@ -1640,7 +1656,6 @@ impl Console {
         }
         self.theme = pref;
         appearance::apply(pref, window, cx);
-        self.refresh_menus(cx);
         let path = self.appearance_file.clone();
         cx.background_spawn(async move { pref.save(&path) })
             .detach();
@@ -3644,15 +3659,6 @@ impl Render for Console {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleReadonly, _, cx| this.toggle_readonly(cx)))
-            .on_action(cx.listener(|this, _: &UseSystemAppearance, window, cx| {
-                this.set_theme(Pref::System, Some(window), cx)
-            }))
-            .on_action(cx.listener(|this, _: &UseLightAppearance, window, cx| {
-                this.set_theme(Pref::Light, Some(window), cx)
-            }))
-            .on_action(cx.listener(|this, _: &UseDarkAppearance, window, cx| {
-                this.set_theme(Pref::Dark, Some(window), cx)
-            }))
             .on_action(
                 cx.listener(|this, _: &ShowHistory, window, cx| this.show_history(window, cx)),
             )
@@ -5917,13 +5923,13 @@ mod tests {
         assert_eq!(menu_checked(cx, "Readonly"), Some(false));
     }
 
-    /// Whether the Tools menu item called `name` is checked, from the platform menu bar.
+    /// Whether the Request menu item called `name` is checked, from the platform menu bar.
     fn menu_checked(cx: &mut TestAppContext, name: &str) -> Option<bool> {
         cx.update(|cx| {
             cx.get_menus()
                 .unwrap_or_default()
                 .into_iter()
-                .find(|menu| menu.name == "Tools")
+                .find(|menu| menu.name == "Request")
                 .and_then(|menu| {
                     menu.items.into_iter().find_map(|item| match item {
                         gpui_kit::OwnedMenuItem::Action {
@@ -5937,7 +5943,7 @@ mod tests {
         })
     }
 
-    /// The Tools menu actions change the theme immediately and remember the choice.
+    /// Choosing an appearance applies it immediately and remembers the choice.
     #[gpui_kit::test]
     fn choosing_an_appearance_applies_and_remembers_it(cx: &mut TestAppContext) {
         let (window, console) = console_window(cx);
@@ -5967,7 +5973,7 @@ mod tests {
     }
 
     /// Settings opens from its command, reads the console's current choice, and writes the next
-    /// one through the console — the same path the Tools menu takes.
+    /// one through the console, which is where every appearance change goes.
     #[gpui_kit::test]
     fn the_settings_dialog_changes_the_appearance(cx: &mut TestAppContext) {
         // A directory of its own: the appearance file sits beside the connections file, and the
@@ -6015,34 +6021,95 @@ mod tests {
         .unwrap();
     }
 
+    /// The item names of `menu`, separators left out.
+    fn menu_actions(menu: &Menu) -> Vec<String> {
+        menu.items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The window's menu bar is File, Request, View and Help, each command is in exactly one of
+    /// them, and the appearance, which Settings owns, is in none.
+    #[test]
+    fn each_command_has_one_menu() {
+        let menus = window_menus(false);
+        let titles: Vec<_> = menus.iter().map(|menu| menu.name.to_string()).collect();
+        assert_eq!(titles, ["File", "Request", "View", "Help"]);
+
+        let by_menu: Vec<Vec<String>> = menus.iter().map(menu_actions).collect();
+        let expected: [&[&str]; 4] = [
+            &["Close tab", "Settings…"],
+            &[
+                "Send",
+                "Cancel",
+                "Format body",
+                "Show documentation",
+                "Readonly",
+            ],
+            &[
+                "Toggle tree",
+                "History…",
+                "Fold all",
+                "Unfold all",
+                "Next tab",
+                "Previous tab",
+            ],
+            &["Shortcuts", "About elasticsearch-deck"],
+        ];
+        for (got, want) in by_menu.iter().zip(expected) {
+            assert_eq!(got, want);
+        }
+
+        let mut every: Vec<&String> = by_menu.iter().flatten().collect();
+        let total = every.len();
+        every.sort();
+        every.dedup();
+        assert_eq!(every.len(), total, "a command appears in two menus");
+        assert!(
+            every.iter().all(|name| !name.contains("ppearance")),
+            "the appearance is chosen in Settings only"
+        );
+    }
+
     /// The native menu starts with the application menu, so the command menus keep their titles.
-    /// Settings lives in the application menu; a second copy in Tools would duplicate it.
+    /// Settings and About live in the application menu; a second copy in File or Help would
+    /// duplicate them.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_macos_menu_bar_starts_with_the_application_menu() {
-        fn actions(menu: &Menu) -> Vec<String> {
-            menu.items
-                .iter()
-                .filter_map(|item| match item {
-                    MenuItem::Action { name, .. } => Some(name.to_string()),
-                    _ => None,
-                })
-                .collect()
-        }
-
-        let menus = platform_menus(Pref::System, false);
+        let menus = platform_menus(false);
         let names: Vec<_> = menus.iter().map(|menu| menu.name.to_string()).collect();
-        assert_eq!(names, [APP_NAME, "Tools", "Help"]);
-        let app = actions(&menus[0]);
+        assert_eq!(names, [APP_NAME, "File", "Request", "View", "Help"]);
+        let app = menu_actions(&menus[0]);
         assert!(app.iter().any(|name| name == "About elasticsearch-deck"));
         assert!(app.iter().any(|name| name == "Settings…"));
         assert!(app.iter().any(|name| name == "Quit elasticsearch-deck"));
-        let view = actions(&menus[1]);
-        assert!(
-            view.iter().any(|name| name == "Send"),
-            "the request commands keep a menu home"
-        );
-        assert!(!view.iter().any(|name| name == "Settings…"));
+        for menu in &menus[1..] {
+            let items = menu_actions(menu);
+            assert!(
+                !items.iter().any(|name| name == "Settings…"),
+                "{}",
+                menu.name
+            );
+            assert!(
+                !items.iter().any(|name| name.starts_with("About")),
+                "{}",
+                menu.name
+            );
+        }
+    }
+
+    /// Where the platform shows no application menu, the platform menus are the window's own.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn off_macos_the_platform_menus_are_the_window_menus() {
+        let platform: Vec<_> = platform_menus(false).iter().map(menu_actions).collect();
+        let window: Vec<_> = window_menus(false).iter().map(menu_actions).collect();
+        assert_eq!(platform, window);
     }
 
     /// A response saved under a name without an extension is still a JSON file; one the user

@@ -50,10 +50,8 @@ fn main() -> Result<()> {
         .run(move |cx| {
             gpui_kit::init(cx);
             console::bind_keys(cx);
-            // Before the menus: they show which appearance mode is current.
-            let pref = appearance::Pref::load(&config.join("appearance.json"));
             // Bindings first, then menus; `AppMenuBar` (Windows and Linux) reads them from the global state.
-            console::set_menus(cx, pref, false);
+            console::set_menus(cx, false);
             // The default window fills the display or more; ask for a fixed size, centered, that
             // the platform clamps to the screen.
             let options = WindowOptions {
