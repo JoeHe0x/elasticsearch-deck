@@ -883,7 +883,7 @@ impl Console {
             online: false,
             // Narrow enough that the request editor keeps most of the width; the tree's own
             // filter and truncation handle long names.
-            sidebar_width: rems(16.0).to_pixels(window.rem_size()),
+            sidebar_width: rems(18.0).to_pixels(window.rem_size()),
             sidebar_open: true,
             meta: None,
             refresh: None,

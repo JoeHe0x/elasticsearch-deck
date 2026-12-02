@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -657,6 +658,7 @@ impl ListDelegate for Targets {
             theme.foreground.opacity(ICON_STRENGTH),
             theme.foreground.opacity(CHEVRON_STRENGTH),
         );
+        let divider = theme.foreground.opacity(0.07);
         let mono = theme.mono_font_family.clone();
         let line = *self.lines.get(ix.row)?;
         // The kit paints hover and selection on the item, from the list tokens the appearance
@@ -689,6 +691,18 @@ impl ListDelegate for Targets {
                 // label is small, upper case and quiet, so the rows under it carry the weight.
                 item(("tree-folder", slot)).child(
                     row()
+                        .relative()
+                        // A hairline between one group and the one above it. Every row of the
+                        // list has to keep one height, so the gap cannot be extra padding.
+                        .children((ix.row > 0).then(|| {
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_2()
+                                .right_2()
+                                .h(px(1.))
+                                .bg(divider)
+                        }))
                         .child(chevron)
                         .child(
                             div()
@@ -761,14 +775,20 @@ impl ListDelegate for Targets {
                         })
                         .text_color(if closed { muted } else { glyph }),
                     )
-                    .child(
+                    .child({
+                        // Names are cut at the panel's edge and the tail is what tells
+                        // `…-000001` from `…-000002`, so the whole name is one hover away.
+                        let full = SharedString::from(label.clone());
+                        let tip = full.clone();
                         div()
+                            .id(("tree-name", id as usize))
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .when(closed, |d| d.text_color(muted))
-                            .child(SharedString::from(label.clone())),
-                    )
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(full)
+                    })
                     // Mono keeps the digits of a column of sizes the same width; the tint sets
                     // the badge apart from the name without a second text color to read.
                     .children(size.map(|bytes| {
@@ -942,15 +962,24 @@ impl ListDelegate for Targets {
                         }))
                         .child(chevron)
                         .child(tree_icon(field_icon(field.kind)).text_color(glyph))
-                        .child(
+                        .child({
+                            // The full dotted path, since the name is cut at the type column.
+                            let tip = SharedString::from(field.path.clone());
                             div()
+                                .id((
+                                    "tree-field-name",
+                                    row_id(&format!("{slot}/{label}/{}", field.path)) as usize,
+                                ))
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .font_family(mono.clone())
                                 .text_xs()
-                                .child(SharedString::from(field.name)),
-                        )
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .child(SharedString::from(field.name))
+                        })
                         .child(
                             div()
                                 .flex_none()
