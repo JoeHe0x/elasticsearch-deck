@@ -23,21 +23,38 @@ pub struct Paint {
 }
 
 /// Kibana Console's roles (method accent, url accent-secondary, keys danger, values primary, numbers
-/// accent) with the Borealis hex values of EUI's light (`*100`) and dark (`*60`) text colors.
+/// accent). The light values are Borealis's `*100` text colors as published. The dark values start
+/// from its `*60` colors but are pulled toward grey: at full saturation, six hues of the same
+/// brightness on a near-black ground vibrate and none of them leads. Hues keep their roles; each
+/// stays above 4.5:1 against the panel (see the test).
 /// Fixed rather than taken from the theme's accents, which are tuned for UI chrome.
 pub fn color(token: Token, dark: bool) -> Hsla {
-    let (d, l) = match token {
-        Token::Method | Token::Number => (0xEE72A6, 0xA11262),
-        Token::Target => (0xFCD883, 0x825803),
-        Token::Endpoint => (0x16C5C0, 0x047471),
-        Token::Query => (0x98A8C3, 0x516381),
-        Token::Key => (0xF6726A, 0xA71627),
-        Token::Property => (0xB794F6, 0x6F42C1),
-        Token::Field => (0x24C292, 0x09724D),
-        Token::String | Token::Keyword => (0x61A2FF, 0x1750BA),
-    };
-    rgb(if dark { d } else { l }).into()
+    rgb(hex(token, dark)).into()
 }
+
+/// [`color`] as `0xRRGGBB`, so the palette can be checked without a window.
+fn hex(token: Token, dark: bool) -> u32 {
+    let (d, l) = match token {
+        Token::Method | Token::Number => (DARK_PINK, 0xA11262),
+        Token::Target => (DARK_GOLD, 0x825803),
+        Token::Endpoint => (DARK_TEAL, 0x047471),
+        Token::Query => (DARK_SLATE, 0x516381),
+        Token::Key => (DARK_CORAL, 0xA71627),
+        Token::Property => (DARK_VIOLET, 0x6F42C1),
+        Token::Field => (DARK_GREEN, 0x09724D),
+        Token::String | Token::Keyword => (DARK_BLUE, 0x1750BA),
+    };
+    if dark { d } else { l }
+}
+
+const DARK_PINK: u32 = 0xE48BB0;
+const DARK_GOLD: u32 = 0xE3C98B;
+const DARK_TEAL: u32 = 0x62C3BE;
+const DARK_SLATE: u32 = 0x9DA9BE;
+const DARK_CORAL: u32 = 0xE8847E;
+const DARK_VIOLET: u32 = 0xB9A1EC;
+const DARK_GREEN: u32 = 0x57BF9C;
+const DARK_BLUE: u32 = 0x7DAAEE;
 
 /// The editor's style for `token`. Shared with surfaces that show a request line outside the
 /// editor — the title bar's crumb — so both read the same instead of one flat string.
@@ -104,5 +121,64 @@ impl Paint {
                 .with_color(color)
         });
         self.active.set(tint.into_iter().collect(), cx);
+    }
+}
+
+/// WCAG contrast ratio of two sRGB `0xRRGGBB` colors.
+#[cfg(test)]
+pub(crate) fn contrast(a: u32, b: u32) -> f32 {
+    let luminance = |hex: u32| {
+        let channel = |shift: u32| {
+            let c = ((hex >> shift) & 0xFF) as f32 / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The extreme grounds text can sit on, where contrast is lowest: in dark mode the active line
+/// over the panel with the request outline's lift; in light mode the window ground, which is a
+/// shade darker than the white panel.
+#[cfg(test)]
+pub(crate) const DARK_LIGHTEST_GROUND: u32 = 0x262626;
+#[cfg(test)]
+pub(crate) const LIGHT_DARKEST_GROUND: u32 = 0xF2F2F2;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every role stays readable (AA, 4.5:1) in both modes. Softening the dark palette, or taking
+    /// the light one as published, must not make any role unreadable.
+    #[test]
+    fn every_syntax_color_stays_readable_in_both_modes() {
+        let tokens = [
+            Token::Method,
+            Token::Target,
+            Token::Endpoint,
+            Token::Query,
+            Token::Key,
+            Token::Property,
+            Token::Field,
+            Token::String,
+            Token::Number,
+            Token::Keyword,
+        ];
+        for token in tokens {
+            for (dark, ground) in [(true, DARK_LIGHTEST_GROUND), (false, LIGHT_DARKEST_GROUND)] {
+                let ratio = contrast(hex(token, dark), ground);
+                assert!(
+                    ratio >= 4.5,
+                    "{token:?} is {ratio:.2}:1 in {} mode, below AA",
+                    if dark { "dark" } else { "light" }
+                );
+            }
+        }
     }
 }

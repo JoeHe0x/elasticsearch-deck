@@ -46,8 +46,9 @@ impl Surfaces {
 fn derive(background: Hsla, foreground: Hsla, blue: Hsla, dark: bool) -> Surfaces {
     if dark {
         // Panels lift off the near-black ground; headers, insets and popovers lift again so they
-        // stay distinguishable without borders or shadows.
-        let panel = background.blend(foreground.opacity(0.07));
+        // stay distinguishable without borders or shadows. The lift is small: text on a lighter
+        // grey loses contrast, and a panel only has to read as above the ground, not as grey.
+        let panel = background.blend(foreground.opacity(0.05));
         Surfaces {
             ground: background,
             panel,

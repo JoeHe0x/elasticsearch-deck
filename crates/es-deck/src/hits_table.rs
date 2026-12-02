@@ -236,7 +236,7 @@ impl TableDelegate for HitsTable {
             .overflow_hidden()
             .text_ellipsis()
             .whitespace_nowrap()
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .child(name)
             .when_some(tip, |d, tip| {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -253,11 +253,16 @@ impl TableDelegate for HitsTable {
         let text = self.rows[row_ix][col_ix].clone();
         let kind = self.kinds[row_ix][col_ix];
         let theme = cx.theme();
-        // Values that line up by character (ids, numbers, structures) read better in mono.
+        // Values that line up by character (ids, numbers, structures) read better in mono. Words
+        // do not: a whole column of long names in a wide mono face is a wall of grey.
+        let name = self.names[col_ix].as_str();
         let mono = matches!(
             kind,
-            CellKind::Number | CellKind::Bool | CellKind::Array(_) | CellKind::Object
-        ) || matches!(self.names[col_ix].as_str(), "_id" | "_index");
+            CellKind::Number | CellKind::Array(_) | CellKind::Object
+        ) || name == "_id";
+        // Metadata (`_index`, `_score`, ...) repeats down the column and rarely decides what to
+        // read; quieting it lets the document's own fields lead. `_id` stays: it is the key.
+        let meta = name.starts_with('_') && name != "_id";
         let cell = div()
             .id(("cell", row_ix * self.columns.len() + col_ix))
             .w_full()
@@ -265,7 +270,11 @@ impl TableDelegate for HitsTable {
             .overflow_hidden()
             .text_ellipsis()
             .whitespace_nowrap()
-            .when(mono, |c| c.font_family(theme.mono_font_family.clone()));
+            .when(mono, |c| {
+                c.font_family(theme.mono_font_family.clone())
+                    .text_size(theme.mono_font_size)
+            })
+            .when(meta, |c| c.text_color(theme.muted_foreground));
         let cell = match kind {
             CellKind::Null => cell.text_color(theme.muted_foreground).child("null"),
             CellKind::Missing => cell,

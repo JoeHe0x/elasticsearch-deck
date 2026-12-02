@@ -4,11 +4,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use gpui_kit::component::highlighter::ThemeStyle;
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Window, px};
+use gpui_kit::{App, Window, px, rgb};
 use serde::{Deserialize, Serialize};
 
+use crate::fonts;
 use crate::surface::Surfaces;
 
 /// What the user chose. `System` follows the OS now and whenever it changes.
@@ -75,8 +77,8 @@ impl Pref {
     }
 }
 
-/// Applies `pref`, then the look the rest of the app expects: the radii the kit resets on every
-/// theme load, the island surfaces, and scrollbars that show a long response has more.
+/// Applies `pref`, then the look the rest of the app expects: the bundled fonts, the radii the kit
+/// resets on every theme load, the island surfaces, and scrollbars that show a long response has more.
 pub fn apply(pref: Pref, window: Option<&mut Window>, cx: &mut App) {
     match pref {
         Pref::System => Theme::sync_system_appearance(window, cx),
@@ -84,12 +86,30 @@ pub fn apply(pref: Pref, window: Option<&mut Window>, cx: &mut App) {
         Pref::Dark => Theme::change(ThemeMode::Dark, window, cx),
     }
     Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
+    let families = fonts::families(cx);
     Theme::update(cx, |theme| {
+        if let Some((sans, mono)) = families {
+            theme.font_family = sans;
+            theme.mono_font_family = mono;
+        }
         // Controls use the small radius; islands and dialogs use the large one. Sharing a single
         // 8px radius made a row, a tab and a whole panel read as the same kind of object.
         theme.radius = px(6.0);
         theme.radius_lg = px(10.0);
         let surfaces = Surfaces::new(theme);
+        // The kit's primary text is neutral-50 / neutral-950: nearly pure white or black. At that
+        // contrast every row, cell and key is equally loud and strokes bloom against the ground,
+        // so nothing leads. One step softer, with `muted_foreground` below it, gives the tiers.
+        theme.foreground = rgb(if theme.is_dark() {
+            TEXT_DARK
+        } else {
+            TEXT_LIGHT
+        })
+        .into();
+        // The kit's default row line and stripe are indistinguishable from the panel (measured:
+        // the same RGB), so rows were separated by padding alone.
+        theme.tokens.table_row_border = theme.foreground.opacity(0.08).into();
+        theme.tokens.table_even = theme.foreground.opacity(0.025).into();
         // The kit paints the title bar, status bar, table and popovers from these tokens. Point
         // them at the same surfaces the hand-built islands use, or the chrome drifts from the
         // cards it sits next to.
@@ -109,11 +129,44 @@ pub fn apply(pref: Pref, window: Option<&mut Window>, cx: &mut App) {
         // The editor paints its own background from the highlight theme. If it keeps the theme
         // background, the editor becomes a dark well inside a lighter panel instead of sharing
         // the panel's surface.
+        let dark = theme.is_dark();
         let highlight = Arc::make_mut(&mut theme.highlight_theme);
         highlight.style.editor_background = Some(surfaces.panel);
         highlight.style.editor_gutter_background = Some(surfaces.panel);
         highlight.style.editor_active_line = Some(surfaces.header);
+        // Braces, colons and commas are structure, not content. At full text brightness they
+        // compete with the keys and values the highlight colors are meant to lead with.
+        if let Some(style) = punctuation_style(dark) {
+            let syntax = &mut highlight.style.syntax;
+            syntax.punctuation = Some(style);
+            syntax.punctuation_bracket = Some(style);
+            syntax.punctuation_delimiter = Some(style);
+        }
+        theme.mono_font_size = px(MONO_SIZE);
     });
+}
+
+/// Primary text in dark mode: neutral-200. The kit's neutral-50 is nearly pure white.
+const TEXT_DARK: u32 = 0xE5E5E5;
+/// Primary text in light mode: neutral-800. The kit's neutral-950 is nearly pure black.
+const TEXT_LIGHT: u32 = 0x262626;
+/// Editor punctuation. Quieter than the keys and values, but still text: each is at least 4.5:1
+/// on the lightest (dark) or darkest (light) ground it sits on. One value cannot do both; a grey
+/// bright enough on near-black is too pale on white.
+const PUNCTUATION_DARK: u32 = 0x929292;
+const PUNCTUATION_LIGHT: u32 = 0x6B6B6B;
+/// Code size. Geist Mono's advance is wider than Consolas's, so the kit's 13px reads loose.
+const MONO_SIZE: f32 = 12.5;
+
+/// The kit keeps a syntax style's fields private; its theme files are the supported way to build
+/// one, so this goes through the same deserializer.
+fn punctuation_style(dark: bool) -> Option<ThemeStyle> {
+    let hex = if dark {
+        PUNCTUATION_DARK
+    } else {
+        PUNCTUATION_LIGHT
+    };
+    serde_json::from_value(serde_json::json!({ "color": format!("#{hex:06X}") })).ok()
 }
 
 #[cfg(test)]
@@ -136,6 +189,24 @@ mod tests {
         std::fs::write(&path, "blue").unwrap();
         assert_eq!(Pref::load(&path), Pref::System, "unreadable choice");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The style is built by deserializing a color string; a format the kit stops accepting would
+    /// silently leave punctuation at full brightness.
+    #[test]
+    fn the_punctuation_style_builds() {
+        assert!(punctuation_style(true).is_some());
+        assert!(punctuation_style(false).is_some());
+    }
+
+    /// Punctuation is dimmed on purpose, but not below AA: it is still read to find a bracket.
+    #[test]
+    fn punctuation_stays_readable_in_both_modes() {
+        use crate::paint::{DARK_LIGHTEST_GROUND, LIGHT_DARKEST_GROUND, contrast};
+        let dark = contrast(PUNCTUATION_DARK, DARK_LIGHTEST_GROUND);
+        let light = contrast(PUNCTUATION_LIGHT, LIGHT_DARKEST_GROUND);
+        assert!(dark >= 4.5, "dark punctuation is {dark:.2}:1");
+        assert!(light >= 4.5, "light punctuation is {light:.2}:1");
     }
 
     #[test]

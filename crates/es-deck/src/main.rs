@@ -8,6 +8,7 @@ mod connect;
 mod console;
 mod data_browser;
 mod flagged_lines;
+mod fonts;
 mod history_list;
 mod hits_table;
 mod library;
@@ -21,7 +22,7 @@ mod targets;
 use anyhow::{Context as _, Result};
 use es_dsl_core::{Index, parse_version};
 use gpui_kit::component::TitleBar;
-use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{AppContext as _, Bounds, TextRenderingMode, WindowBounds, WindowOptions, px, size};
 
 fn main() -> Result<()> {
     let config = dirs::config_dir()
@@ -49,6 +50,11 @@ fn main() -> Result<()> {
         .with_assets(assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // Before any theme is applied: `appearance::apply` names the families only if they exist.
+            fonts::install(cx);
+            // ClearType puts colored fringes on light text over a dark ground, which reads as
+            // rough next to the grayscale antialiasing browsers use for such text.
+            cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
             console::bind_keys(cx);
             // Bindings first, then menus; `AppMenuBar` (Windows and Linux) reads them from the global state.
             console::set_menus(cx, false);
