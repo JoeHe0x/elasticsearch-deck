@@ -21,6 +21,7 @@ use gpui_kit::component::input::{
     Editor, EditorState, Enter, Input, InputEditsEvent, InputEvent, InputState, ShowCompletions,
     ShowHover,
 };
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::list::{List, ListEvent, ListState};
 use gpui_kit::component::live_region::LiveRegion;
@@ -43,7 +44,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton,
+    Hsla, InteractiveElement as _, IntoElement, KeyBinding, Keystroke, Menu, MenuItem, MouseButton,
     MouseDownEvent, ParentElement as _, Pixels, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledText, Task, TestSupportExt as _, Window,
     actions, div, rems,
@@ -300,6 +301,17 @@ enum Run {
         found: Option<String>,
     },
     Failed(SharedString),
+}
+
+/// One key cap per keystroke of a binding string such as `ctrl-k ctrl-i`. A stroke the keymap
+/// would not parse is shown as written rather than dropped.
+fn key_caps(keys: &'static str) -> Vec<Kbd> {
+    keys.split_whitespace()
+        .map(|stroke| match Keystroke::parse(stroke) {
+            Ok(parsed) => Kbd::new(parsed),
+            Err(_) => Kbd::label(stroke.to_string()),
+        })
+        .collect()
 }
 
 /// A tab-menu item that runs `run` for the tab called `name`. The name, not an index, is what the
@@ -2143,11 +2155,14 @@ impl Console {
 
     fn show_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.open_dialog(cx, move |dialog, _, _| {
-            let line = |keys: String, what: &'static str| {
+            // The keys come from the strings the bindings were made with, so this list cannot
+            // drift from what actually works.
+            let line = |keys: &'static str, what: &'static str| {
                 div()
                     .flex()
+                    .items_center()
                     .gap_4()
-                    .child(div().w_40().child(keys))
+                    .child(div().w_48().flex().gap_1().children(key_caps(keys)))
                     .child(what)
             };
             dialog.title("Shortcuts").child(
@@ -2155,12 +2170,14 @@ impl Console {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(line(SEND_SHORTCUT.into(), "Send the request at the cursor"))
-                    .child(line(FORMAT_SHORTCUT.into(), "Re-indent the request body"))
+                    .child(line(SEND_KEY, "Send the request at the cursor"))
+                    .child(line(FORMAT_KEY, "Re-indent the request body"))
                     .child(line(
-                        HOVER_SHORTCUT.into(),
+                        HOVER_KEY,
                         "Show documentation for the word at the cursor",
-                    )),
+                    ))
+                    .child(line(FOLD_KEY, "Fold every block in the editor"))
+                    .child(line(UNFOLD_KEY, "Unfold every block in the editor")),
             )
         });
     }
@@ -3425,11 +3442,6 @@ impl Console {
 const FORMAT_SHORTCUT: &str = "Cmd+Shift+F";
 #[cfg(not(target_os = "macos"))]
 const FORMAT_SHORTCUT: &str = "Ctrl+Shift+F";
-
-#[cfg(target_os = "macos")]
-const HOVER_SHORTCUT: &str = "Cmd+K Cmd+I";
-#[cfg(not(target_os = "macos"))]
-const HOVER_SHORTCUT: &str = "Ctrl+K Ctrl+I";
 
 #[cfg(target_os = "macos")]
 const SEND_SHORTCUT: &str = "Cmd+Enter";
@@ -5397,6 +5409,28 @@ mod tests {
             assert_eq!(menu.find(2usize).disabled(), Some(true));
         })
         .unwrap();
+    }
+
+    /// Every key the app binds parses, and a chord gets one cap per keystroke: the shortcuts
+    /// dialog draws them from the same strings the bindings were made with.
+    #[test]
+    fn the_bound_keys_become_one_key_cap_per_keystroke() {
+        let keys = [
+            SEND_KEY,
+            FORMAT_KEY,
+            HOVER_KEY,
+            FOLD_KEY,
+            UNFOLD_KEY,
+            CLOSE_TAB_KEY,
+        ];
+        for keys in keys {
+            for stroke in keys.split_whitespace() {
+                assert!(Keystroke::parse(stroke).is_ok(), "{stroke:?} in {keys:?}");
+            }
+            assert_eq!(key_caps(keys).len(), keys.split_whitespace().count());
+        }
+        assert_eq!(key_caps(SEND_KEY).len(), 1);
+        assert_eq!(key_caps(HOVER_KEY).len(), 2);
     }
 
     /// Whether the editor still hides a line: opening what covers it is the only way to ask, and
