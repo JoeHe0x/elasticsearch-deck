@@ -84,6 +84,8 @@ actions!(
     [
         Send,
         Format,
+        FoldAll,
+        UnfoldAll,
         Newline,
         AcceptCompletion,
         CancelRequest,
@@ -116,6 +118,8 @@ fn view_menu(pref: Pref, readonly: bool, settings: bool) -> Menu {
         MenuItem::separator(),
         MenuItem::action("Format body", Format),
         MenuItem::action("Show documentation", ShowHover),
+        MenuItem::action("Fold all", FoldAll),
+        MenuItem::action("Unfold all", UnfoldAll),
         MenuItem::separator(),
         MenuItem::action("Toggle tree", ToggleTree),
         MenuItem::action("History…", ShowHistory),
@@ -201,6 +205,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(SEND_KEY, Send, Some("Input")),
         KeyBinding::new(FORMAT_KEY, Format, Some("Input")),
         KeyBinding::new(HOVER_KEY, ShowHover, Some("Input && mode == editor")),
+        KeyBinding::new(FOLD_KEY, FoldAll, Some("Input && mode == editor")),
+        KeyBinding::new(UNFOLD_KEY, UnfoldAll, Some("Input && mode == editor")),
         KeyBinding::new("enter", Newline, Some("Input")),
         KeyBinding::new("tab", AcceptCompletion, Some("Input")),
         KeyBinding::new(
@@ -239,6 +245,17 @@ const FORMAT_KEY: &str = "ctrl-shift-f";
 const HOVER_KEY: &str = "cmd-k cmd-i";
 #[cfg(not(target_os = "macos"))]
 const HOVER_KEY: &str = "ctrl-k ctrl-i";
+
+/// Chords too, and the same ones VS Code uses for these two commands.
+#[cfg(target_os = "macos")]
+const FOLD_KEY: &str = "cmd-k cmd-0";
+#[cfg(not(target_os = "macos"))]
+const FOLD_KEY: &str = "ctrl-k ctrl-0";
+
+#[cfg(target_os = "macos")]
+const UNFOLD_KEY: &str = "cmd-k cmd-j";
+#[cfg(not(target_os = "macos"))]
+const UNFOLD_KEY: &str = "ctrl-k ctrl-j";
 
 #[cfg(target_os = "macos")]
 const CLOSE_TAB_KEY: &str = "cmd-w";
@@ -2102,6 +2119,28 @@ impl Console {
         });
     }
 
+    /// Folds or unfolds every block of the editor that has focus: the response when it does,
+    /// otherwise the request editor, which is where the menu bar's commands land too.
+    fn fold_editor(&mut self, fold: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // The filter box of a Data Browser shares the key context; its keys are not console keys.
+        if self.browsers.contains_key(&self.active) {
+            return;
+        }
+        let response_focused = self.response.read(cx).focus_handle(cx).is_focused(window);
+        let editor = if response_focused {
+            &self.response
+        } else {
+            &self.editor
+        };
+        editor.update(cx, |state, cx| {
+            if fold {
+                state.fold_all(cx)
+            } else {
+                state.unfold_all(cx)
+            }
+        });
+    }
+
     fn show_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.open_dialog(cx, move |dialog, _, _| {
             let line = |keys: String, what: &'static str| {
@@ -3538,6 +3577,12 @@ impl Render for Console {
             }))
             .on_action(cx.listener(|this, _: &Send, window, cx| this.send(window, cx)))
             .on_action(cx.listener(|this, _: &Format, window, cx| this.format(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &FoldAll, window, cx| this.fold_editor(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &UnfoldAll, window, cx| this.fold_editor(false, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Newline, window, cx| this.newline(window, cx)))
             .on_action(cx.listener(|this, _: &AcceptCompletion, window, cx| {
                 this.accept_completion(window, cx)
@@ -5352,6 +5397,109 @@ mod tests {
             assert_eq!(menu.find(2usize).disabled(), Some(true));
         })
         .unwrap();
+    }
+
+    /// Whether the editor still hides a line: opening what covers it is the only way to ask, and
+    /// it opens it, so this is only for the last look at a test.
+    fn hides_line(cx: &mut TestAppContext, editor: &Entity<EditorState>, line: u32) -> bool {
+        cx.update(|cx| {
+            editor.update(cx, |state, cx| {
+                state.unfold_at(lsp_types::Position::new(line, 0), cx)
+            })
+        })
+    }
+
+    /// The fold chords reach the request editor through the real bindings: one folds every block,
+    /// the other opens them again.
+    #[gpui_kit::test]
+    fn the_fold_chords_fold_and_unfold_the_request_editor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(bind_keys);
+        let (window, console) = console_window(cx);
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        let doc = "POST idx/_search\n{\n  \"query\": {\n    \"match_all\": {}\n  }\n}";
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            editor.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_value(doc, window, cx);
+                state.set_selected_range(0..0, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| !editor.read(cx).fold_candidates().is_empty()),
+            "the body has blocks to fold"
+        );
+        let press = |cx: &mut TestAppContext, keys: &'static str| {
+            cx.update_window(window, |_, window, cx| {
+                for key in keys.split_whitespace() {
+                    window.press(key, cx);
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        // Line 3 sits inside two blocks; it is hidden only when they are folded.
+        press(cx, FOLD_KEY);
+        assert!(hides_line(cx, &editor, 3), "the chord folded the blocks");
+        press(cx, FOLD_KEY);
+        press(cx, UNFOLD_KEY);
+        assert!(!hides_line(cx, &editor, 3), "the other chord opened them");
+    }
+
+    /// The same commands act on the response when that is what has focus, and on the request
+    /// editor otherwise, so the menu bar's items have somewhere to land.
+    #[gpui_kit::test]
+    fn folding_follows_the_focused_editor(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let (request, response) = cx.update(|cx| {
+            (
+                console.read(cx).editor.clone(),
+                console.read(cx).response.clone(),
+            )
+        });
+        let doc = "{\n  \"a\": {\n    \"b\": 1\n  }\n}";
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            // The response editor only parses once it is shown, which takes a finished request.
+            console.update(cx, |this, _| {
+                this.run = Run::Done {
+                    status: 200,
+                    took: Duration::from_millis(1),
+                    bytes: doc.len(),
+                    cut: false,
+                    found: None,
+                };
+            });
+            window.render_frame(cx);
+            for editor in [&request, &response] {
+                editor.update(cx, |state, cx| state.set_value(doc, window, cx));
+            }
+            response.update(cx, |state, cx| state.focus(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| this.fold_editor(true, window, cx))
+        })
+        .unwrap();
+        assert!(hides_line(cx, &response, 2), "the focused response folded");
+        assert!(
+            !hides_line(cx, &request, 2),
+            "the request editor was left alone"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            request.update(cx, |state, cx| state.focus(window, cx));
+            console.update(cx, |this, cx| this.fold_editor(true, window, cx))
+        })
+        .unwrap();
+        assert!(
+            hides_line(cx, &request, 2),
+            "without response focus it is the request editor"
+        );
     }
 
     /// The chord asks the hover provider about the word at the caret and opens its popover, as
