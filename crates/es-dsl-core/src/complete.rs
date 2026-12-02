@@ -1073,7 +1073,7 @@ mod tests {
     fn table() {
         use NoCompletion::*;
         let ok = |v: &[&str]| Ok(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        let cases: [(&str, Result<Vec<String>, NoCompletion>); 19] = [
+        let cases: [(&str, Result<Vec<String>, NoCompletion>); 20] = [
             (
                 "GET idx/_search\n{|",
                 ok(&["explain", "mode", "open", "order", "query", "size"]),
@@ -1082,6 +1082,10 @@ mod tests {
             ("GET idx/_search\n{\"query\": {|", ok(&["bool", "match"])),
             (
                 "GET idx/_search\n{\"query\": {\"bool\": {\"must\": {|",
+                ok(&["bool", "match"]),
+            ),
+            (
+                "GET idx/_search\n{\n  \"query\": {\n    \"bool\": {\n      \"must\": {\n        |\n      }\n    }\n  }\n}",
                 ok(&["bool", "match"]),
             ),
             (

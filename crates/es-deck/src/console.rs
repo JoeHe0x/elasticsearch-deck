@@ -129,6 +129,7 @@ fn request_menu(readonly: bool) -> Menu {
         MenuItem::action("Send", Send),
         MenuItem::action("Cancel", CancelRequest),
         MenuItem::action("Format body", Format),
+        MenuItem::action("Suggest completions", ShowCompletions),
         MenuItem::action("Show documentation", ShowHover),
         MenuItem::separator(),
         MenuItem::action("Readonly", ToggleReadonly).checked(readonly),
@@ -217,9 +218,10 @@ pub fn set_menus(cx: &mut App, readonly: bool) {
 
 /// Binds Ctrl/Cmd+Enter to [`Send`] and Ctrl/Cmd+Shift+F to [`Format`] inside editors. It must run
 /// after `gpui_kit::init`: a later binding wins over the editor's own Ctrl/Cmd+Enter, which would
-/// insert a newline. Ctrl+Space asks for completions where no character has been typed yet. The
-/// kit gives [`ShowHover`] no key, so the chord that opens the documentation at the caret is
-/// bound here.
+/// insert a newline. Ctrl+Space asks for completions where no character has been typed yet;
+/// Ctrl+I is the same command, because the Chinese IME on Windows takes Ctrl+Space to switch
+/// languages before the app sees it; an input method does not process Ctrl+letter chords. The kit gives [`ShowHover`] no key, so the chord that
+/// opens the documentation at the caret is bound here.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(SEND_KEY, Send, Some("Input")),
@@ -234,6 +236,7 @@ pub fn bind_keys(cx: &mut App) {
             ShowCompletions,
             Some("Input && mode == editor"),
         ),
+        KeyBinding::new("ctrl-i", ShowCompletions, Some("Input && mode == editor")),
         KeyBinding::new(OPEN_BROWSER_KEY, OpenInDataBrowser, Some("List")),
         KeyBinding::new(SEND_KEY, OpenInRestConsole, Some("List")),
         KeyBinding::new("ctrl-tab", NextTab, None),
@@ -341,6 +344,7 @@ fn editor_menu_entries(request: bool) -> Vec<Option<(&'static str, Box<dyn Actio
     if request {
         entries.push(Some(("Send request", Box::new(Send))));
         entries.push(Some(("Format body", Box::new(Format))));
+        entries.push(Some(("Suggest completions", Box::new(ShowCompletions))));
         entries.push(Some(("Show documentation", Box::new(ShowHover))));
         entries.push(None);
     }
@@ -4078,7 +4082,7 @@ mod tests {
 
     /// A bare quote must not open the menu: with nothing typed the kit preselects its first item,
     /// so the next Enter would insert it (and its `: `) instead of breaking the line. Typing a
-    /// character still asks, and so does Ctrl+Space.
+    /// character still asks, and so do Ctrl+Space and Ctrl+I.
     #[gpui_kit::test]
     fn a_bare_quote_does_not_open_the_menu(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -4162,6 +4166,31 @@ mod tests {
                 .unwrap();
             cx.run_until_parked();
         };
+
+        // Ctrl+I is the same command, for keyboards where an input method takes Ctrl+Space;
+        // with nothing typed it still lists every key of the current object.
+        cx.update_window(window, |_, window, cx| window.press("ctrl-i", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(menu_open(cx), "Ctrl+I did not open the menu");
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!menu_open(cx), "Escape did not close the menu");
+        // The Request menu and the right-click menu dispatch the same action; it has to reach the
+        // focused editor, which is where the command lives.
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(ShowCompletions), cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            menu_open(cx),
+            "Suggest completions did not reach the editor"
+        );
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.run_until_parked();
 
         // `query` and `term` in turn, each accepted from a typed prefix.
         for (prefix, key) in [("q", "query"), ("t", "term")] {
@@ -5717,6 +5746,7 @@ mod tests {
             vec![
                 Some(("Send request", Send.name())),
                 Some(("Format body", Format.name())),
+                Some(("Suggest completions", ShowCompletions.name())),
                 Some(("Show documentation", ShowHover.name())),
                 None,
                 Some(("Fold all", FoldAll.name())),
@@ -6270,6 +6300,7 @@ mod tests {
                 "Send",
                 "Cancel",
                 "Format body",
+                "Suggest completions",
                 "Show documentation",
                 "Readonly",
             ],
