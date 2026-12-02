@@ -612,13 +612,7 @@ impl Console {
         targets.update(cx, |list, _| {
             list.delegate_mut()
                 .set_menu(std::rc::Rc::new(move |op, name, window, cx| {
-                    let _ = owner.update(cx, |this, cx| match op {
-                        ConsoleOp::Rename => this.rename_console(name, window, cx),
-                        ConsoleOp::Delete => this.delete_console(name, cx),
-                        ConsoleOp::OpenBrowser => this.open_browser(name, cx),
-                        ConsoleOp::OpenConsole => this.open_named(name, cx),
-                        ConsoleOp::ToggleFields => this.toggle_fields(&name, cx),
-                    });
+                    let _ = owner.update(cx, |this, cx| this.run_tree_op(op, name, window, cx));
                 }));
         });
         cx.subscribe(&targets, |this, list, ev: &ListEvent, cx| {
@@ -1710,14 +1704,14 @@ impl Console {
                                 rename.update(cx, |this, cx| this.rename_console(name, window, cx))
                             }),
                         )
-                        .item(
-                            PopupMenuItem::new("Delete")
-                                .danger()
-                                .on_click(move |_, _, cx| {
-                                    let name = delete_name.clone();
-                                    delete.update(cx, |this, cx| this.delete_console(name, cx))
-                                }),
-                        )
+                        .item(PopupMenuItem::new("Delete").danger().on_click(
+                            move |_, window, cx| {
+                                let name = delete_name.clone();
+                                delete.update(cx, |this, cx| {
+                                    this.confirm_delete_console(name, window, cx)
+                                })
+                            },
+                        ))
                 })
                 .into_any_element()
             }))
@@ -1889,6 +1883,52 @@ impl Console {
     fn save_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value().to_string();
         self.store(Kind::Console, text, window, cx);
+    }
+
+    /// What a choice in a tree row's menu does to the row called `name`.
+    fn run_tree_op(
+        &mut self,
+        op: ConsoleOp,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match op {
+            ConsoleOp::Rename => self.rename_console(name, window, cx),
+            ConsoleOp::Delete => self.confirm_delete_console(name, window, cx),
+            ConsoleOp::OpenBrowser => self.open_browser(name, cx),
+            ConsoleOp::OpenConsole => self.open_named(name, cx),
+            ConsoleOp::ToggleFields => self.toggle_fields(&name, cx),
+        }
+    }
+
+    /// Asks before removing the console called `name`: its text is kept nowhere else. Both menus
+    /// that offer Delete come here; only the confirm button reaches [`Console::delete_console`].
+    fn confirm_delete_console(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The default console always exists.
+        if name == saved::AUTO_CONSOLE {
+            return;
+        }
+        let this = cx.entity();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+            let (this, name) = (this.clone(), name.clone());
+            alert
+                .title(format!("Delete console \"{name}\"?"))
+                .description(
+                    "The requests written in it are removed. Sent requests stay in the history.",
+                )
+                .ok_text("Delete console")
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    this.update(cx, |this, cx| this.delete_console(name.clone(), cx));
+                    true
+                })
+        });
     }
 
     /// Removes the console called `name`, closing its tab.
@@ -5199,6 +5239,105 @@ mod tests {
             assert!(window.try_find_by_label("Delete").is_some());
         })
         .unwrap();
+    }
+
+    /// Whether the saved console `logs` is still stored, and whether its tab is still open.
+    fn logs_state(cx: &mut TestAppContext, console: &Entity<Console>) -> (bool, bool) {
+        cx.update(|cx| {
+            let console = console.read(cx);
+            let stored = console.library.read(cx).console("c1", "logs").is_some();
+            (stored, console.tabs.iter().any(|t| t == "logs"))
+        })
+    }
+
+    /// Delete in the tab menu asks first, naming the console; cancelling keeps it, and only the
+    /// confirm button removes it and closes its tab.
+    #[gpui_kit::test]
+    fn deleting_a_console_from_the_tab_menu_asks_first(cx: &mut TestAppContext) {
+        let (window, console) = three_tabs(cx, "Default");
+        cx.update(|cx| {
+            let library = console.read(cx).library.clone();
+            library.update(cx, |library, cx| {
+                library.set_console("c1", "logs", "GET _cat/indices", cx)
+            });
+        });
+        assert_eq!(logs_state(cx, &console), (true, true));
+
+        open_tab_menu(cx, window, "logs");
+        cx.update_window(window, |_, window, cx| {
+            assert_eq!(
+                window.within("popup-menu").find(5usize).label(),
+                Some("Delete")
+            );
+            window.within("popup-menu").click(5usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Delete console \"logs\"?")
+                    .is_some(),
+                "the dialog names the console"
+            );
+            // The toolbar has its own Cancel, so the button is looked up inside the dialog.
+            window.within("dialog").click("cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(logs_state(cx, &console), (true, true), "cancel keeps it");
+
+        open_tab_menu(cx, window, "logs");
+        cx.update_window(window, |_, window, cx| {
+            window.within("popup-menu").click(5usize, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("dialog").click("ok", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            logs_state(cx, &console),
+            (false, false),
+            "confirm removes it"
+        );
+    }
+
+    /// Delete in a tree row's menu asks first too, and the default console, which always exists,
+    /// is never offered the question.
+    #[gpui_kit::test]
+    fn deleting_a_console_from_the_tree_asks_first(cx: &mut TestAppContext) {
+        let (window, console) = three_tabs(cx, "Default");
+        cx.update(|cx| {
+            let library = console.read(cx).library.clone();
+            library.update(cx, |library, cx| {
+                library.set_console("c1", "logs", "GET _cat/indices", cx)
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| {
+                this.run_tree_op(ConsoleOp::Delete, saved::AUTO_CONSOLE.into(), window, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("dialog").is_none(), "nothing to ask");
+            console.update(cx, |this, cx| {
+                this.run_tree_op(ConsoleOp::Delete, "logs".into(), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(logs_state(cx, &console), (true, true), "asked, not deleted");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("dialog").click("ok", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(logs_state(cx, &console), (false, false));
     }
 
     /// The last tab has nothing to its right, so that command is unavailable there.
