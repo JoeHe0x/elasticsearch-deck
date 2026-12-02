@@ -22,6 +22,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::list::{List, ListEvent, ListState};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::{
     AppMenuBar, ContextMenuExt as _, DropdownMenu as _, PopupMenuItem,
 };
@@ -287,6 +288,55 @@ fn tab_menu_item(
         .on_click(move |_, _, cx| console.update(cx, |this, cx| run(this, &name, cx)))
 }
 
+/// What the status region tells a screen reader, and whether it is urgent. The bar draws the same
+/// outcome as separate pieces (code, time, size), which a reader would meet one by one and never
+/// as a change; this is the one sentence for it. A send that was stopped before it ran wins over
+/// the last run, because it is what the user just did. Nothing to say is the empty string, which
+/// announces nothing.
+fn announcement(run: &Run, notice: Option<&SharedString>) -> (SharedString, bool) {
+    if let Some(notice) = notice {
+        return (notice.clone(), true);
+    }
+    match run {
+        Run::Idle => (SharedString::default(), false),
+        Run::Sending => ("Sending request".into(), false),
+        Run::Failed(why) => (why.clone(), true),
+        Run::Done {
+            status,
+            took,
+            bytes,
+            cut,
+            found,
+        } => {
+            let mut text = format!(
+                "Response {status}, {} ms, {}",
+                took.as_millis(),
+                human_size(*bytes)
+            );
+            if let Some(found) = found {
+                text.push_str(", ");
+                text.push_str(found);
+            }
+            if *cut {
+                text.push_str(", showing the first 2 MB");
+            }
+            (text.into(), false)
+        }
+    }
+}
+
+/// The live region that carries [`announcement`] to assistive technology. It is drawn nowhere:
+/// the bar already shows the outcome, and this node only reports it as a change of text. Its id
+/// stays the same from frame to frame, since a new node would not count as a change.
+fn status_region(run: &Run, notice: Option<&SharedString>) -> LiveRegion {
+    let (said, urgent) = announcement(run, notice);
+    let region = LiveRegion::new("run-announcement", said)
+        .absolute()
+        .size_0()
+        .overflow_hidden();
+    if urgent { region.assertive() } else { region }
+}
+
 /// The notification id of a request that was stopped before it ran; see [`Console::fail`].
 struct FailureNote;
 
@@ -391,6 +441,9 @@ pub struct Console {
     /// request, hands the title bar back to the console.
     tree_crumb: Option<TreeCrumb>,
     run: Run,
+    /// Why the last send was stopped before it ran, for the status region: the toast that says it
+    /// too is not announced by the kit. Cleared when a request is sent or the tab changes.
+    notice: Option<SharedString>,
     /// The in-flight request; dropping it aborts the call.
     sending: Option<Task<()>>,
     index: Arc<Index>,
@@ -698,6 +751,7 @@ impl Console {
             caret: 0,
             tree_crumb: None,
             run: Run::Idle,
+            notice: None,
             sending: None,
             index: Arc::new(index),
             client,
@@ -893,6 +947,7 @@ impl Console {
         }
         self.remember(&req, cx);
         self.run = Run::Sending;
+        self.notice = None;
         // A new answer should be visible even when the last one was folded away.
         self.result_layout = ResultLayout::Split;
         let started = Instant::now();
@@ -1176,6 +1231,8 @@ impl Console {
         message: &'static str,
         cx: &mut Context<Self>,
     ) {
+        // Platforms announce a change of text, so the same failure twice in a row is heard once.
+        self.notice = Some(format!("{title}. {message}").into());
         // One toast per kind of failure: pressing send again replaces the toast it already shows
         // rather than piling up copies of the same message.
         window.push_notification(
@@ -1245,6 +1302,7 @@ impl Console {
     /// its answer would otherwise land in the wrong tab.
     fn swap_pane(&mut self, leaving: String, entering: &str, cx: &mut Context<Self>) -> String {
         self.sending = None;
+        self.notice = None;
         let run = match std::mem::replace(&mut self.run, Run::Idle) {
             Run::Sending => Run::Idle,
             run => run,
@@ -2797,6 +2855,7 @@ impl Console {
         if !self.crumbs.is_empty() {
             bar = bar.left(self.render_json_path(cx));
         }
+        bar = bar.left(status_region(&self.run, self.notice.as_ref()));
         if let Some(run) = run {
             bar = bar.right(run);
         }
@@ -5087,6 +5146,100 @@ mod tests {
             assert_eq!(menu.find(2usize).disabled(), Some(true));
         })
         .unwrap();
+    }
+
+    /// What the status region says for each state of the last request, and which are urgent.
+    #[test]
+    fn the_status_region_says_what_the_last_request_did() {
+        let done = |found: Option<&str>, cut| Run::Done {
+            status: 200,
+            took: Duration::from_millis(45),
+            bytes: 1536,
+            cut,
+            found: found.map(String::from),
+        };
+        let blocked: SharedString = "Readonly is on. This request would change the cluster.".into();
+        let cases: Vec<(Run, Option<&SharedString>, &str, bool)> = vec![
+            (Run::Idle, None, "", false),
+            (Run::Sending, None, "Sending request", false),
+            (
+                done(None, false),
+                None,
+                "Response 200, 45 ms, 1.5 KB",
+                false,
+            ),
+            (
+                done(Some("50 of 10000+ hits"), false),
+                None,
+                "Response 200, 45 ms, 1.5 KB, 50 of 10000+ hits",
+                false,
+            ),
+            (
+                done(None, true),
+                None,
+                "Response 200, 45 ms, 1.5 KB, showing the first 2 MB",
+                false,
+            ),
+            (
+                Run::Failed("Request failed. timed out".into()),
+                None,
+                "Request failed. timed out",
+                true,
+            ),
+            // A send stopped before it ran is what the user just did, so it outranks an old run.
+            (done(None, false), Some(&blocked), blocked.as_ref(), true),
+            (Run::Idle, Some(&blocked), blocked.as_ref(), true),
+        ];
+        for (run, notice, text, urgent) in cases {
+            let (said, is_urgent) = announcement(&run, notice);
+            assert_eq!((said.as_ref(), is_urgent), (text, urgent), "{text:?}");
+        }
+    }
+
+    /// The region is a Status node named by the sentence, polite for progress and results and
+    /// assertive for failures; with nothing to say it carries no name, so nothing is announced.
+    #[test]
+    fn the_status_region_is_a_live_status_node() {
+        use gpui_kit::Element as _;
+        use gpui_kit::accesskit::{Live, Node};
+        let node = |region: &LiveRegion| {
+            let mut node = Node::new(Role::Status);
+            region.write_a11y_info(&mut node);
+            node
+        };
+        let sending = status_region(&Run::Sending, None);
+        assert_eq!(sending.a11y_role(), Some(Role::Status));
+        let sending = node(&sending);
+        assert_eq!(sending.label(), Some("Sending request"));
+        assert_eq!(sending.live(), Some(Live::Polite));
+
+        let failed = node(&status_region(&Run::Failed("Request failed.".into()), None));
+        assert_eq!(failed.label(), Some("Request failed."));
+        assert_eq!(failed.live(), Some(Live::Assertive));
+
+        let idle = node(&status_region(&Run::Idle, None));
+        assert_eq!(idle.label(), None);
+    }
+
+    /// A send that is stopped before it runs is kept for the region, and a new request or another
+    /// tab takes it back; the toast alone would be silent for a screen reader.
+    #[gpui_kit::test]
+    fn a_send_that_cannot_run_is_announced_until_the_tab_changes(cx: &mut TestAppContext) {
+        let (window, console) = three_tabs(cx, "Default");
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| this.send(window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            let (said, urgent) = announcement(&console.run, console.notice.as_ref());
+            assert_eq!(said.as_ref(), "Not connected. Choose a connection first.");
+            assert!(urgent);
+        });
+        cx.update(|cx| console.update(cx, |this, cx| this.select_tab(1, cx)));
+        cx.run_until_parked();
+        cx.update(|cx| assert!(console.read(cx).notice.is_none()));
     }
 
     /// The result folds to its header row and back, and takes the whole height for reading.
