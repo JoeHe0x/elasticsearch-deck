@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, FontWeight, InteractiveElement as _, ParentElement as _, Role, SharedString,
@@ -14,6 +14,7 @@ use gpui_kit::{
 
 use gpui_kit::actions;
 
+use crate::assets::tree_icon_path;
 use crate::connect::row_id;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +288,27 @@ pub(crate) fn field_icon(kind: es_dsl_core::FieldKind) -> IconName {
         FieldKind::Version | FieldKind::Other => IconName::CircleSmall,
     }
 }
+
+/// An icon of the tree: one 16px size and the lighter stroke, so every glyph in a row is drawn on
+/// whole device pixels. Mixing 12, 14 and 16px icons put each at a different scale of the 24-unit
+/// grid, and the thin ones came out blurred and uneven next to the folder.
+fn tree_icon(icon: IconName) -> Icon {
+    Icon::default().path(tree_icon_path(icon)).size_4()
+}
+
+fn chevron_icon(open: bool) -> Icon {
+    tree_icon(if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    })
+}
+
+/// How strongly the tree's glyphs are drawn, as a share of the text color. The kit's
+/// `muted_foreground` is too pale for a 1.5 stroke: the line is thin and the tone is faint, so the
+/// icon read as washed out next to the label.
+const ICON_STRENGTH: f32 = 0.7;
+const CHEVRON_STRENGTH: f32 = 0.55;
 
 /// The request a click on an index or alias inserts.
 pub fn search_text(name: &str) -> String {
@@ -631,6 +653,10 @@ impl ListDelegate for Targets {
     ) -> Option<Self::Item> {
         let theme = cx.theme();
         let (muted, radius) = (theme.muted_foreground, theme.radius);
+        let (glyph, arrow) = (
+            theme.foreground.opacity(ICON_STRENGTH),
+            theme.foreground.opacity(CHEVRON_STRENGTH),
+        );
         let mono = theme.mono_font_family.clone();
         let line = *self.lines.get(ix.row)?;
         // The kit paints hover and selection on the item, from the list tokens the appearance
@@ -653,33 +679,26 @@ impl ListDelegate for Targets {
             Line::Folder(slot) => {
                 let open = self.is_open(slot);
                 let empty = self.shown[slot].is_empty();
-                let icon = if open && !empty {
-                    IconName::FolderOpen
-                } else {
-                    IconName::Folder
-                };
-                // An empty folder keeps the chevron's width so titles line up.
-                let chevron = div().size_4().flex_none().children((!empty).then(|| {
-                    Icon::new(if open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .small()
-                    .text_color(muted)
-                }));
+                // An empty group keeps the chevron's width so titles line up.
+                let chevron = div()
+                    .size_4()
+                    .flex_none()
+                    .children((!empty).then(|| chevron_icon(open).text_color(arrow)));
+                // A group heading, not a directory: Elasticsearch objects are not files, and a
+                // folder icon in front of `Indices` made the tree read as a file explorer. The
+                // label is small, upper case and quiet, so the rows under it carry the weight.
                 item(("tree-folder", slot)).child(
                     row()
                         .child(chevron)
-                        .child(Icon::new(icon).size_4().text_color(muted))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(FOLDERS[slot].title()),
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child(FOLDERS[slot].title().to_uppercase()),
                         )
                         .children((!empty).then(|| {
                             div()
@@ -727,15 +746,7 @@ impl ListDelegate for Targets {
                                     menu(ConsoleOp::ToggleFields, name.clone(), window, cx);
                                 }
                             })
-                            .child(
-                                Icon::new(if open {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .xsmall()
-                                .text_color(muted),
-                            )
+                            .child(chevron_icon(open).text_color(arrow))
                     }));
                 let inner = row()
                     // The chevron column keeps every row's icon in one line whether or not the
@@ -743,13 +754,12 @@ impl ListDelegate for Targets {
                     .pl_6()
                     .child(chevron)
                     .child(
-                        Icon::new(if closed {
+                        tree_icon(if closed {
                             IconName::EyeOff
                         } else {
                             FOLDERS[slot].icon()
                         })
-                        .size_4()
-                        .text_color(muted),
+                        .text_color(if closed { muted } else { glyph }),
                     )
                     .child(
                         div()
@@ -891,15 +901,7 @@ impl ListDelegate for Targets {
                                     cx.notify();
                                 });
                             })
-                            .child(
-                                Icon::new(if open {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .xsmall()
-                                .text_color(muted),
-                            ),
+                            .child(chevron_icon(open).text_color(arrow)),
                     );
                 }
                 item((
@@ -939,7 +941,7 @@ impl ListDelegate for Targets {
                                 .bg(muted.opacity(0.2))
                         }))
                         .child(chevron)
-                        .child(Icon::new(field_icon(field.kind)).xsmall().text_color(muted))
+                        .child(tree_icon(field_icon(field.kind)).text_color(glyph))
                         .child(
                             div()
                                 .flex_1()
