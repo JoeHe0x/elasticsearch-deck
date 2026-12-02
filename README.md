@@ -115,14 +115,20 @@ cached, so later launches do not download it again.
 ### Package an installer
 
 Packaging uses [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager); its config is
-`[package.metadata.packager]` in `crates/es-deck/Cargo.toml`. Only Linux (`.deb`, AppImage) has been
-tried so far; macOS, Windows and code signing are untested.
+`[package.metadata.packager]` in `crates/es-deck/Cargo.toml`. Linux (`.deb`, AppImage) and the
+Windows NSIS installer have been tried; macOS and code signing are untested, so installers are
+unsigned and Windows SmartScreen will warn.
 
 ```bash
 cargo install cargo-packager --locked
-cargo build --release -p es-deck
-cd crates/es-deck && cargo packager --release   # artifacts land in target/release/
+cargo build --release -p es-deck                # cargo-packager does not build the binary
+cd crates/es-deck
+cargo packager --release --formats nsis         # Windows: es-deck_<version>_x64-setup.exe
+cargo packager --release --formats deb appimage # Linux
 ```
+
+Artifacts land in `target/release/`. Pick the format explicitly: the configured list also contains
+Linux formats, which cannot be built on Windows (and vice versa).
 
 The AppImage step needs every shared library of the binary (`ldd target/release/es-deck`) to be
 resolvable, otherwise linuxdeploy fails with `Could not find dependency`.

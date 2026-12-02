@@ -32,6 +32,8 @@ icons = ["assets/icon.png", "assets/icon.ico"]
 formats = ["deb", "appimage", "nsis"]
 description = "Elasticsearch desktop client with REST API and Query DSL completion"
 authors = ["JoeHe0x <894598156@qq.com>"]
+publisher = "JoeHe0x"
+copyright = "Copyright © 2026 JoeHe0x"
 
 [package.metadata.packager.deb]
 # Shared libs found with ldd; libraries GPUI loads with dlopen (Wayland, Vulkan) are not covered.

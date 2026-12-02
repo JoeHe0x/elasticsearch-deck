@@ -378,8 +378,15 @@ Open product questions (not decided here): target platforms/formats for first re
 Spike result (Linux/WSL, `cargo packager --release` in `crates/es-deck`, config in `[package.metadata.packager]`):
 - `.deb`: works (`target/release/es-deck_0.1.0_amd64.deb`, binary 80 MB, deb 24 MB). Maintainer, Description and `Depends` (from `ldd`) are set in the config; the `Depends` list does not cover libraries loaded with dlopen (Wayland, Vulkan). Not installed or launched.
 - AppImage: works (`es-deck_0.1.0_x86_64.AppImage`, 22 MB) once linuxdeploy can resolve every shared lib. The earlier failure was this box lacking `libxkbcommon-x11.so.0` and `libxcb-xkb.so.1`; linuxdeploy needs them on `LD_LIBRARY_PATH` at packaging time. Launch smoke test under WSLg only printed Mesa/EGL warnings for 10 s; window not confirmed.
-- Not tried: macOS, Windows, signing.
+- Not tried there: signing.
 - The bundled index is embedded via `include_bytes!`, so packages need no extra resource files; other ES versions are downloaded at runtime.
+
+Spike result (Windows 11, `cargo packager --release --formats nsis` in `crates/es-deck`, same config):
+- Works: `target/release/es-deck_0.1.0_x64-setup.exe`, 11.1 MB (LZMA around the 42.8 MB release binary) after `cargo build --release -p es-deck`. cargo-packager does not build the binary, so a stale `target/release/es-deck.exe` ships as-is.
+- The format must be named on Windows: `formats` lists `deb` and `appimage` too, and plain `cargo packager --release` would try to build those.
+- Installer defaults (Tauri NSIS template): per-user or per-machine choice, install dir `%LOCALAPPDATA%\elasticsearch-deck` or `%PROGRAMFILES%\elasticsearch-deck`, desktop and Start-menu shortcuts, an uninstall entry under `...\Uninstall\elasticsearch-deck`.
+- Unsigned: no code-signing certificate, so SmartScreen warns and the publisher came from config (`publisher` / `copyright` are now set in `[package.metadata.packager]`).
+- Verified by extracting `es-deck.exe` from the installer and launching it: the window renders and the tree, badges and editor paint as in the dev build. The installer itself was not run, so installation, shortcuts, uninstall and the registry entry are unverified.
 
 ## Typography, text rendering and the look of the console (GPUI Kit 0.12)
 
