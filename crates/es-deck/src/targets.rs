@@ -778,7 +778,7 @@ impl ListDelegate for Targets {
                                             )
                                         },
                                     ))
-                                    .item(PopupMenuItem::new("Delete").on_click(
+                                    .item(PopupMenuItem::new("Delete").danger().on_click(
                                         move |_, window, cx| {
                                             delete(
                                                 ConsoleOp::Delete,

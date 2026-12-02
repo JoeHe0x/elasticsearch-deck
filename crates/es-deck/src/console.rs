@@ -1552,10 +1552,14 @@ impl Console {
                             rename.update(cx, |this, cx| this.rename_console(name, window, cx))
                         }),
                     )
-                    .item(PopupMenuItem::new("Delete").on_click(move |_, _, cx| {
-                        let name = delete_name.clone();
-                        delete.update(cx, |this, cx| this.delete_console(name, cx))
-                    }))
+                    .item(
+                        PopupMenuItem::new("Delete")
+                            .danger()
+                            .on_click(move |_, _, cx| {
+                                let name = delete_name.clone();
+                                delete.update(cx, |this, cx| this.delete_console(name, cx))
+                            }),
+                    )
                 })
                 .into_any_element()
             }))
