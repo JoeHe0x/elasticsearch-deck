@@ -2862,6 +2862,9 @@ impl Console {
     /// Always-visible commands, in the title bar next to the menus; the same ones are in the menus.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sending = matches!(self.run, Run::Sending);
+        // Without a connection there is no editor or tree for these commands to act on; leave
+        // the connection switcher as the only live control.
+        let connected = self.http.is_some();
         div()
             .flex()
             .items_center()
@@ -2876,6 +2879,7 @@ impl Console {
                     .small()
                     .icon(IconName::PanelLeft)
                     .selected(self.sidebar_open)
+                    .disabled(!connected)
                     .tooltip("Show or hide the tree")
                     .accessibility_label("Show or hide the tree")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2889,6 +2893,7 @@ impl Console {
                     .icon(IconName::Play)
                     .primary()
                     .loading(sending)
+                    .disabled(!connected)
                     .tooltip(format!("Send the request at the cursor ({SEND_SHORTCUT})"))
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
             )
@@ -2906,6 +2911,7 @@ impl Console {
                     .ghost()
                     .small()
                     .icon(IconName::Save)
+                    .disabled(!connected)
                     .tooltip("Save a copy of the editor as a console")
                     .on_click(cx.listener(|this, _, window, cx| this.save_console(window, cx))),
             )
@@ -2914,6 +2920,7 @@ impl Console {
                     .ghost()
                     .small()
                     .icon(IconName::Braces)
+                    .disabled(!connected)
                     .tooltip(format!("Re-indent the request body ({FORMAT_SHORTCUT})"))
                     .on_click(cx.listener(|this, _, window, cx| this.format(window, cx))),
             )
@@ -2922,6 +2929,7 @@ impl Console {
                     .ghost()
                     .small()
                     .icon(IconName::Clock)
+                    .disabled(!connected)
                     .tooltip("History")
                     .on_click(cx.listener(|this, _, window, cx| this.show_history(window, cx))),
             )
@@ -3074,14 +3082,16 @@ impl Console {
         }
         // The left end answers "where is the caret"; the outcome of the last request answers
         // "what happened" and belongs at the far end, out of the way while editing.
-        if !self.crumbs.is_empty() {
+        // The caret and the document belong to the editor, which is not shown without a
+        // connection; its last path would otherwise sit under the connection page.
+        if self.http.is_some() && !self.crumbs.is_empty() {
             bar = bar.left(self.render_json_path(cx));
         }
         bar = bar.left(status_region(&self.run, self.notice.as_ref()));
         if let Some(run) = run {
             bar = bar.right(run);
         }
-        if let Some(problems) = problems {
+        if let Some(problems) = problems.filter(|_| self.http.is_some()) {
             bar = bar.right(problems);
         }
         bar
@@ -3158,9 +3168,85 @@ impl Console {
             .children(parts)
     }
 
+    /// Without a connection the editor is not shown at all: a live-looking console over a cluster
+    /// that is not there reads as a working session and invites edits that cannot run. The saved
+    /// connections are the next step, so they are the page.
+    fn render_disconnected(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let names = self.panel.read(cx).names();
+        let panel = self.panel.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_6()
+            .child(Icon::new(IconName::Unplug).large().text_color(muted))
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Not connected"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Choose a saved connection, or add one to get started."),
+            )
+            .children((!names.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .mt_2()
+                    .w(rems(20.))
+                    .children(names.into_iter().map(|name| {
+                        let target = name.clone();
+                        let panel = panel.clone();
+                        Button::new(("connect-saved", row_id(&name)))
+                            .outline()
+                            .w_full()
+                            .icon(IconName::Database)
+                            .label(name.clone())
+                            .accessibility_label(format!("Connect to {name}"))
+                            .on_click(move |_, window, cx| {
+                                panel.update(cx, |p, cx| p.switch_to(&target, window, cx));
+                            })
+                    }))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .mt_2()
+                    .child(
+                        Button::new("add-connection")
+                            .primary()
+                            .icon(IconName::Plus)
+                            .label("Add connection…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_connections(Some(false), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("manage-connections")
+                            .ghost()
+                            .label("Manage connections…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_connections(None, window, cx)
+                            })),
+                    ),
+            )
+    }
+
     /// Before the first response: a short hint and requests that show the shape without docs. A
-    /// click fills the editor, so the examples also work before a connection exists; they are only
-    /// offered while the editor is empty, so a typed draft is never replaced.
+    /// click fills the editor; the examples are only offered while the editor is empty, so a typed
+    /// draft is never replaced.
     fn render_empty_response(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, foreground, radius, mono) = (
@@ -3170,23 +3256,16 @@ impl Console {
             theme.mono_font_family.clone(),
         );
         let blank = self.editor.read(cx).value().trim().is_empty();
-        let (title, hint) = match (self.http.is_some(), blank) {
-            (true, true) => (
+        let (title, hint) = if blank {
+            (
                 "Nothing run yet",
                 format!("Write a request and press {SEND_SHORTCUT} to run it."),
-            ),
-            (true, false) => (
+            )
+        } else {
+            (
                 "Nothing run yet",
                 format!("Press {SEND_SHORTCUT} to run the request at the cursor."),
-            ),
-            (false, true) => (
-                "No connection",
-                "Open a connection in the title bar, or start from an example.".to_string(),
-            ),
-            (false, false) => (
-                "No connection",
-                "Open a connection in the title bar to run this request.".to_string(),
-            ),
+            )
         };
         div()
             .size_full()
@@ -3747,86 +3826,98 @@ impl Render for Console {
             .child(
                 // The tree keeps its width: a drag on another handle never takes space from it. Panels clip their content and the editors do not wrap, so a narrower panel
                 // hides text instead of reflowing it.
-                div().flex_1().min_h_0().p_2().child(
-                    split.child(
-                        // The tabs belong to the editor and the response together, so they
-                        // get their own island above both. Sharing the panel background
-                        // instead would make the strip read as part of the editor card.
-                        resizable_panel().child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .flex_col()
-                                .pl_1()
-                                .child(
-                                    card()
-                                        .flex_none()
-                                        .p_1()
-                                        .child(self.render_tabs(surfaces, cx)),
-                                )
-                                .child(
-                                    div().flex_1().min_h_0().pt_2().child(
-                                        match self.browsers.get(&self.active) {
-                                            Some(browser) => card()
-                                                .size_full()
-                                                .id("browser-card")
-                                                .test_support()
-                                                .p_2()
-                                                .child(browser.clone())
-                                                .into_any_element(),
-                                            None => {
-                                                // Nothing to analyze yet: the editor keeps the height.
-                                                let layout = if response {
-                                                    self.result_layout
-                                                } else {
-                                                    ResultLayout::Split
-                                                };
-                                                let show_body = layout != ResultLayout::Collapsed;
-                                                let editor_card = card()
-                                                    .size_full()
-                                                    .id("editor-card")
-                                                    .test_support()
-                                                    .p_2()
-                                                    .child(
-                                                        // The overlay is a sibling after the
-                                                        // editor, so it paints over this frame's
-                                                        // layout, not the last one's.
-                                                        div()
-                                                            .relative()
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .child(if self.http.is_some() {
+                        split
+                            .child(
+                                // The tabs belong to the editor and the response together, so they
+                                // get their own island above both. Sharing the panel background
+                                // instead would make the strip read as part of the editor card.
+                                resizable_panel().child(
+                                    div()
+                                        .size_full()
+                                        .flex()
+                                        .flex_col()
+                                        .pl_1()
+                                        .child(
+                                            card()
+                                                .flex_none()
+                                                .p_1()
+                                                .child(self.render_tabs(surfaces, cx)),
+                                        )
+                                        .child(
+                                            div().flex_1().min_h_0().pt_2().child(
+                                                match self.browsers.get(&self.active) {
+                                                    Some(browser) => card()
+                                                        .size_full()
+                                                        .id("browser-card")
+                                                        .test_support()
+                                                        .p_2()
+                                                        .child(browser.clone())
+                                                        .into_any_element(),
+                                                    None => {
+                                                        // Nothing to analyze yet: the editor keeps the height.
+                                                        let layout = if response {
+                                                            self.result_layout
+                                                        } else {
+                                                            ResultLayout::Split
+                                                        };
+                                                        let show_body =
+                                                            layout != ResultLayout::Collapsed;
+                                                        let editor_card = card()
                                                             .size_full()
+                                                            .id("editor-card")
+                                                            .test_support()
+                                                            .p_2()
                                                             .child(
-                                                                Editor::new(&self.editor)
-                                                                    .bordered(false)
-                                                                    .h_full()
-                                                                    .context_menu(editor_menu(
-                                                                        self.editor.clone(),
-                                                                        true,
-                                                                    )),
+                                                                // The overlay is a sibling after the
+                                                                // editor, so it paints over this frame's
+                                                                // layout, not the last one's.
+                                                                div()
+                                                                    .relative()
+                                                                    .size_full()
+                                                                    .child(
+                                                                        Editor::new(&self.editor)
+                                                                            .bordered(false)
+                                                                            .h_full()
+                                                                            .context_menu(
+                                                                                editor_menu(
+                                                                                    self.editor
+                                                                                        .clone(),
+                                                                                    true,
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        self.paint.frame_overlay(),
+                                                                    ),
+                                                            );
+                                                        let content = if response {
+                                                            self.render_response(cx, show_body)
+                                                                .into_any_element()
+                                                        } else if empty {
+                                                            self.render_empty_response(cx)
+                                                                .into_any_element()
+                                                        } else {
+                                                            div().into_any_element()
+                                                        };
+                                                        let response_card = card()
+                                                            .size_full()
+                                                            .id("result-card")
+                                                            .test_support()
+                                                            .p_2()
+                                                            .child(content);
+                                                        match layout {
+                                                            // Stacked by default: a request is wider than it is tall, and the
+                                                            // response beneath it keeps the full width for tables. Each
+                                                            // panel owns half the gutter, so the splitter's hover line
+                                                            // sits in the middle of the gap rather than on a card edge.
+                                                            ResultLayout::Split => v_resizable(
+                                                                "editor-split",
                                                             )
-                                                            .child(self.paint.frame_overlay()),
-                                                    );
-                                                let content = if response {
-                                                    self.render_response(cx, show_body)
-                                                        .into_any_element()
-                                                } else if empty {
-                                                    self.render_empty_response(cx)
-                                                        .into_any_element()
-                                                } else {
-                                                    div().into_any_element()
-                                                };
-                                                let response_card = card()
-                                                    .size_full()
-                                                    .id("result-card")
-                                                    .test_support()
-                                                    .p_2()
-                                                    .child(content);
-                                                match layout {
-                                                    // Stacked by default: a request is wider than it is tall, and the
-                                                    // response beneath it keeps the full width for tables. Each
-                                                    // panel owns half the gutter, so the splitter's hover line
-                                                    // sits in the middle of the gap rather than on a card edge.
-                                                    ResultLayout::Split => {
-                                                        v_resizable("editor-split")
                                                             .with_state(&self.split)
                                                             .child(
                                                                 resizable_panel().child(
@@ -3848,50 +3939,57 @@ impl Render for Console {
                                                                             .child(response_card),
                                                                     ),
                                                             )
-                                                            .into_any_element()
+                                                            .into_any_element(),
+                                                            // Folded away: only the response's header row stays, at the
+                                                            // bottom, so the editor owns the rest of the height. Its
+                                                            // card must size to that row rather than to the whole column.
+                                                            ResultLayout::Collapsed => div()
+                                                                .size_full()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_h_0()
+                                                                        .pb_1()
+                                                                        .child(editor_card),
+                                                                )
+                                                                .child(
+                                                                    div().flex_none().pt_1().child(
+                                                                        response_card.h_auto(),
+                                                                    ),
+                                                                )
+                                                                .into_any_element(),
+                                                            // The response alone, for reading the data. The content
+                                                            // already has its gutter below the tab island.
+                                                            ResultLayout::Maximized => div()
+                                                                .size_full()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_h_0()
+                                                                        .child(response_card),
+                                                                )
+                                                                .into_any_element(),
+                                                        }
                                                     }
-                                                    // Folded away: only the response's header row stays, at the
-                                                    // bottom, so the editor owns the rest of the height. Its
-                                                    // card must size to that row rather than to the whole column.
-                                                    ResultLayout::Collapsed => div()
-                                                        .size_full()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_h_0()
-                                                                .pb_1()
-                                                                .child(editor_card),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_none()
-                                                                .pt_1()
-                                                                .child(response_card.h_auto()),
-                                                        )
-                                                        .into_any_element(),
-                                                    // The response alone, for reading the data. The content
-                                                    // already has its gutter below the tab island.
-                                                    ResultLayout::Maximized => div()
-                                                        .size_full()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_h_0()
-                                                                .child(response_card),
-                                                        )
-                                                        .into_any_element(),
-                                                }
-                                            }
-                                        },
-                                    ),
+                                                },
+                                            ),
+                                        ),
                                 ),
-                        ),
-                    ),
-                ),
+                            )
+                            .into_any_element()
+                    } else {
+                        card()
+                            .size_full()
+                            .id("disconnected-card")
+                            .test_support()
+                            .p_2()
+                            .child(self.render_disconnected(cx))
+                            .into_any_element()
+                    }),
             )
             .child(self.render_status(surfaces, cx))
     }
@@ -3970,6 +4068,7 @@ mod tests {
                 })
             })
             .unwrap();
+        attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let doc = "POST idx/_search\n{\n  \"";
 
@@ -4044,6 +4143,7 @@ mod tests {
                 })
             })
             .unwrap();
+        attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let doc = "POST idx/_search\n{\n  \"";
 
@@ -4134,6 +4234,7 @@ mod tests {
                 })
             })
             .unwrap();
+        attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let doc = "POST idx/_search\n{\n  \n}";
         let at = doc.find("\n}").unwrap();
@@ -4244,6 +4345,7 @@ mod tests {
                 })
             })
             .unwrap();
+        attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         cx.update_window(window, |_, window, cx| {
             window.activate_window();
@@ -4303,6 +4405,7 @@ mod tests {
                 })
             })
             .unwrap();
+        attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let doc = "POST idx/_search\n{\"nope\": 1";
         cx.update_window(window, |_, window, cx| {
@@ -4423,6 +4526,7 @@ mod tests {
                 })
             })
             .unwrap();
+        attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let library = cx.update(|cx| console.read(cx).library.clone());
         // c2 has its own default console.
@@ -4742,7 +4846,14 @@ mod tests {
     #[gpui_kit::test]
     fn the_tree_opens_at_its_own_width(cx: &mut TestAppContext) {
         let (window, console) = console_window(cx);
-        // One frame without a connection: the editor is the only panel and records its width.
+        // One frame without a connection: the editor is not shown, so the split group records
+        // nothing before the tree appears beside it.
+        cx.update(|cx| {
+            console.update(cx, |this, _| {
+                this.summary = None;
+                this.http = None;
+            })
+        });
         cx.update_window(window, |_, window, cx| {
             window.activate_window();
             window.render_frame(cx);
@@ -4883,6 +4994,7 @@ mod tests {
                 })
             })
             .unwrap();
+        attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let library = cx.update(|cx| console.read(cx).library.clone());
         cx.update_window(window, |_, window, cx| {
@@ -4920,6 +5032,38 @@ mod tests {
             cx.update(|cx| editor.read(cx).value().to_string()),
             "GET logs/_search"
         );
+    }
+
+    /// The editor and its tabs exist only inside a connection. After a disconnect — or a failed
+    /// reconnect on startup, which leaves the same state — the window offers the connections
+    /// instead of a console that looks ready to run.
+    #[gpui_kit::test]
+    fn a_disconnected_console_offers_connections_instead_of_the_editor(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            assert!(window.try_find("editor-card").is_some());
+        })
+        .unwrap();
+        cx.update(|cx| console.update(cx, |this, cx| this.disconnect(cx)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("editor-card").is_none(),
+                "a disconnected console does not show the editor"
+            );
+            assert!(window.try_find("disconnected-card").is_some());
+            assert!(window.try_find_by_label("Add connection…").is_some());
+            assert!(window.try_find_by_label("Manage connections…").is_some());
+            assert!(
+                window
+                    .try_find(("console-tab", row_id(saved::AUTO_CONSOLE)))
+                    .is_none(),
+                "the tab strip belongs to the connection"
+            );
+        })
+        .unwrap();
     }
 
     #[test]
@@ -5290,6 +5434,22 @@ mod tests {
         )
     }
 
+    /// Marks a console as connected. The editor only exists inside a connection, so a test that
+    /// renders it has to start connected; the address refuses every call, so nothing is sent.
+    fn attach_cluster(cx: &mut TestAppContext, console: &Entity<Console>) {
+        let http = Arc::new(Client::new(es_client::Config::new("http://127.0.0.1:1")).unwrap());
+        cx.update(|cx| {
+            console.update(cx, |this, _| {
+                this.summary = Some(Summary {
+                    name: "c1".into(),
+                    version: "".into(),
+                });
+                this.http = Some(http);
+                this.online = true;
+            });
+        });
+    }
+
     /// A console whose choices are written beside `connections`, so a test that changes them
     /// does not race the other tests over one file.
     fn console_window_at(
@@ -5298,15 +5458,18 @@ mod tests {
     ) -> (gpui_kit::AnyWindowHandle, Entity<Console>) {
         cx.update(gpui_kit::init);
         let client = LspClient::start(sample_index(), None, es_dsl_core::NoFields).unwrap();
-        cx.update(|cx| {
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                let library = cx.new(|_| Library::blank());
-                cx.new(|cx| {
-                    Console::new("", sample_index(), client, library, connections, window, cx)
+        let opened = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    let library = cx.new(|_| Library::blank());
+                    cx.new(|cx| {
+                        Console::new("", sample_index(), client, library, connections, window, cx)
+                    })
                 })
             })
-        })
-        .unwrap()
+            .unwrap();
+        attach_cluster(cx, &opened.1);
+        opened
     }
 
     /// A console with a connection and two indices in the tree, rendered once so the tree's header
@@ -5899,6 +6062,7 @@ mod tests {
                 })
             })
             .unwrap();
+        attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let doc = "POST idx/_search\n{\n  \"query\": {}\n}";
         let caret = doc.find("query").unwrap() + 2;
@@ -6001,6 +6165,9 @@ mod tests {
     #[gpui_kit::test]
     fn a_send_that_cannot_run_is_announced_until_the_tab_changes(cx: &mut TestAppContext) {
         let (window, console) = three_tabs(cx, "Default");
+        // The case is a console with no connection left to send to. The name stays so switching
+        // tabs still loads the other console, which is what clears the notice.
+        cx.update(|cx| console.update(cx, |this, _| this.http = None));
         cx.update_window(window, |_, window, cx| {
             console.update(cx, |this, cx| this.send(window, cx));
             window.render_frame(cx);
