@@ -39,16 +39,16 @@ use gpui_kit::component::toolbar::Toolbar;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, GlobalState, Selectable as _, Side, Sizable as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, GlobalState, IndexPath, Selectable as _, Side,
+    Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, Keystroke, Menu, MenuItem,
-    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Task, TestSupportExt as _, Window,
-    actions, div, rems,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, Keystroke,
+    Menu, MenuItem, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Task,
+    TestSupportExt as _, Window, actions, div, rems,
 };
 
 use crate::appearance::{self, Pref};
@@ -502,6 +502,9 @@ pub struct Console {
     /// The whole last response body, for Save; the viewers may show less.
     full_body: Option<String>,
     targets: Entity<ListState<Targets>>,
+    /// The tree's filter field. It lives in the tree's header row beside the commands, so it is
+    /// not the list's own search box, which can only sit on a row of its own.
+    tree_filter: Entity<InputState>,
     /// Saved items and history, shared by every tab; the tree and the history list show the current connection's.
     library: Entity<Library>,
     /// The in-flight catalog read; replaced by the next one.
@@ -689,7 +692,30 @@ impl Console {
         .detach();
         // The filter is a fixed field at the top of the tree, not a search mode behind an icon:
         // filtering is frequent enough that hiding its box behind a toggle costs a click a time.
-        let targets = cx.new(|cx| ListState::new(Targets::default(), window, cx).searchable(true));
+        let targets = cx.new(|cx| ListState::new(Targets::default(), window, cx));
+        let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        cx.subscribe_in(
+            &tree_filter,
+            window,
+            |this, filter, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let query = filter.read(cx).value();
+                    this.targets
+                        .update(cx, |list, cx| list.set_query(&query, window, cx));
+                }
+                // The list's own search box confirms the highlighted row on Enter; this field is
+                // outside the list, so Enter asks it to.
+                InputEvent::PressEnter { .. } => {
+                    this.targets.update(cx, |list, cx| {
+                        if let Some(ix) = list.selected_index() {
+                            cx.emit(ListEvent::Confirm(ix));
+                        }
+                    });
+                }
+                _ => {}
+            },
+        )
+        .detach();
         let owner = cx.weak_entity();
         targets.update(cx, |list, _| {
             list.delegate_mut()
@@ -825,6 +851,7 @@ impl Console {
             tree: None,
             full_body: None,
             targets,
+            tree_filter,
             library,
             catalog: None,
             history_list,
@@ -3586,18 +3613,43 @@ impl Render for Console {
                 tool("disconnect", IconName::Unplug, "Disconnect")
                     .on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))),
             );
+        let muted = theme.muted_foreground;
         let targets = card()
             .size_full()
             .flex()
             .flex_col()
+            // One header row: the filter takes what the commands leave. The filter used to sit on
+            // a row of its own under a row holding only two icons, so the head was mostly air.
             .child(
                 div()
                     .flex()
-                    .justify_end()
+                    .items_center()
+                    .gap_1()
                     .px_2()
                     .py_2()
                     .border_b_1()
                     .border_color(theme.border)
+                    // The field is outside the list, so the arrow into the rows is forwarded: the
+                    // list's own search box gets it for free by being inside the list.
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "down" && !ev.keystroke.modifiers.modified() {
+                            this.targets.update(cx, |list, cx| {
+                                list.focus(window, cx);
+                                if list.selected_index().is_none() {
+                                    list.set_selected_index(Some(IndexPath::default()), window, cx);
+                                }
+                            });
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.tree_filter)
+                                .small()
+                                .prefix(Icon::new(IconName::Search).text_color(muted))
+                                .cleanable(true),
+                        ),
+                    )
                     .child(actions),
             )
             .child(
@@ -3607,7 +3659,7 @@ impl Render for Console {
                     .px_2()
                     .pb_2()
                     .pt_1()
-                    .child(List::new(&self.targets).search_placeholder("Filter")),
+                    .child(List::new(&self.targets)),
             );
         // The splitter is the tree's trailing edge. A hidden panel (`visible(false)`) still
         // leaves the handle its neighbour draws, so a closed tree would keep a hairline at the
@@ -5195,6 +5247,124 @@ mod tests {
             })
         })
         .unwrap()
+    }
+
+    /// A console with a connection and two indices in the tree, rendered once so the tree's header
+    /// exists. Returns the tree list and its filter field.
+    fn console_with_indices(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui_kit::AnyWindowHandle,
+        Entity<ListState<Targets>>,
+        Entity<InputState>,
+    ) {
+        let (window, console) = console_window(cx);
+        let (targets, filter) = cx.update(|cx| {
+            let console = console.read(cx);
+            (console.targets.clone(), console.tree_filter.clone())
+        });
+        let http = Arc::new(Client::new(es_client::Config::new("http://127.0.0.1:1")).unwrap());
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            console.update(cx, |this, _| {
+                this.summary = Some(Summary {
+                    name: "c1".into(),
+                    version: "".into(),
+                });
+                this.http = Some(http);
+            });
+            targets.update(cx, |list, cx| {
+                let rows = ["logs-1", "metrics-1"]
+                    .map(|name| Row {
+                        label: name.into(),
+                        text: format!("GET {name}/_search"),
+                        ..Default::default()
+                    })
+                    .to_vec();
+                list.delegate_mut().set(Folder::Indices, rows);
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        (window, targets, filter)
+    }
+
+    fn visible_rows(cx: &mut TestAppContext, targets: &Entity<ListState<Targets>>) -> usize {
+        use gpui_kit::component::list::ListDelegate as _;
+        cx.update(|cx| targets.read(cx).delegate().items_count(0, cx))
+    }
+
+    /// The filter sits in the tree's header row, outside the list, so typing in it has to reach
+    /// the list by hand.
+    #[gpui_kit::test]
+    fn typing_in_the_tree_filter_narrows_the_tree(cx: &mut TestAppContext) {
+        let (window, targets, filter) = console_with_indices(cx);
+        let before = visible_rows(cx, &targets);
+        cx.update_window(window, |_, window, cx| {
+            filter.update(cx, |state, cx| state.focus(window, cx));
+            window.input("logs", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let after = visible_rows(cx, &targets);
+        assert!(
+            after < before,
+            "{before} rows before the filter, {after} after"
+        );
+        // Clearing the field brings the rows back.
+        cx.update_window(window, |_, window, cx| {
+            filter.update(cx, |state, cx| state.set_value("", window, cx));
+            targets.update(cx, |list, cx| list.set_query("", window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(visible_rows(cx, &targets), before);
+    }
+
+    /// Enter in the filter confirms the highlighted row, as the list's own search box did.
+    #[gpui_kit::test]
+    fn enter_in_the_tree_filter_confirms_the_highlighted_row(cx: &mut TestAppContext) {
+        let (window, targets, filter) = console_with_indices(cx);
+        let confirmed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = confirmed.clone();
+        cx.update(|cx| {
+            cx.subscribe(&targets, move |_, ev: &ListEvent, _| {
+                if let ListEvent::Confirm(ix) = ev {
+                    seen.set(Some(*ix));
+                }
+            })
+            .detach();
+        });
+        cx.update_window(window, |_, window, cx| {
+            filter.update(cx, |state, cx| state.focus(window, cx));
+            window.input("logs", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let highlighted = cx.update(|cx| targets.read(cx).selected_index());
+        assert!(highlighted.is_some(), "a search highlights its first row");
+        cx.simulate_keystrokes(window, "enter");
+        cx.run_until_parked();
+        assert_eq!(confirmed.get(), highlighted);
+    }
+
+    /// The arrow down from the filter moves keyboard focus into the rows.
+    #[gpui_kit::test]
+    fn the_down_arrow_leaves_the_tree_filter_for_the_rows(cx: &mut TestAppContext) {
+        let (window, targets, filter) = console_with_indices(cx);
+        cx.update_window(window, |_, window, cx| {
+            filter.update(cx, |state, cx| state.focus(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window, "down");
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            assert!(targets.read(cx).focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
     }
 
     /// `Ctrl+Tab` and `Ctrl+Shift+Tab` move the selection and wrap at the ends.
