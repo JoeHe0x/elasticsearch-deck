@@ -4,7 +4,7 @@
 //! a parser that became accidentally quadratic before it reaches a real cluster. The test always
 //! reports its measurements and does not assert a duration: machine speeds differ too much for a
 //! wall-clock bound to be a useful gate. The measured numbers are recorded in
-//! `docs/monitoring.md` §11.
+//! `docs/dashboard.md` §11.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
