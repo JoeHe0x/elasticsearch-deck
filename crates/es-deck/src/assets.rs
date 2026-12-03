@@ -136,6 +136,8 @@ mod tests {
             // as a label with a blank gap.
             IconName::Plug,
             // The navigation rail's four buttons and the Monitoring page's controls.
+            IconName::Database,
+            IconName::LayoutDashboard,
             IconName::SquareTerminal,
             IconName::ChartLine,
             IconName::Clock,

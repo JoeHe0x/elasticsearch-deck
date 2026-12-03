@@ -1,8 +1,8 @@
 //! The window's top-level pages and the rail that switches between them.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Selectable as _};
 use gpui_kit::{
     App, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Role,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, actions, div, rems,
@@ -26,14 +26,14 @@ impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Self::Console => "Console",
-            Self::Monitoring => "Monitoring",
+            Self::Monitoring => "Dashboard",
         }
     }
 
     pub fn icon(self) -> IconName {
         match self {
-            Self::Console => IconName::SquareTerminal,
-            Self::Monitoring => IconName::ChartLine,
+            Self::Console => IconName::Database,
+            Self::Monitoring => IconName::LayoutDashboard,
         }
     }
 }
@@ -90,7 +90,6 @@ pub fn rail(
     surfaces: Surfaces,
     cx: &mut Context<Console>,
 ) -> impl IntoElement {
-    let theme = cx.theme();
     div()
         .id("navigation-rail")
         .role(Role::Navigation)
@@ -106,8 +105,6 @@ pub fn rail(
         .px_1()
         .py_2()
         .bg(surfaces.ground)
-        .border_r_1()
-        .border_color(theme.border)
         .child(
             div()
                 .flex()

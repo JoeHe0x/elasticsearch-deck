@@ -150,13 +150,12 @@ fn request_menu(readonly: bool) -> Menu {
     ])
 }
 
-/// What changes what the window shows: panels, past requests, folded blocks and which tab is up.
+/// What changes what the window shows: panels, folded blocks and which tab is up.
 fn view_menu() -> Menu {
     Menu::new("View").items([
         MenuItem::action("Command palette…", ShowPalette),
         MenuItem::separator(),
         MenuItem::action("Toggle tree", ToggleTree),
-        MenuItem::action("History…", ShowHistory),
         MenuItem::separator(),
         MenuItem::action("Fold all", FoldAll),
         MenuItem::action("Unfold all", UnfoldAll),
@@ -2938,7 +2937,7 @@ impl Console {
                     .child(line(REOPEN_TAB_KEY, "Reopen the tab closed last"))
                     .child(line(PALETTE_KEY, "Open the command palette"))
                     .child(line(CONSOLE_PAGE_KEY, "Show the Console page"))
-                    .child(line(MONITORING_PAGE_KEY, "Show the Monitoring page"))
+                    .child(line(MONITORING_PAGE_KEY, "Show the Dashboard page"))
                     .child(line(HISTORY_PAGE_KEY, "Open history"))
                     .child(line(SETTINGS_PAGE_KEY, "Open settings"))
                     .child(line(
@@ -8337,7 +8336,6 @@ mod tests {
             &[
                 "Command palette…",
                 "Toggle tree",
-                "History…",
                 "Fold all",
                 "Unfold all",
                 "Next tab",
@@ -8649,7 +8647,7 @@ mod tests {
                 (rail_width - 48.0).abs() < 1.0,
                 "the rail is one icon column wide, got {rail_width}"
             );
-            for label in ["Console", "Monitoring", "History", "Settings"] {
+            for label in ["Console", "Dashboard", "History", "Settings"] {
                 assert!(
                     window.try_find_by_label(label).is_some(),
                     "the rail names {label}"
@@ -8677,7 +8675,7 @@ mod tests {
                 "the console toolbar leaves with its page"
             );
             assert_eq!(window.find("rail-monitoring").focused(), Some(true));
-            assert_eq!(window.find("crumb-page").label(), Some("Monitoring"));
+            assert_eq!(window.find("crumb-page").label(), Some("Dashboard"));
 
             window.click("rail-console", cx);
             window.render_frame(cx);
