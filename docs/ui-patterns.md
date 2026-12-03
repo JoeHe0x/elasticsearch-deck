@@ -127,6 +127,34 @@ Tab 条可以有 `+ 新建`、拖拽排序、右上角「重开已关闭的 Tab�
 
 可以给连接设颜色、把连接标成生产、危险操作用醒目配色。我们的 `readonly` 是全局开关,不区分连接。建议给连接配置加一个「生产」标记,开启后默认只读并在标题栏/状态栏用醒目颜色;这是 PRD S3 的自然延伸,但要先确认是否算范围变化。
 
+### 2.8 菜单外观(2026-12-03)
+
+应用里有三种菜单,能改什么各不相同(Windows 上实际运行后截图核对,浅色与深色各一张):
+
+| 菜单 | 谁画 | 字体 / 样式 | 图标 | 快捷键 |
+|---|---|---|---|---|
+| 编辑器与响应区的右键菜单 | `NativeMenu`,Windows/macOS 由系统画 | 系统决定(Windows 是 Segoe UI 与系统行高、配色),**应用改不了** | 可以,`menu_with_icon` | Windows 可以:标签里 `\t` 之后的文字进系统菜单的右对齐快捷键列;macOS 的 `NativeMenu` 没有设置快捷键的口子 |
+| 标签右键、树右键、连接下拉 | Kit 的 `PopupMenu`,GPUI 绘制 | 跟随主题字体与 `surfaces.elevated` | 可以,`PopupMenuItem::icon` | 绑定了 Action 就自动显示 |
+| 顶部菜单栏(File / Request / View / Help,Windows/Linux) | `menu_bar.rs` 自己的 `MenuBar`(原先是 Kit 的 `AppMenuBar`);下拉是 Kit 的 `PopupMenu` | 触发器与下拉都跟随主题 | 可以:Kit 的 `AppMenuBar` 从 `gpui::MenuItem` 生成下拉,而它没有图标字段,所以改为自建,按动作名查图标(`menu_icon`) | 绑定了 Action 就自动显示 |
+
+已做(右键菜单):
+- 每一行带图标,Windows 上右侧显示快捷键(`Ctrl+Enter`、`Ctrl+K Ctrl+0` 这类;键名来自绑定用的同一组常量,有测试保证能被解析)。
+- Cut / Copy / Paste / Select all 改为自己用同样的 Action 构建,带图标与快捷键;Kit 的 `default_context_menu` 没有图标,还会在代码编辑器前面放 Go to Definition 和 Show Code Actions,这里两者都没有提供者,所以永远是灰的,已去掉。只读的响应区里 Cut/Paste 置灰,Copy 与 Select all 照常。
+- Windows 的系统菜单把 SVG 栅格化成位图,`currentColor` 会变成黑色:深色菜单里看不见,置灰行也不会变淡。所以图标在 Windows 上按菜单文字的颜色(与 `appearance.rs` 的主文字色同值)改写后再交给系统,置灰行用更暗的一档(`menu_look.rs`)。深色与浅色模式都实测过。
+- 顺带修了一个遗漏:命令面板用到的 `Keyboard`、`TextAlignStart`、`X` 三个图标不在 `ExtraIcons` 里(资源源只打包 Kit 默认图标与这个清单),对应三行会是空白。已补进清单,并加了测试:面板每一行与两个右键菜单每一行的图标都必须能从资源源取到。
+
+已做(顶部菜单栏,`menu_bar.rs`):
+- 自建而不是改 Kit 的 `AppMenuBar`:它的触发器是写死的 ghost 按钮,字号、闲置色、悬停与展开色都不对外开放,下拉又没有图标。自建的保留了 Kit 版的行为:按下即展开、已展开时指向另一个菜单就换过去、Left/Right 逐个切换、Esc 关闭并把焦点还给原处(命令作用在原来获得焦点的控件上),下拉仍是 Kit 的 `PopupMenu`;触发器是 tab stop,聚焦后 Enter/Space 能展开。
+- 触发器的样式与标签页同一套:悬停用 `surfaces.hover`,展开用 `surfaces.inset`,圆角取主题的小圆角;13px、Medium 字重(比其余界面的 14px 小一档、重一档:常规字重配淡色看着发虚,小一点而更实的字形既清楚又不盖过旁边的位置面包屑)。
+- 闲置文字用完整的主文字色。第一版用 Kit 的 `muted_foreground`(浅色下约 4.2:1,低于 AA),实际看着发灰;改成前景色 75% 仍然偏淡,最终不再压低,层次只靠悬停和展开的底色。有测试保证主文字色对两种模式的底色都在 7:1 以上。
+- 下拉里每条命令有图标;键入的快捷键提示由 Kit 的 `PopupMenu` 按绑定查找:**补全**显示的是 `Ctrl+I`(同一动作的第二个绑定,Kit 取了它),**文档**这类和弦只显示第一击(`Ctrl+K`)。这是 Kit 的行为,旧的 `AppMenuBar` 也一样,`PopupMenuItem` 没有覆盖提示文字的口子,尚未处理。
+- 无头测试:按下展开、已展开时悬停切换、方向键环绕、Esc 关闭、聚焦后 Enter 展开、关闭时悬停不展开、每条命令的图标都存在且已打包。
+
+没做:
+- macOS 的顶部菜单是系统原生菜单,没有图标,也不受这里的样式影响;`MenuBar` 只在 Windows/Linux 用。
+- macOS 与 Linux 上右键菜单的快捷键列(macOS 缺口子;Linux 走 Kit 的绘制回退,会把 `\t` 当文字打印,所以只在 Windows 加)。macOS 与 Linux 的外观**未实测**。
+- 想让右键菜单也用应用字体,只能不用 `NativeMenu`:`Editor::context_menu` 只接收 `NativeMenu` 的构建器,要换成 `PopupMenu` 得拦截编辑器自己的右键处理,没有现成的口子,风险高,未做。
+
 ## 3. 不纳入本期
 
 | 能力 | 理由 |

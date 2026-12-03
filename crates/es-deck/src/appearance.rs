@@ -147,9 +147,9 @@ pub fn apply(pref: Pref, window: Option<&mut Window>, cx: &mut App) {
 }
 
 /// Primary text in dark mode: neutral-200. The kit's neutral-50 is nearly pure white.
-const TEXT_DARK: u32 = 0xE5E5E5;
+pub(crate) const TEXT_DARK: u32 = 0xE5E5E5;
 /// Primary text in light mode: neutral-800. The kit's neutral-950 is nearly pure black.
-const TEXT_LIGHT: u32 = 0x262626;
+pub(crate) const TEXT_LIGHT: u32 = 0x262626;
 /// Editor punctuation. Quieter than the keys and values, but still text: each is at least 4.5:1
 /// on the lightest (dark) or darkest (light) ground it sits on. One value cannot do both; a grey
 /// bright enough on near-black is too pale on white.

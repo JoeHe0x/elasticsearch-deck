@@ -15,13 +15,17 @@ icon_assets!(
         CircleDot,
         CircleQuestionMark,
         CircleSmall,
+        ClipboardPaste,
         Clock,
         Columns3,
         Copy,
         Database,
         Download,
+        FoldVertical,
         Hash,
         FileText,
+        Keyboard,
+        Lightbulb,
         Link2,
         ListTree,
         Lock,
@@ -34,14 +38,19 @@ icon_assets!(
         Quote,
         RefreshCw,
         Save,
+        ScanText,
+        Scissors,
         Server,
         SquareTerminal,
         Table2,
         Tag,
+        TextAlignStart,
         ToggleLeft,
         Trash,
         Type,
-        Unplug
+        UnfoldVertical,
+        Unplug,
+        X
     ]
 );
 
@@ -127,6 +136,42 @@ mod tests {
             IconName::Plug,
         ] {
             let path = name.path();
+            assert!(
+                AppAssets.load(path.as_ref()).unwrap().is_some(),
+                "{path} is not in the asset source"
+            );
+        }
+    }
+
+    /// The command palette and the editor's right-click menu name their icons in data, so a
+    /// missing one would not fail to compile; it would draw as a blank gap. Every row of the
+    /// palette, in every state, and every entry of both editor menus is checked.
+    #[test]
+    fn the_menu_and_palette_icons_are_bundled() {
+        use crate::console::editor_menu_icons;
+        use crate::palette::{Inputs, groups};
+        let mut icons: Vec<IconName> = Vec::new();
+        // The readonly row changes its icon with the mode, so both are built.
+        for readonly in [false, true] {
+            let inputs = Inputs {
+                connected: true,
+                can_reopen: true,
+                readonly,
+                tabs: vec!["Default".into(), "logs".into()],
+                active_tab: "Default".into(),
+                targets: vec![("logs".into(), false), ("logs-current".into(), true)],
+                connections: vec!["dev".into()],
+                connection: Some("dev".into()),
+            };
+            icons.extend(
+                groups(&inputs)
+                    .iter()
+                    .flat_map(|g| g.rows.iter().map(|r| r.icon)),
+            );
+        }
+        icons.extend(editor_menu_icons());
+        for icon in icons {
+            let path = icon.path();
             assert!(
                 AppAssets.load(path.as_ref()).unwrap().is_some(),
                 "{path} is not in the asset source"

@@ -14,6 +14,8 @@ mod history_list;
 mod hits_table;
 mod library;
 mod lsp_client;
+mod menu_bar;
+mod menu_look;
 mod paint;
 mod palette;
 mod schema_source;

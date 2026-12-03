@@ -19,16 +19,14 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandState};
 use gpui_kit::component::dialog::{AlertDialog, DialogFooter};
 use gpui_kit::component::input::{
-    Editor, EditorState, Enter, Input, InputEditsEvent, InputEvent, InputState, ShowCompletions,
-    ShowHover, default_context_menu,
+    Copy as CopyText, Cut as CutText, Editor, EditorState, Enter, Input, InputEditsEvent,
+    InputEvent, InputState, Paste as PasteText, SelectAll, ShowCompletions, ShowHover,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::list::{List, ListEvent, ListState};
 use gpui_kit::component::live_region::LiveRegion;
-use gpui_kit::component::menu::{
-    AppMenuBar, ContextMenuExt as _, DropdownMenu as _, PopupMenuItem,
-};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
@@ -47,8 +45,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, Keystroke,
-    Menu, MenuItem, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Task,
+    Menu, MenuItem, MouseButton, MouseDownEvent, OwnedMenu, ParentElement as _, Pixels, Render,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Task,
     TestSupportExt as _, Window, actions, div, rems,
 };
 
@@ -61,6 +59,8 @@ use crate::history_list::HistoryList;
 use crate::hits_table::{self, HitsTable};
 use crate::library::{Changed, Library};
 use crate::lsp_client::LspClient;
+use crate::menu_bar::MenuBar;
+use crate::menu_look;
 use crate::paint::{self, Paint};
 use crate::palette;
 use crate::schema_source;
@@ -215,16 +215,49 @@ fn platform_menus(readonly: bool) -> Vec<Menu> {
     }
 }
 
-/// Installs the menus in both places they appear: the platform menu bar and the `AppMenuBar` the
-/// title bar draws off macOS. Every toggle that carries a check mark rebuilds them.
+/// [`window_menus`] in the form the window's menu bar takes.
+fn owned_window_menus(readonly: bool) -> Vec<OwnedMenu> {
+    window_menus(readonly)
+        .into_iter()
+        .map(|m| m.owned())
+        .collect()
+}
+
+/// The icon in front of a command in the window's menu bar. Every command has one, so the gutter
+/// the dropdown reserves for icons is never left half empty.
+fn menu_icon(action: &dyn Action) -> Option<IconName> {
+    let icons = [
+        (NewConsole.name(), IconName::Plus),
+        (CloseTab.name(), IconName::Close),
+        (ReopenTab.name(), IconName::Undo2),
+        (OpenSettings.name(), IconName::Settings),
+        (Send.name(), IconName::Play),
+        (CancelRequest.name(), IconName::X),
+        (Format.name(), IconName::TextAlignStart),
+        (ShowCompletions.name(), IconName::Lightbulb),
+        (ShowHover.name(), IconName::BookOpen),
+        (ToggleReadonly.name(), IconName::Lock),
+        (ShowPalette.name(), IconName::Search),
+        (ToggleTree.name(), IconName::PanelLeft),
+        (ShowHistory.name(), IconName::Clock),
+        (FoldAll.name(), IconName::FoldVertical),
+        (UnfoldAll.name(), IconName::UnfoldVertical),
+        (NextTab.name(), IconName::ChevronRight),
+        (PreviousTab.name(), IconName::ChevronLeft),
+        (ShowShortcuts.name(), IconName::Keyboard),
+        (ShowAbout.name(), IconName::Info),
+    ];
+    icons
+        .into_iter()
+        .find(|(name, _)| *name == action.name())
+        .map(|(_, icon)| icon)
+}
+
+/// Installs the menus in both places they appear: the platform menu bar and the window's own
+/// (`MenuBar`, drawn off macOS). Every toggle that carries a check mark rebuilds them.
 pub fn set_menus(cx: &mut App, readonly: bool) {
     cx.set_menus(platform_menus(readonly));
-    GlobalState::global_mut(cx).set_app_menus(
-        window_menus(readonly)
-            .into_iter()
-            .map(|m| m.owned())
-            .collect(),
-    );
+    GlobalState::global_mut(cx).set_app_menus(owned_window_menus(readonly));
 }
 
 /// Binds Ctrl/Cmd+Enter to [`Send`] and Ctrl/Cmd+Shift+F to [`Format`] inside editors. It must run
@@ -243,7 +276,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Newline, Some("Input")),
         KeyBinding::new("tab", AcceptCompletion, Some("Input")),
         KeyBinding::new(
-            "ctrl-space",
+            COMPLETE_KEY,
             ShowCompletions,
             Some("Input && mode == editor"),
         ),
@@ -276,6 +309,9 @@ pub(crate) const SEND_KEY: &str = "ctrl-enter";
 pub(crate) const FORMAT_KEY: &str = "cmd-shift-f";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const FORMAT_KEY: &str = "ctrl-shift-f";
+
+/// Opens the completion list. Ctrl+I is a second binding for the same action.
+const COMPLETE_KEY: &str = "ctrl-space";
 
 /// A chord, as in VS Code: a single key would take one from the editor's own text editing.
 #[cfg(target_os = "macos")]
@@ -370,38 +406,147 @@ pub(crate) fn key_caps(keys: &'static str) -> Vec<Kbd> {
         .collect()
 }
 
+/// One command in an editor's right-click menu: what it says, the icon in front of it, the key
+/// it already has (shown beside it where the menu can) and the action it runs.
+struct MenuEntry {
+    label: &'static str,
+    icon: IconName,
+    keys: &'static str,
+    enabled: bool,
+    action: Box<dyn Action>,
+}
+
+impl MenuEntry {
+    fn new(
+        label: &'static str,
+        icon: IconName,
+        keys: &'static str,
+        action: impl Action,
+    ) -> Option<Self> {
+        Some(Self {
+            label,
+            icon,
+            keys,
+            enabled: true,
+            action: Box::new(action),
+        })
+    }
+
+    /// The same entry, greyed out unless `enabled`.
+    fn when(mut entry: Option<Self>, enabled: bool) -> Option<Self> {
+        if let Some(entry) = entry.as_mut() {
+            entry.enabled = enabled;
+        }
+        entry
+    }
+}
+
 /// What an editor's right-click menu leads with, `None` being a separator. The request editor
 /// gets its own commands first; both get the folding pair. Every entry is an action that already
 /// has a key and a menu-bar item, so the menu is another way to the same command.
-fn editor_menu_entries(request: bool) -> Vec<Option<(&'static str, Box<dyn Action>)>> {
-    let mut entries: Vec<Option<(&'static str, Box<dyn Action>)>> = Vec::new();
+fn editor_menu_entries(request: bool) -> Vec<Option<MenuEntry>> {
+    let mut entries = Vec::new();
     if request {
-        entries.push(Some(("Send request", Box::new(Send))));
-        entries.push(Some(("Format body", Box::new(Format))));
-        entries.push(Some(("Suggest completions", Box::new(ShowCompletions))));
-        entries.push(Some(("Show documentation", Box::new(ShowHover))));
-        entries.push(None);
+        entries.extend([
+            MenuEntry::new("Send request", IconName::Play, SEND_KEY, Send),
+            MenuEntry::new("Format body", IconName::TextAlignStart, FORMAT_KEY, Format),
+            MenuEntry::new(
+                "Suggest completions",
+                IconName::Lightbulb,
+                COMPLETE_KEY,
+                ShowCompletions,
+            ),
+            MenuEntry::new(
+                "Show documentation",
+                IconName::BookOpen,
+                HOVER_KEY,
+                ShowHover,
+            ),
+            None,
+        ]);
     }
-    entries.push(Some(("Fold all", Box::new(FoldAll))));
-    entries.push(Some(("Unfold all", Box::new(UnfoldAll))));
-    entries.push(None);
+    entries.extend([
+        MenuEntry::new("Fold all", IconName::FoldVertical, FOLD_KEY, FoldAll),
+        MenuEntry::new(
+            "Unfold all",
+            IconName::UnfoldVertical,
+            UNFOLD_KEY,
+            UnfoldAll,
+        ),
+        None,
+    ]);
     entries
 }
 
-/// The builder for an editor's right-click menu: [`editor_menu_entries`], then the kit's own
-/// items (Cut, Copy, Paste, Select all), which a custom menu would otherwise drop.
+/// The text commands that follow, which a custom menu would otherwise drop. `editable` is whether
+/// the text can change (a read-only editor, the response, still copies and selects),
+/// `selection` whether there is something to copy, `live` whether the editor is enabled at all.
+///
+/// They are built here rather than taken from the kit's `default_context_menu` because that one
+/// has no icons, and leads a code editor with Go to Definition and Show Code Actions: this
+/// editor has neither, so those rows were permanently greyed.
+fn text_menu_entries(editable: bool, selection: bool, live: bool) -> Vec<Option<MenuEntry>> {
+    vec![
+        MenuEntry::when(
+            MenuEntry::new("Cut", IconName::Scissors, "ctrl-x", CutText),
+            editable && selection,
+        ),
+        MenuEntry::when(
+            MenuEntry::new("Copy", IconName::Copy, "ctrl-c", CopyText),
+            selection,
+        ),
+        // Offered whenever the text can change, without peeking at the clipboard: an empty
+        // clipboard pastes nothing, and the synchronous read is always empty on the web.
+        MenuEntry::when(
+            MenuEntry::new("Paste", IconName::ClipboardPaste, "ctrl-v", PasteText),
+            editable,
+        ),
+        None,
+        MenuEntry::when(
+            MenuEntry::new("Select all", IconName::ScanText, "ctrl-a", SelectAll),
+            live,
+        ),
+    ]
+}
+
+/// The icons of every row of both editor menus, for the test that they are bundled.
+#[cfg(test)]
+pub(crate) fn editor_menu_icons() -> Vec<IconName> {
+    [true, false]
+        .into_iter()
+        .flat_map(editor_menu_entries)
+        .chain(text_menu_entries(true, true, true))
+        .flatten()
+        .map(|entry| entry.icon)
+        .collect()
+}
+
+/// The builder for an editor's right-click menu: [`editor_menu_entries`], then
+/// [`text_menu_entries`].
 fn editor_menu(
     state: Entity<EditorState>,
     request: bool,
 ) -> impl Fn(NativeMenu, &mut Window, &mut App) -> NativeMenu + 'static {
     move |menu, _, cx| {
-        let menu = editor_menu_entries(request)
+        let dark = cx.theme().is_dark();
+        let caps = state.read(cx).context_menu_capabilities();
+        let editable = !caps.is_disabled() && !caps.is_readonly();
+        editor_menu_entries(request)
             .into_iter()
+            .chain(text_menu_entries(
+                editable,
+                caps.is_copyable(),
+                !caps.is_disabled(),
+            ))
             .fold(menu, |menu, entry| match entry {
-                Some((label, action)) => menu.menu(label, action),
+                Some(e) => menu.menu_with_icon_disabled(
+                    menu_look::labelled(e.label, Some(e.keys)),
+                    menu_look::icon(e.icon, dark, e.enabled),
+                    !e.enabled,
+                    e.action,
+                ),
                 None => menu.separator(),
-            });
-        default_context_menu(menu, state.read(cx).context_menu_capabilities())
+            })
     }
 }
 
@@ -653,7 +798,7 @@ pub struct Console {
     paint: Paint,
     /// Colors of the response editor's JSON.
     response_paint: Paint,
-    menu_bar: Entity<AppMenuBar>,
+    menu_bar: Entity<MenuBar>,
 }
 
 impl Console {
@@ -965,7 +1110,7 @@ impl Console {
             closed_tabs: Vec::new(),
             paint,
             response_paint,
-            menu_bar: AppMenuBar::new(cx),
+            menu_bar: cx.new(|cx| MenuBar::new(owned_window_menus(false), menu_icon, cx)),
         }
     }
 
@@ -1836,7 +1981,8 @@ impl Console {
     /// Rebuilds both menu bars after anything they show as a check mark changes.
     fn refresh_menus(&self, cx: &mut Context<Self>) {
         set_menus(cx, self.readonly);
-        self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
+        let menus = owned_window_menus(self.readonly);
+        self.menu_bar.update(cx, |bar, cx| bar.set_menus(menus, cx));
     }
 
     /// The appearance currently applied; the Settings page shows it.
@@ -2990,7 +3136,7 @@ impl Console {
             // macOS draws the menus in the screen's menu bar; a second copy here would repeat
             // every command inside the window.
             .when(!cfg!(target_os = "macos"), |this| {
-                // AppMenuBar is `size_full`; flex_none keeps it at its content width so it
+                // The bar takes its content width; flex_none keeps it from growing so it
                 // does not take the row and push the crumbs against the toolbar.
                 this.child(div().flex_none().child(self.menu_bar.clone()))
                     // Without a break the connection's status dot reads as a badge on the last
@@ -6064,6 +6210,99 @@ mod tests {
         (window, console)
     }
 
+    /// Which of the window's menus is open (File, Request, View, Help are 0 to 3).
+    fn open_menu(cx: &mut TestAppContext, console: &Entity<Console>) -> Option<usize> {
+        cx.update(|cx| console.read(cx).menu_bar.read(cx).open_index())
+    }
+
+    /// The window's own menu bar behaves like a menu bar: a press opens a menu, pointing at another
+    /// moves the open one along, Right and Left step through them, and Escape closes it.
+    #[gpui_kit::test]
+    fn the_menu_bar_opens_on_press_follows_the_pointer_and_steps_with_the_arrows(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(open_menu(cx, &console), None);
+
+        cx.update_window(window, |_, window, cx| {
+            window.click(("menu-trigger", 1usize), cx)
+        })
+        .unwrap();
+        assert_eq!(open_menu(cx, &console), Some(1), "a press opens the menu");
+
+        // With one open, pointing at another opens that one instead.
+        cx.update_window(window, |_, window, cx| {
+            window.hover(("menu-trigger", 2usize), cx)
+        })
+        .unwrap();
+        assert_eq!(open_menu(cx, &console), Some(2));
+
+        for (key, expected) in [("right", 3), ("right", 0), ("left", 3)] {
+            cx.update_window(window, |_, window, cx| window.press(key, cx))
+                .unwrap();
+            assert_eq!(open_menu(cx, &console), Some(expected), "{key}");
+        }
+
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        assert_eq!(open_menu(cx, &console), None, "escape closes it");
+    }
+
+    /// Pointing at a closed bar opens nothing: hover only moves a menu that is already open.
+    #[gpui_kit::test]
+    fn hovering_the_closed_menu_bar_opens_nothing(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.hover(("menu-trigger", 0usize), cx);
+        })
+        .unwrap();
+        assert_eq!(open_menu(cx, &console), None);
+    }
+
+    /// A trigger is a tab stop: Enter on the focused one opens its menu, so the bar works without
+    /// a pointer, as the kit's buttons did.
+    #[gpui_kit::test]
+    fn a_focused_menu_opens_from_the_keyboard(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            let focus = console.read(cx).menu_bar.read(cx).focus_handle_at(2);
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        assert_eq!(open_menu(cx, &console), Some(2));
+    }
+
+    /// Every command in the window's menus has an icon, so the gutter a dropdown reserves for
+    /// icons is never half empty; and the icons are bundled.
+    #[test]
+    fn every_window_menu_command_has_a_bundled_icon() {
+        use crate::assets::AppAssets;
+        use gpui_kit::AssetSource as _;
+        for menu in owned_window_menus(false) {
+            for item in menu.items {
+                if let gpui_kit::OwnedMenuItem::Action { name, action, .. } = item {
+                    let icon =
+                        menu_icon(action.as_ref()).unwrap_or_else(|| panic!("{name} has no icon"));
+                    let path = icon.path();
+                    assert!(
+                        AppAssets.load(path.as_ref()).unwrap().is_some(),
+                        "{path} for {name} is not bundled"
+                    );
+                }
+            }
+        }
+    }
+
     /// The `+` after the tabs opens an empty console of its own, named so that no tab or saved
     /// console already has the name.
     #[gpui_kit::test]
@@ -6472,7 +6711,7 @@ mod tests {
         fn shown(request: bool) -> Vec<Option<(&'static str, &'static str)>> {
             editor_menu_entries(request)
                 .into_iter()
-                .map(|entry| entry.map(|(label, action)| (label, action.name())))
+                .map(|entry| entry.map(|e| (e.label, e.action.name())))
                 .collect()
         }
         assert_eq!(
@@ -6497,6 +6736,27 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    /// Each command shows a key, and it has to be a real one (the bindings use the same constants):
+    /// a menu that advertised a key that does nothing would be worse than none.
+    #[test]
+    fn every_editor_menu_entry_shows_a_key_that_parses() {
+        for request in [true, false] {
+            for entry in editor_menu_entries(request)
+                .into_iter()
+                .chain(text_menu_entries(true, true, true))
+                .flatten()
+            {
+                for stroke in entry.keys.split_whitespace() {
+                    assert!(
+                        Keystroke::parse(stroke).is_ok(),
+                        "{stroke:?} for {}",
+                        entry.label
+                    );
+                }
+            }
+        }
     }
 
     /// Whether the editor still hides a line: opening what covers it is the only way to ask, and
