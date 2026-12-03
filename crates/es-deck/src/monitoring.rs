@@ -8,7 +8,7 @@
 //! and sampling is not paused; losing any of those drops the task, which cancels the HTTP call as
 //! well as the timer.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -26,6 +26,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::{AreaChart, LineChart};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
@@ -33,8 +34,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Side, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, App, AppContext as _, AsyncApp, Context, Entity, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
+    Anchor, App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
     linear_color_stop, linear_gradient, px, rems,
 };
@@ -50,6 +51,15 @@ const INTERVALS: [u64; 4] = [2, 5, 10, 30];
 
 /// The number of fast samples kept in memory, independent of how long the app runs.
 const MAX_SAMPLES: usize = 300;
+
+/// The slow samples kept for an index detail page: half an hour at the default slow pace, wider
+/// than the widest overview window.
+const MAX_INDEX_SAMPLES: usize = 60;
+
+/// The number of indices whose rate history is retained. Rows are sorted by store size, so a
+/// cluster with thousands of indices keeps the ones most likely to be opened; the open index is
+/// always kept. At 60 points each this bounds the history to a few megabytes.
+const MAX_TRACKED_INDICES: usize = 400;
 
 /// How many fast ticks separate two slow ticks. Index stats and per-index health are much larger
 /// responses than health and node stats, so they are polled a sixth as often: 30 seconds at the
@@ -77,6 +87,17 @@ const COMPACT_WIDTH: Pixels = px(960.);
 struct ChartPoint {
     at: SystemTime,
     value: f64,
+}
+
+/// One slow sample of an index's rates. Only the values the detail charts draw are kept, so the
+/// history does not retain a full [`IndexRow`] per index per tick.
+#[derive(Clone, Debug, PartialEq)]
+struct IndexPoint {
+    at: SystemTime,
+    indexing_per_sec: Option<f64>,
+    search_per_sec: Option<f64>,
+    indexing_latency_ms: Option<f64>,
+    search_latency_ms: Option<f64>,
 }
 
 /// The series the metrics draw. Percentages are the worst node's value, because a single hot
@@ -117,17 +138,6 @@ impl Unit {
             Self::PerSecond => (format!("{value:.0}"), "/s"),
             Self::Milliseconds if value < 10.0 => (format!("{value:.1}"), " ms"),
             Self::Milliseconds => (format!("{value:.0}"), " ms"),
-        }
-    }
-
-    fn axis_text(self, value: f64) -> String {
-        match self {
-            Self::Percent => format!("{value:.0}%"),
-            Self::PerSecond if value >= 1000.0 => format!("{:.1}k", value / 1000.0),
-            Self::PerSecond if value < 10.0 => format!("{value:.1}"),
-            Self::PerSecond => format!("{value:.0}"),
-            Self::Milliseconds if value < 10.0 => format!("{value:.1}"),
-            Self::Milliseconds => format!("{value:.0}"),
         }
     }
 
@@ -218,6 +228,15 @@ impl ChartKind {
             Self::SearchLatency => &series.search_latency,
         }
     }
+}
+
+/// The pair of charts the trends panel shows. One panel with a switch keeps both rate and
+/// latency history reachable without stacking four charts on every page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChartMode {
+    #[default]
+    Throughput,
+    Latency,
 }
 
 /// One node as the table draws it. Rates and pressure ratios are absent when the node has no
@@ -941,18 +960,238 @@ fn count_text(count: Option<u64>) -> SharedString {
     }
 }
 
-/// One labelled value on a detail page. The label sits above the value so long numbers do not
-/// squeeze a fixed label column, and the wrapping grid keeps several facts on one row when there
-/// is width for them.
-fn fact(label: &'static str, value: SharedString, muted: Hsla) -> gpui_kit::AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .min_w(rems(9.))
-        .child(div().text_xs().text_color(muted).child(label))
-        .child(div().text_sm().child(value))
+/// One card in a detail page's band. Built with [`stat_card`] for a plain total, or inline when
+/// the card also draws a metric's history.
+struct DetailMetric {
+    id: String,
+    label: &'static str,
+    figure: String,
+    suffix: &'static str,
+    reading: SharedString,
+    color: Hsla,
+    meter: Option<gpui_kit::AnyElement>,
+}
+
+/// One larger chart on a detail page.
+struct DetailChart<'a> {
+    id: String,
+    title: &'static str,
+    points: &'a [ChartPoint],
+    unit: Unit,
+    color: Hsla,
+    reading: SharedString,
+    empty: SharedString,
+}
+
+/// The active-shard cell's one line. States that are usually zero are shown only when they are
+/// not, so a healthy index reads "1 total · 0 unassigned" instead of a row of zeros.
+fn shard_reading(total: u32, initializing: u32, relocating: u32, unassigned: u32) -> SharedString {
+    let mut reading = format!("{total} total · {unassigned} unassigned");
+    if initializing > 0 {
+        reading.push_str(&format!(" · {initializing} initializing"));
+    }
+    if relocating > 0 {
+        reading.push_str(&format!(" · {relocating} relocating"));
+    }
+    reading.into()
+}
+
+fn stat_card(
+    id: &'static str,
+    label: &'static str,
+    figure: SharedString,
+    reading: &str,
+    color: Hsla,
+) -> DetailMetric {
+    DetailMetric {
+        id: id.to_string(),
+        label,
+        figure: figure.to_string(),
+        suffix: "",
+        reading: reading.to_string().into(),
+        color,
+        meter: None,
+    }
+}
+
+/// The figure and its smaller unit for a metric, or a dash when the value is missing.
+fn unit_figure(unit: Unit, value: Option<f64>) -> (String, &'static str) {
+    value
+        .filter(|value| value.is_finite())
+        .map(|value| unit.figure(value))
+        .unwrap_or_else(|| ("—".to_string(), ""))
+}
+
+/// Warning and danger take over a meter as pressure climbs; the base chart colour otherwise keeps
+/// each card identifiable. The numeric value is always visible, so colour is not the only signal.
+fn pressure_color(value: f64, theme: &gpui_kit::component::Theme, base: Hsla) -> Hsla {
+    if value >= 90.0 {
+        theme.danger
+    } else if value >= 75.0 {
+        theme.warning
+    } else {
+        base
+    }
+}
+
+fn percent_meter(
+    id: &'static str,
+    label: &'static str,
+    value: f64,
+    base: Hsla,
+    theme: &gpui_kit::component::Theme,
+) -> gpui_kit::AnyElement {
+    Progress::new(id)
+        .xsmall()
+        .value(value as f32)
+        .color(pressure_color(value, theme, base))
+        .accessibility_label(format!("{label} {value:.0} percent"))
         .into_any_element()
+}
+
+fn rate_latency_reading(rate: Option<f64>, latency: Option<f64>) -> SharedString {
+    format!("{} · avg {}", rate_text(rate), millis_text(latency)).into()
+}
+
+fn ops_figure(value: Option<f64>) -> (String, &'static str) {
+    match value.filter(|value| value.is_finite()) {
+        Some(value) if value >= 1000.0 => (format!("{:.1}k", value / 1000.0), "op/s"),
+        Some(value) => (format!("{value:.1}"), "op/s"),
+        None => ("—".to_string(), ""),
+    }
+}
+
+fn kilobytes_rate_text(value: Option<f64>) -> SharedString {
+    match value.filter(|value| value.is_finite()) {
+        Some(value) => format!("{value:.1} KB/s").into(),
+        None => "—".into(),
+    }
+}
+
+fn health_color(status: HealthStatus, theme: &gpui_kit::component::Theme) -> Hsla {
+    match status {
+        HealthStatus::Green => theme.success,
+        HealthStatus::Yellow => theme.warning,
+        HealthStatus::Red => theme.danger,
+        HealthStatus::Unknown => theme.muted_foreground,
+    }
+}
+
+/// The status chip shared by the index detail header. The status word is always shown; the tint
+/// only reinforces it.
+fn health_chip(status: HealthStatus, theme: &gpui_kit::component::Theme) -> gpui_kit::AnyElement {
+    let color = health_color(status, theme);
+    div()
+        .id("monitoring-detail-health")
+        .test_support()
+        .px_2()
+        .py_1()
+        .rounded(theme.radius)
+        .bg(color.opacity(0.16))
+        .text_color(color)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(health_text(status))
+        .into_any_element()
+}
+
+/// One chip in a detail page's metadata row. Roles and ids are short labels, so they sit on
+/// their own quiet surfaces instead of trailing the title as one comma-separated string.
+fn meta_chip(
+    label: &str,
+    surfaces: Surfaces,
+    theme: &gpui_kit::component::Theme,
+) -> gpui_kit::AnyElement {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded(theme.radius)
+        .bg(surfaces.inset)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .whitespace_nowrap()
+        .child(SharedString::from(label.to_owned()))
+        .into_any_element()
+}
+
+/// The metadata row under a node's name: the id as a mono chip that copies itself, then one chip
+/// per role. The id is what node-level APIs take, so it keeps the full token and a copy action
+/// rather than being truncated behind the roles.
+fn node_meta(
+    id: &str,
+    roles: &[String],
+    surfaces: Surfaces,
+    theme: &gpui_kit::component::Theme,
+) -> Vec<gpui_kit::AnyElement> {
+    let copy = id.to_owned();
+    let id_chip = div()
+        .id("monitoring-node-id")
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("Copy node id {id}"))
+        .px_1p5()
+        .py_0p5()
+        .rounded(theme.radius)
+        .bg(surfaces.inset)
+        .font_family(theme.mono_font_family.clone())
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .cursor_pointer()
+        .hover(|hover| hover.bg(surfaces.elevated))
+        .tooltip(|window, cx| Tooltip::new("Copy node id").build(window, cx))
+        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))
+        .child(SharedString::from(id.to_owned()))
+        .into_any_element();
+    let mut meta = Vec::with_capacity(roles.len() + 1);
+    meta.push(id_chip);
+    meta.extend(roles.iter().map(|role| meta_chip(role, surfaces, theme)));
+    meta
+}
+
+/// A one-line proportional bar. Segments keep their order and take width by count; an empty bar
+/// shows only the track, so an index with no shards still has a visible geometry.
+fn mix_bar(
+    id: &'static str,
+    parts: &[(u32, Hsla)],
+    theme: &gpui_kit::component::Theme,
+) -> gpui_kit::AnyElement {
+    let total: u32 = parts.iter().map(|(count, _)| *count).sum();
+    let mut bar = div()
+        .id(id)
+        .test_support()
+        .h(px(8.))
+        .w_full()
+        .rounded_full()
+        .overflow_hidden()
+        .bg(theme.border);
+    if total > 0 {
+        bar = bar.children(
+            parts
+                .iter()
+                .filter(|(count, _)| *count > 0)
+                .map(|(count, color)| {
+                    div()
+                        .h_full()
+                        .flex_grow(*count as f32)
+                        .flex_basis(px(0.))
+                        .bg(*color)
+                }),
+        );
+    }
+    bar.into_any_element()
+}
+
+fn plural<'a>(count: u64, singular: &'a str, plural: &'a str) -> &'a str {
+    if count == 1 { singular } else { plural }
+}
+
+/// A table viewport that fits its rows until the cap, where it scrolls instead of stretching the
+/// page. The fixed 240pt viewport left one-node clusters looking at a mostly empty panel.
+fn table_viewport_height(rows: usize) -> Pixels {
+    const HEADER: f32 = 28.;
+    const ROW: f32 = 30.;
+    const SLACK: f32 = 12.;
+    (HEADER + ROW * rows as f32 + SLACK).clamp(96., 240.).into()
 }
 
 fn bytes_text(value: Option<u64>) -> SharedString {
@@ -960,27 +1199,6 @@ fn bytes_text(value: Option<u64>) -> SharedString {
         .map(crate::targets::format_size)
         .unwrap_or_else(|| "—".to_string())
         .into()
-}
-
-fn heap_text(node: &NodeSample) -> SharedString {
-    let percent = percent_text(node.heap_used_percent());
-    let used = bytes_text(node.heap_used_bytes);
-    let max = bytes_text(node.heap_max_bytes);
-    format!("{percent} · {used} / {max}").into()
-}
-
-fn disk_text(node: &NodeSample) -> SharedString {
-    let percent = percent_text(node.disk_used_percent());
-    let used = match (node.disk_total_bytes, node.disk_available_bytes) {
-        (Some(total), Some(available)) => Some(total.saturating_sub(available)),
-        _ => None,
-    };
-    format!(
-        "{percent} · {} / {}",
-        bytes_text(used),
-        bytes_text(node.disk_total_bytes)
-    )
-    .into()
 }
 
 /// A cumulative millisecond duration in the largest unit that stays readable. GC and merge times
@@ -1004,29 +1222,6 @@ fn millis_text(value: Option<f64>) -> SharedString {
         Some(value) if value < 10.0 => format!("{value:.1} ms").into(),
         Some(value) => format!("{value:.0} ms").into(),
         None => "—".into(),
-    }
-}
-
-fn merge_text(total: Option<u64>, time_millis: Option<u64>) -> SharedString {
-    match (total, time_millis) {
-        (Some(total), Some(time)) => format!(
-            "{} · {}",
-            count_text(Some(total)),
-            duration_text(Some(time))
-        )
-        .into(),
-        (Some(total), None) => count_text(Some(total)),
-        (None, Some(time)) => duration_text(Some(time)),
-        (None, None) => "—".into(),
-    }
-}
-
-fn io_rate_text(ops: Option<f64>, kilobytes: Option<f64>) -> SharedString {
-    match (ops, kilobytes) {
-        (Some(ops), Some(kilobytes)) => format!("{ops:.1} op/s · {kilobytes:.1} KB/s").into(),
-        (Some(ops), None) => format!("{ops:.1} op/s").into(),
-        (None, Some(kilobytes)) => format!("{kilobytes:.1} KB/s").into(),
-        (None, None) => "—".into(),
     }
 }
 
@@ -1201,6 +1396,8 @@ pub struct Monitoring {
     interval: Duration,
     /// How much of the sample buffer the charts show.
     window: Duration,
+    /// Which pair of charts the trends panel shows.
+    chart_mode: ChartMode,
     /// The polling task; replacing or dropping it cancels the timer and any request in flight.
     task: Option<gpui_kit::Task<()>>,
     /// Whether a request is in flight right now, for the first-load indicator.
@@ -1217,6 +1414,9 @@ pub struct Monitoring {
     /// Per-index throughput from the last two slow samples, keyed by index name. Kept beside the
     /// merged rows because a failed slow call must not erase the last known rates.
     index_rates: HashMap<String, IndexRate>,
+    /// The rate history behind an index detail page's charts, keyed by index name. Bounded by
+    /// [`MAX_INDEX_SAMPLES`] points per index and [`MAX_TRACKED_INDICES`] indices.
+    index_history: HashMap<String, VecDeque<IndexPoint>>,
     /// Merged index rows from the last slow tick, before the filter is applied. The index table
     /// reads the filtered subset so a keystroke never re-merges the two responses.
     index_rows: Vec<IndexRow>,
@@ -1302,6 +1502,7 @@ impl Monitoring {
             paused: false,
             interval: DEFAULT_INTERVAL,
             window: DEFAULT_WINDOW,
+            chart_mode: ChartMode::default(),
             task: None,
             in_flight: false,
             health: Endpoint::default(),
@@ -1311,6 +1512,7 @@ impl Monitoring {
             slow_countdown: 0,
             samples: VecDeque::new(),
             index_rates: HashMap::new(),
+            index_history: HashMap::new(),
             index_rows: Vec::new(),
             node_table: node_table.clone(),
             index_table: index_table.clone(),
@@ -1419,6 +1621,7 @@ impl Monitoring {
         self.slow_countdown = 0;
         self.samples.clear();
         self.index_rates.clear();
+        self.index_history.clear();
         self.index_rows.clear();
         self.detail = None;
         self.selected_node = None;
@@ -1649,6 +1852,14 @@ impl Monitoring {
             }
         }
         sort_indices(&mut rows);
+        if let Some(at) = self.stats.last_success {
+            record_index_points(
+                &mut self.index_history,
+                &rows,
+                at,
+                self.selected_index.as_deref(),
+            );
+        }
         if let Some(name) = &self.selected_index
             && !rows.iter().any(|row| row.name == *name)
         {
@@ -1881,6 +2092,15 @@ impl Monitoring {
         cx.notify();
     }
 
+    /// Switches the trends panel between rates and latencies. Both come from the same samples.
+    fn set_chart_mode(&mut self, mode: ChartMode, cx: &mut Context<Self>) {
+        if self.chart_mode == mode {
+            return;
+        }
+        self.chart_mode = mode;
+        cx.notify();
+    }
+
     /// Clears a forbidden endpoint and tries it again. Forbidden responses stop the automatic
     /// ticks for that endpoint, so this is the only way back without reconnecting.
     fn retry(&mut self, cx: &mut Context<Self>) {
@@ -2074,12 +2294,28 @@ impl Monitoring {
             .flex_none()
             .items_center()
             .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Sampling"),
-            )
+            .child(match &self.detail {
+                // On a detail page the back control takes the label's place. Kept out of the
+                // content area, it leaves the title at the page's left edge, in the same column
+                // as the cards below, instead of indenting everything past a button.
+                Some(_) => Button::new("monitoring-detail-back")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ChevronLeft)
+                    .label("Overview")
+                    .tooltip("Back to the Dashboard")
+                    .accessibility_label("Back to the Dashboard")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx)))
+                    .into_any_element(),
+                // A label for the controls beside it, not a page title: the page is named in the
+                // title bar and detail pages carry their own heading.
+                None => div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .child("Sampling")
+                    .into_any_element(),
+            })
             .child(div().flex_1())
             .child(interval)
             .child(pause)
@@ -2289,6 +2525,51 @@ impl Monitoring {
             })
     }
 
+    /// The overview's rate and latency history in one panel, the same switch the detail pages
+    /// use. The vitals band carries each metric's current value and sparkline; this card is where
+    /// the two throughput series can be read against axes.
+    fn render_overview_trends(
+        &self,
+        series: &ChartSeries,
+        now: SystemTime,
+        surfaces: Surfaces,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let theme = cx.theme();
+        let kinds: Vec<ChartKind> = match self.chart_mode {
+            ChartMode::Throughput => vec![ChartKind::Indexing, ChartKind::Search],
+            ChartMode::Latency => ChartKind::LATENCY.to_vec(),
+        };
+        let charts: Vec<DetailChart<'_>> = kinds
+            .into_iter()
+            .map(|kind| {
+                let points = kind.points(series);
+                DetailChart {
+                    id: format!("monitoring-trend-{}", kind.slug()),
+                    title: kind.title(),
+                    points,
+                    unit: kind.unit(),
+                    color: chart_color(kind, theme),
+                    reading: points
+                        .last()
+                        .map(|point| kind.unit().value_text(point.value))
+                        .unwrap_or_else(|| "—".into()),
+                    empty: self.empty_chart_message(kind, points),
+                }
+            })
+            .collect();
+        let has_data = charts.iter().any(|chart| chart.points.len() >= 2);
+        let empty = charts
+            .first()
+            .map(|chart| chart.empty.clone())
+            .unwrap_or_default();
+        let slots = charts
+            .into_iter()
+            .map(|chart| self.render_trend_slot(chart, now, cx))
+            .collect();
+        self.render_trends_panel("monitoring-trends", slots, has_data, empty, surfaces, cx)
+    }
+
     fn render_details(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
         let series = chart_series(&self.samples, self.window);
         // Ages are measured from now, not from the newest sample: a paused page must not keep
@@ -2319,58 +2600,45 @@ impl Monitoring {
                             .flex_col()
                             .gap_2()
                             .child(self.render_vitals(&series, now, surfaces, cx))
-                            .child(
-                                div()
-                                    .id("monitoring-latency")
-                                    .test_support()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .children(ChartKind::LATENCY.map(|kind| {
-                                        self.render_chart(kind, &series, now, surfaces, cx)
-                                    })),
-                            )
+                            .child(self.render_overview_trends(&series, now, surfaces, cx))
                             .child(self.render_node_table(surfaces, cx))
                             .child(self.render_index_table(surfaces, cx)),
                     ),
             )
     }
 
-    /// A detail page's back button and heading. Sampling controls remain in the page header, so a
-    /// detail page never hides whether the page is paused or how old its data is.
+    /// A detail page's heading. The back control lives in the page header (see `render_header`),
+    /// so this block starts at the page's left edge and the title shares its column with the
+    /// cards below.
+    ///
+    /// The title owns the first line and `meta` wraps beneath it. Trailing short labels after the
+    /// title as one string ran the full window width, where the roles read as a paragraph and the
+    /// id was easy to lose at the end of it.
     fn render_detail_header(
         &self,
         title: SharedString,
-        subtitle: SharedString,
-        cx: &mut Context<Self>,
+        meta: Vec<gpui_kit::AnyElement>,
+        badge: Option<gpui_kit::AnyElement>,
     ) -> impl IntoElement {
-        let theme = cx.theme();
         div()
             .id("monitoring-detail-header")
             .test_support()
             .flex()
             .flex_none()
-            .items_center()
-            .gap_2()
-            .child(
-                Button::new("monitoring-detail-back")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ChevronLeft)
-                    .label("Overview")
-                    .tooltip("Back to the Dashboard")
-                    .accessibility_label("Back to the Dashboard")
-                    .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
-            )
+            .flex_col()
+            .gap_1()
+            .min_w_0()
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .items_center()
+                    .gap_2()
                     .min_w_0()
                     .child(
                         div()
-                            .text_base()
+                            .id("monitoring-detail-title")
+                            .test_support()
+                            .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
                             .min_w_0()
                             .overflow_hidden()
@@ -2378,41 +2646,346 @@ impl Monitoring {
                             .whitespace_nowrap()
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(subtitle),
-                    ),
+                    .when_some(badge, |row, badge| {
+                        row.child(div().flex_none().child(badge))
+                    }),
             )
+            .when(!meta.is_empty(), |column| {
+                column.child(
+                    div()
+                        .id("monitoring-detail-meta")
+                        .test_support()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .children(meta),
+                )
+            })
     }
 
-    fn render_detail_panel(
+    /// One cell in a strip of metrics: a small label, the figure and one reading, with an
+    /// optional meter. History lives in the trends panel below, so a cell is a number to read at
+    /// a glance, not a chart of its own.
+    fn render_detail_metric(
         &self,
-        title: &'static str,
-        facts: Vec<gpui_kit::AnyElement>,
+        metric: DetailMetric,
+        _now: SystemTime,
+        cx: &Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let DetailMetric {
+            id,
+            label,
+            figure,
+            suffix,
+            reading,
+            color,
+            meter,
+        } = metric;
+        div()
+            .id(id.clone())
+            .aria_label(format!("{label}: {figure}{suffix}. {reading}"))
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px_3()
+            .py_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().flex_none().size(px(6.)).rounded_full().bg(color))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(label),
+                    ),
+            )
+            .child(
+                div()
+                    .id(format!("{id}-value"))
+                    .flex()
+                    .flex_none()
+                    .items_baseline()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(28.))
+                            .font_weight(FontWeight(330.))
+                            .child(figure),
+                    )
+                    .child(div().text_sm().text_color(muted).child(suffix)),
+            )
+            .when_some(meter, |card, meter| {
+                card.child(div().flex_none().child(meter))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(reading),
+            )
+            .into_any_element()
+    }
+
+    /// The rate/latency charts in one card with a switch. Keeping both pairs behind a switch
+    /// gives the page one chart area instead of four stacked cards, and a window with no history
+    /// yet collapses to a single line rather than two empty plot areas.
+    fn render_trends_panel(
+        &self,
+        id: &'static str,
+        slots: Vec<gpui_kit::AnyElement>,
+        has_data: bool,
+        empty: SharedString,
         surfaces: Surfaces,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui_kit::AnyElement {
         let theme = cx.theme();
+        let border = theme.border;
+        let radius = theme.radius_lg;
+        let muted = theme.muted_foreground;
         div()
+            .id(id)
+            .test_support()
             .flex()
             .flex_col()
             .gap_2()
             .p_3()
-            .rounded(theme.radius_lg)
+            .rounded(radius)
             .bg(surfaces.panel)
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Trends"),
+                    )
+                    .child(div().flex_1())
+                    .child(self.render_chart_mode_switch(cx)),
             )
-            .child(div().flex().flex_wrap().gap_3().children(facts))
+            .when(has_data, |panel| {
+                panel.child(div().flex().w_full().h(px(136.)).children(
+                    slots.into_iter().enumerate().map(|(index, slot)| {
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .when(index > 0, |cell| {
+                                cell.border_l_1().border_color(border).pl_3()
+                            })
+                            .when(index == 0, |cell| cell.pr_3())
+                            .child(slot)
+                    }),
+                ))
+            })
+            .when(!has_data, |panel| {
+                panel.child(
+                    div()
+                        .id(format!("{id}-empty"))
+                        .aria_label(empty.clone())
+                        .test_support()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(empty),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The switch between rate and latency history. Both read the same samples.
+    fn render_chart_mode_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode = self.chart_mode;
+        let button = |id: &'static str, label: &'static str, value: ChartMode| {
+            Button::new(id)
+                .xsmall()
+                .label(label)
+                .when(mode == value, |button| button.secondary())
+                .when(mode != value, |button| button.ghost())
+                .on_click(cx.listener(move |this, _, _, cx| this.set_chart_mode(value, cx)))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(button(
+                "monitoring-chart-mode-throughput",
+                "Throughput",
+                ChartMode::Throughput,
+            ))
+            .child(button(
+                "monitoring-chart-mode-latency",
+                "Latency",
+                ChartMode::Latency,
+            ))
+    }
+
+    /// One chart inside the trends panel. The newest reading sits beside the title so the line
+    /// can be read without hovering.
+    fn render_trend_slot(
+        &self,
+        chart: DetailChart<'_>,
+        now: SystemTime,
+        cx: &Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let DetailChart {
+            id,
+            title,
+            points,
+            unit,
+            color,
+            reading,
+            empty,
+        } = chart;
+        let body = if points.len() >= 2 {
+            let data = points.to_vec();
+            let max = unit.domain_max().unwrap_or_else(|| rate_domain_max(&data));
+            let latest = points
+                .last()
+                .map(|point| unit.value_text(point.value))
+                .unwrap_or_else(|| "—".into());
+            let plot = LineChart::new(data)
+                .id(format!("{id}-line"))
+                .accessibility_label(format!("{title}: {latest}"))
+                .name(title)
+                .interactive(true)
+                .x(move |point| ago_label(point.at, now))
+                .y(|point| point.value)
+                .tooltip_title(move |point| age_text(point.at, now).into())
+                .tooltip_value(move |_, value| unit.value_text(value))
+                .stroke(color)
+                .linear()
+                .x_axis(true)
+                .x_tick_count(3)
+                .y_axis(false)
+                .grid(false)
+                .appear_key((self.window.as_secs(), id.clone()));
+            let plot = match unit {
+                Unit::Percent => plot.y_domain(0.0, 100.0),
+                Unit::PerSecond | Unit::Milliseconds => plot.y_domain(0.0, max),
+            };
+            div()
+                .id(format!("{id}-plot"))
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .child(plot)
+                .into_any_element()
+        } else {
+            div()
+                .id(format!("{id}-empty"))
+                .aria_label(empty.clone())
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().text_xs().text_color(muted).child(empty))
+                .into_any_element()
+        };
+        div()
+            .id(id.clone())
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .h(px(136.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(reading),
+                    ),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    /// A row of cards sharing one panel surface, separated by hairlines: the detail page's
+    /// equivalent of the overview's vitals band.
+    fn render_detail_band(
+        &self,
+        id: &'static str,
+        height: Pixels,
+        cards: Vec<gpui_kit::AnyElement>,
+        surfaces: Surfaces,
+        cx: &Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        div()
+            .id(id)
+            .test_support()
+            .flex()
+            .flex_none()
+            .h(height)
+            .min_w_0()
+            .rounded(theme.radius_lg)
+            .bg(surfaces.panel)
+            .overflow_hidden()
+            .children(cards.into_iter().enumerate().map(|(index, card)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .when(index > 0, |cell| cell.border_l_1().border_color(border))
+                    .child(card)
+            }))
+            .into_any_element()
+    }
+
+    fn detail_empty_message(&self, has_history: bool) -> SharedString {
+        if self.paused {
+            "Sampling is paused.".into()
+        } else if has_history {
+            "Waiting for more samples.".into()
+        } else {
+            "No history in this window.".into()
+        }
     }
 
     fn render_node_detail(
@@ -2437,11 +3010,7 @@ impl Monitoring {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(self.render_detail_header(
-                    id.to_owned().into(),
-                    "Node is no longer reported".into(),
-                    cx,
-                ))
+                .child(self.render_detail_header(id.to_owned().into(), Vec::new(), None))
                 .child(
                     div()
                         .p_3()
@@ -2451,116 +3020,305 @@ impl Monitoring {
                 );
         };
         let rates = self.node_rates.get(id);
+        let series = node_series(&self.samples, id, self.window);
+        let now = SystemTime::now();
         let title: SharedString = node.name.clone().unwrap_or_else(|| id.to_owned()).into();
-        let subtitle: SharedString = if node.roles.is_empty() {
-            format!("Node {id}").into()
-        } else {
-            format!("{} · {id}", node.roles.join(", ")).into()
+        let meta = node_meta(id, &node.roles, surfaces, theme);
+        let cpu = finite(node.cpu_percent);
+        let heap = finite(node.heap_used_percent());
+        let disk = finite(node.disk_used_percent());
+        let gc = rates.and_then(|rates| finite(rates.gc_percent));
+        let disk_used = match (node.disk_total_bytes, node.disk_available_bytes) {
+            (Some(total), Some(available)) => Some(total.saturating_sub(available)),
+            _ => None,
         };
+        let (cpu_figure, cpu_suffix) = unit_figure(Unit::Percent, cpu);
+        let (heap_figure, heap_suffix) = unit_figure(Unit::Percent, heap);
+        let (disk_figure, disk_suffix) = unit_figure(Unit::Percent, disk);
+        let (gc_figure, gc_suffix) = unit_figure(Unit::Percent, gc);
         let resources = vec![
-            fact("CPU", percent_text(node.cpu_percent), muted),
-            fact("Load 1m", load_text(node.load_average), muted),
-            fact("Load 5m", load_text(node.load_average_5m), muted),
-            fact("Load 15m", load_text(node.load_average_15m), muted),
-            fact("Heap", heap_text(node), muted),
-            fact("Disk", disk_text(node), muted),
+            self.render_detail_metric(
+                DetailMetric {
+                    id: "monitoring-node-cpu".into(),
+                    label: "CPU",
+                    figure: cpu_figure,
+                    suffix: cpu_suffix,
+                    reading: format!(
+                        "load {} / {} / {}",
+                        load_text(node.load_average),
+                        load_text(node.load_average_5m),
+                        load_text(node.load_average_15m)
+                    )
+                    .into(),
+                    color: theme.chart_1,
+                    meter: cpu.map(|value| {
+                        percent_meter(
+                            "monitoring-node-cpu-meter",
+                            "CPU",
+                            value,
+                            theme.chart_1,
+                            theme,
+                        )
+                    }),
+                },
+                now,
+                cx,
+            ),
+            self.render_detail_metric(
+                DetailMetric {
+                    id: "monitoring-node-heap".into(),
+                    label: "Heap",
+                    figure: heap_figure,
+                    suffix: heap_suffix,
+                    reading: format!(
+                        "{} / {}",
+                        bytes_text(node.heap_used_bytes),
+                        bytes_text(node.heap_max_bytes)
+                    )
+                    .into(),
+                    color: theme.chart_2,
+                    meter: heap.map(|value| {
+                        percent_meter(
+                            "monitoring-node-heap-meter",
+                            "Heap",
+                            value,
+                            theme.chart_2,
+                            theme,
+                        )
+                    }),
+                },
+                now,
+                cx,
+            ),
+            self.render_detail_metric(
+                DetailMetric {
+                    id: "monitoring-node-disk".into(),
+                    label: "Disk",
+                    figure: disk_figure,
+                    suffix: disk_suffix,
+                    reading: format!(
+                        "{} / {} · {} free",
+                        bytes_text(disk_used),
+                        bytes_text(node.disk_total_bytes),
+                        bytes_text(node.disk_available_bytes)
+                    )
+                    .into(),
+                    color: theme.chart_3,
+                    meter: disk.map(|value| {
+                        percent_meter(
+                            "monitoring-node-disk-meter",
+                            "Disk",
+                            value,
+                            theme.chart_3,
+                            theme,
+                        )
+                    }),
+                },
+                now,
+                cx,
+            ),
+            self.render_detail_metric(
+                DetailMetric {
+                    id: "monitoring-node-gc".into(),
+                    label: "GC share",
+                    figure: gc_figure,
+                    suffix: gc_suffix,
+                    reading: format!(
+                        "young {} · old {}",
+                        percent_text(rates.and_then(|rates| finite(rates.gc_young_percent))),
+                        percent_text(rates.and_then(|rates| finite(rates.gc_old_percent)))
+                    )
+                    .into(),
+                    color: theme.chart_5,
+                    meter: gc.map(|value| {
+                        percent_meter(
+                            "monitoring-node-gc-meter",
+                            "GC",
+                            value,
+                            theme.chart_5,
+                            theme,
+                        )
+                    }),
+                },
+                now,
+                cx,
+            ),
         ];
-        let jvm = vec![
-            fact("Heap used", bytes_text(node.heap_used_bytes), muted),
-            fact("Heap max", bytes_text(node.heap_max_bytes), muted),
-            fact("GC time", duration_text(node.gc_time_millis), muted),
-            fact("GC count", count_text(node.gc_count), muted),
-            fact(
-                "Young time",
-                duration_text(node.gc_young_time_millis),
-                muted,
-            ),
-            fact("Young count", count_text(node.gc_young_count), muted),
-            fact("Old time", duration_text(node.gc_old_time_millis), muted),
-            fact("Old count", count_text(node.gc_old_count), muted),
-            fact(
-                "GC share",
-                percent_text(rates.and_then(|rates| finite(rates.gc_percent))),
-                muted,
-            ),
-            fact(
-                "Young share",
-                percent_text(rates.and_then(|rates| finite(rates.gc_young_percent))),
-                muted,
-            ),
-            fact(
-                "Old share",
-                percent_text(rates.and_then(|rates| finite(rates.gc_old_percent))),
-                muted,
-            ),
-        ];
-        let indexing = vec![
-            fact(
-                "Indexing/s",
-                rate_text(rates.and_then(|rates| finite(rates.indexing_per_sec))),
-                muted,
-            ),
-            fact(
-                "Search/s",
-                rate_text(rates.and_then(|rates| finite(rates.search_per_sec))),
-                muted,
-            ),
-            fact(
-                "Index latency",
-                millis_text(rates.and_then(|rates| finite(rates.indexing_latency_ms))),
-                muted,
-            ),
-            fact(
-                "Search latency",
-                millis_text(rates.and_then(|rates| finite(rates.search_latency_ms))),
-                muted,
-            ),
-            fact(
-                "Rejected/s",
-                rate_text(rates.and_then(|rates| finite(rates.rejected_per_sec))),
-                muted,
-            ),
-            fact("Docs", count_text(node.docs_count), muted),
-            fact("Storage", bytes_text(node.store_bytes), muted),
-            fact("Segments", count_text(node.segments_count), muted),
-            fact(
-                "Merges",
-                merge_text(node.merges_total, node.merges_time_millis),
-                muted,
-            ),
-            fact(
-                "Refresh",
-                merge_text(node.refresh_total, node.refresh_time_millis),
-                muted,
-            ),
-            fact(
-                "Flush",
-                merge_text(node.flush_total, node.flush_time_millis),
-                muted,
-            ),
-        ];
-        let io = vec![
-            fact(
-                "Read",
-                io_rate_text(
-                    rates.and_then(|rates| finite(rates.io_read_ops_per_sec)),
-                    rates.and_then(|rates| finite(rates.io_read_kilobytes_per_sec)),
+        let charts: Vec<DetailChart<'_>> = match self.chart_mode {
+            ChartMode::Throughput => vec![
+                DetailChart {
+                    id: "monitoring-node-chart-indexing".into(),
+                    title: "Indexing rate",
+                    points: &series.indexing,
+                    unit: Unit::PerSecond,
+                    color: theme.chart_4,
+                    reading: rate_latency_reading(
+                        rates.and_then(|rates| finite(rates.indexing_per_sec)),
+                        rates.and_then(|rates| finite(rates.indexing_latency_ms)),
+                    ),
+                    empty: self.detail_empty_message(!series.indexing.is_empty()),
+                },
+                DetailChart {
+                    id: "monitoring-node-chart-search".into(),
+                    title: "Search rate",
+                    points: &series.search,
+                    unit: Unit::PerSecond,
+                    color: theme.chart_5,
+                    reading: rate_latency_reading(
+                        rates.and_then(|rates| finite(rates.search_per_sec)),
+                        rates.and_then(|rates| finite(rates.search_latency_ms)),
+                    ),
+                    empty: self.detail_empty_message(!series.search.is_empty()),
+                },
+            ],
+            ChartMode::Latency => vec![
+                DetailChart {
+                    id: "monitoring-node-chart-indexing-latency".into(),
+                    title: "Indexing latency",
+                    points: &series.indexing_latency,
+                    unit: Unit::Milliseconds,
+                    color: theme.chart_4,
+                    reading: millis_text(rates.and_then(|rates| finite(rates.indexing_latency_ms))),
+                    empty: self.detail_empty_message(!series.indexing_latency.is_empty()),
+                },
+                DetailChart {
+                    id: "monitoring-node-chart-search-latency".into(),
+                    title: "Search latency",
+                    points: &series.search_latency,
+                    unit: Unit::Milliseconds,
+                    color: theme.chart_5,
+                    reading: millis_text(rates.and_then(|rates| finite(rates.search_latency_ms))),
+                    empty: self.detail_empty_message(!series.search_latency.is_empty()),
+                },
+            ],
+        };
+        let has_chart_data = charts.iter().any(|chart| chart.points.len() >= 2);
+        let empty = charts
+            .first()
+            .map(|chart| chart.empty.clone())
+            .unwrap_or_default();
+        let charts: Vec<gpui_kit::AnyElement> = charts
+            .into_iter()
+            .map(|chart| self.render_trend_slot(chart, now, cx))
+            .collect();
+        let totals = vec![
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-node-total-docs",
+                    "Documents",
+                    count_text(node.docs_count),
+                    "on this node",
+                    theme.chart_1,
                 ),
-                muted,
+                now,
+                cx,
             ),
-            fact(
-                "Write",
-                io_rate_text(
-                    rates.and_then(|rates| finite(rates.io_write_ops_per_sec)),
-                    rates.and_then(|rates| finite(rates.io_write_kilobytes_per_sec)),
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-node-total-storage",
+                    "Storage",
+                    bytes_text(node.store_bytes),
+                    &format!(
+                        "{} {}",
+                        count_text(node.segments_count),
+                        plural(node.segments_count.unwrap_or(0), "segment", "segments")
+                    ),
+                    theme.chart_2,
                 ),
-                muted,
+                now,
+                cx,
             ),
-            fact("Read ops total", count_text(node.io_read_operations), muted),
-            fact(
-                "Write ops total",
-                count_text(node.io_write_operations),
-                muted,
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-node-total-segments",
+                    "Segments",
+                    count_text(node.segments_count),
+                    &format!("{} merges", count_text(node.merges_total)),
+                    theme.chart_3,
+                ),
+                now,
+                cx,
+            ),
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-node-total-merges",
+                    "Merges",
+                    count_text(node.merges_total),
+                    &duration_text(node.merges_time_millis),
+                    theme.chart_4,
+                ),
+                now,
+                cx,
+            ),
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-node-total-refresh",
+                    "Refresh",
+                    count_text(node.refresh_total),
+                    &duration_text(node.refresh_time_millis),
+                    theme.chart_5,
+                ),
+                now,
+                cx,
+            ),
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-node-total-flush",
+                    "Flush",
+                    count_text(node.flush_total),
+                    &duration_text(node.flush_time_millis),
+                    theme.chart_1,
+                ),
+                now,
+                cx,
+            ),
+        ];
+        let has_io = node.io_read_operations.is_some()
+            || node.io_write_operations.is_some()
+            || !series.io_read_ops.is_empty()
+            || !series.io_write_ops.is_empty();
+        let io_cards = vec![
+            self.render_detail_metric(
+                DetailMetric {
+                    id: "monitoring-node-io-read".into(),
+                    label: "Read",
+                    figure: ops_figure(rates.and_then(|rates| finite(rates.io_read_ops_per_sec))).0,
+                    suffix: ops_figure(rates.and_then(|rates| finite(rates.io_read_ops_per_sec))).1,
+                    reading: format!(
+                        "{} · {} total",
+                        kilobytes_rate_text(
+                            rates.and_then(|rates| finite(rates.io_read_kilobytes_per_sec))
+                        ),
+                        count_text(node.io_read_operations)
+                    )
+                    .into(),
+                    color: theme.chart_1,
+                    meter: None,
+                },
+                now,
+                cx,
+            ),
+            self.render_detail_metric(
+                DetailMetric {
+                    id: "monitoring-node-io-write".into(),
+                    label: "Write",
+                    figure: ops_figure(rates.and_then(|rates| finite(rates.io_write_ops_per_sec)))
+                        .0,
+                    suffix: ops_figure(rates.and_then(|rates| finite(rates.io_write_ops_per_sec)))
+                        .1,
+                    reading: format!(
+                        "{} · {} total",
+                        kilobytes_rate_text(
+                            rates.and_then(|rates| finite(rates.io_write_kilobytes_per_sec))
+                        ),
+                        count_text(node.io_write_operations)
+                    )
+                    .into(),
+                    color: theme.chart_3,
+                    meter: None,
+                },
+                now,
+                cx,
             ),
         ];
         div()
@@ -2572,7 +3330,7 @@ impl Monitoring {
             .flex()
             .flex_col()
             .gap_2()
-            .child(self.render_detail_header(title, subtitle, cx))
+            .child(self.render_detail_header(title, meta, None))
             .child(
                 div()
                     .id("monitoring-node-detail-scroll")
@@ -2585,15 +3343,37 @@ impl Monitoring {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(self.render_detail_panel("Resources", resources, surfaces, cx))
-                            .child(self.render_detail_panel("JVM & GC", jvm, surfaces, cx))
-                            .child(self.render_detail_panel(
-                                "Indexing & search",
-                                indexing,
+                            .child(self.render_detail_band(
+                                "monitoring-node-resources",
+                                px(112.),
+                                resources,
                                 surfaces,
                                 cx,
                             ))
-                            .child(self.render_detail_panel("Disk I/O", io, surfaces, cx))
+                            .child(self.render_trends_panel(
+                                "monitoring-node-charts",
+                                charts,
+                                has_chart_data,
+                                empty,
+                                surfaces,
+                                cx,
+                            ))
+                            .child(self.render_detail_band(
+                                "monitoring-node-totals",
+                                px(96.),
+                                totals,
+                                surfaces,
+                                cx,
+                            ))
+                            .when(has_io, |body| {
+                                body.child(self.render_detail_band(
+                                    "monitoring-node-io",
+                                    px(96.),
+                                    io_cards,
+                                    surfaces,
+                                    cx,
+                                ))
+                            })
                             .child(self.render_thread_pools(node, surfaces, cx)),
                     ),
             )
@@ -2680,11 +3460,7 @@ impl Monitoring {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(self.render_detail_header(
-                    name.to_owned().into(),
-                    "Waiting for index stats".into(),
-                    cx,
-                ))
+                .child(self.render_detail_header(name.to_owned().into(), Vec::new(), None))
                 .child(
                     div()
                         .p_3()
@@ -2693,47 +3469,160 @@ impl Monitoring {
                         .child("The index stats have not arrived yet."),
                 );
         };
-        let shards = match (row.primary_shards, row.replica_shards) {
-            (Some(primary), Some(replica)) => format!("{primary} primary · {replica} replica"),
-            (Some(primary), None) => format!("{primary} primary"),
+        let subtitle: SharedString = match (row.primary_shards, row.replica_shards) {
+            (Some(primary), Some(replica)) => format!(
+                "{primary} {} · {replica} {}",
+                plural(primary as u64, "primary shard", "primary shards"),
+                plural(replica as u64, "replica", "replicas")
+            ),
+            (Some(primary), None) => format!(
+                "{primary} {}",
+                plural(primary as u64, "primary shard", "primary shards")
+            ),
             _ => "Shard count unknown".to_string(),
-        };
+        }
+        .into();
         let title: SharedString = row.name.clone().into();
-        let subtitle: SharedString = shards.into();
-        let facts = vec![
-            fact("Health", health_text(row.health).into(), muted),
-            fact("Docs", count_text(row.docs), muted),
-            fact("Storage", bytes_text(row.store_bytes), muted),
-            fact("Active shards", shard_text(row.active_shards), muted),
-            fact("Unassigned", shard_text(row.unassigned_shards), muted),
-            fact(
-                "Unassigned primary",
-                shard_text(row.unassigned_primary_shards),
-                muted,
+        let meta = vec![
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(subtitle)
+                .into_any_element(),
+        ];
+        let series = index_series(self.index_history.get(name), self.window);
+        let now = SystemTime::now();
+        let active = row.active_shards.unwrap_or(0);
+        let unassigned = row.unassigned_shards.unwrap_or(0);
+        let initializing = row.initializing_shards.unwrap_or(0);
+        let relocating = row.relocating_shards.unwrap_or(0);
+        let total_shards = match (row.primary_shards, row.replica_shards) {
+            (Some(primary), Some(replica)) => primary + replica,
+            _ => active + unassigned,
+        };
+        let health = row.health;
+        let health_color = health_color(health, theme);
+        let cards = vec![
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-index-docs",
+                    "Documents",
+                    count_text(row.docs),
+                    &format!(
+                        "on {active} active {}",
+                        plural(active as u64, "shard", "shards")
+                    ),
+                    theme.chart_1,
+                ),
+                now,
+                cx,
             ),
-            fact("Relocating", shard_text(row.relocating_shards), muted),
-            fact("Initializing", shard_text(row.initializing_shards), muted),
-            fact("Indexing/s", rate_text(row.indexing_per_sec), muted),
-            fact("Search/s", rate_text(row.search_per_sec), muted),
-            fact("Index latency", millis_text(row.indexing_latency_ms), muted),
-            fact("Search latency", millis_text(row.search_latency_ms), muted),
-            fact("Segments", count_text(row.segments_count), muted),
-            fact(
-                "Merges",
-                merge_text(row.merges_total, row.merges_time_millis),
-                muted,
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-index-storage",
+                    "Storage",
+                    bytes_text(row.store_bytes),
+                    &format!(
+                        "{} {}",
+                        count_text(row.segments_count),
+                        plural(row.segments_count.unwrap_or(0), "segment", "segments")
+                    ),
+                    theme.chart_2,
+                ),
+                now,
+                cx,
             ),
-            fact(
-                "Refresh",
-                merge_text(row.refresh_total, row.refresh_time_millis),
-                muted,
+            self.render_detail_metric(
+                DetailMetric {
+                    id: "monitoring-index-shard-count".into(),
+                    label: "Active shards",
+                    figure: shard_text(row.active_shards).to_string(),
+                    suffix: "",
+                    reading: shard_reading(total_shards, initializing, relocating, unassigned),
+                    color: health_color,
+                    meter: Some(mix_bar(
+                        "monitoring-index-shard-mix",
+                        &[
+                            (active, theme.success),
+                            (initializing, theme.warning),
+                            (relocating, theme.warning),
+                            (unassigned, theme.danger),
+                        ],
+                        theme,
+                    )),
+                },
+                now,
+                cx,
             ),
-            fact(
-                "Flush",
-                merge_text(row.flush_total, row.flush_time_millis),
-                muted,
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-index-segments",
+                    "Segments",
+                    count_text(row.segments_count),
+                    &format!("{} merges", count_text(row.merges_total)),
+                    theme.chart_3,
+                ),
+                now,
+                cx,
             ),
         ];
+        let charts: Vec<DetailChart<'_>> = match self.chart_mode {
+            ChartMode::Throughput => vec![
+                DetailChart {
+                    id: "monitoring-index-chart-indexing".into(),
+                    title: "Indexing rate",
+                    points: &series.indexing,
+                    unit: Unit::PerSecond,
+                    color: theme.chart_4,
+                    reading: rate_latency_reading(
+                        finite(row.indexing_per_sec),
+                        finite(row.indexing_latency_ms),
+                    ),
+                    empty: self.detail_empty_message(!series.indexing.is_empty()),
+                },
+                DetailChart {
+                    id: "monitoring-index-chart-search".into(),
+                    title: "Search rate",
+                    points: &series.search,
+                    unit: Unit::PerSecond,
+                    color: theme.chart_5,
+                    reading: rate_latency_reading(
+                        finite(row.search_per_sec),
+                        finite(row.search_latency_ms),
+                    ),
+                    empty: self.detail_empty_message(!series.search.is_empty()),
+                },
+            ],
+            ChartMode::Latency => vec![
+                DetailChart {
+                    id: "monitoring-index-chart-indexing-latency".into(),
+                    title: "Indexing latency",
+                    points: &series.indexing_latency,
+                    unit: Unit::Milliseconds,
+                    color: theme.chart_4,
+                    reading: millis_text(finite(row.indexing_latency_ms)),
+                    empty: self.detail_empty_message(!series.indexing_latency.is_empty()),
+                },
+                DetailChart {
+                    id: "monitoring-index-chart-search-latency".into(),
+                    title: "Search latency",
+                    points: &series.search_latency,
+                    unit: Unit::Milliseconds,
+                    color: theme.chart_5,
+                    reading: millis_text(finite(row.search_latency_ms)),
+                    empty: self.detail_empty_message(!series.search_latency.is_empty()),
+                },
+            ],
+        };
+        let has_chart_data = charts.iter().any(|chart| chart.points.len() >= 2);
+        let empty = charts
+            .first()
+            .map(|chart| chart.empty.clone())
+            .unwrap_or_default();
+        let charts: Vec<gpui_kit::AnyElement> = charts
+            .into_iter()
+            .map(|chart| self.render_trend_slot(chart, now, cx))
+            .collect();
         div()
             .id("monitoring-index-detail")
             .test_support()
@@ -2743,7 +3632,7 @@ impl Monitoring {
             .flex()
             .flex_col()
             .gap_2()
-            .child(self.render_detail_header(title, subtitle, cx))
+            .child(self.render_detail_header(title, meta, Some(health_chip(health, theme))))
             .child(
                 div()
                     .id("monitoring-index-detail-scroll")
@@ -2756,7 +3645,21 @@ impl Monitoring {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(self.render_detail_panel("Index", facts, surfaces, cx))
+                            .child(self.render_detail_band(
+                                "monitoring-index-summary",
+                                px(112.),
+                                cards,
+                                surfaces,
+                                cx,
+                            ))
+                            .child(self.render_trends_panel(
+                                "monitoring-index-charts",
+                                charts,
+                                has_chart_data,
+                                empty,
+                                surfaces,
+                                cx,
+                            ))
                             .child(self.render_shards(name, surfaces, cx)),
                     ),
             )
@@ -2792,7 +3695,7 @@ impl Monitoring {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Shards"),
+                            .child("Shard details"),
                     )
                     .child(div().flex_1())
                     .when_some(issue, |row, issue| {
@@ -2835,7 +3738,9 @@ impl Monitoring {
                     div()
                         .id("monitoring-shards-table")
                         .test_support()
-                        .h(px(260.))
+                        .h(table_viewport_height(
+                            self.shard_table.read(cx).delegate().rows.len(),
+                        ))
                         .child(
                             DataTable::new(&self.shard_table)
                                 .small()
@@ -2863,6 +3768,7 @@ impl Monitoring {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let count = self.nodes.data.as_ref().map(|nodes| nodes.len());
+        let rows = self.node_table.read(cx).delegate().rows.len();
         let summary = count.map(|count| {
             if count == 1 {
                 "1 node".to_string()
@@ -2925,7 +3831,7 @@ impl Monitoring {
                     .test_support()
                     // A bounded viewport for the virtualized rows; the table scrolls, not the
                     // page, when a cluster has more nodes than this shows.
-                    .h(px(240.))
+                    .h(table_viewport_height(rows))
                     .child(
                         DataTable::new(&self.node_table)
                             .small()
@@ -3017,7 +3923,7 @@ impl Monitoring {
                     .test_support()
                     // The rows scroll inside this viewport; the page itself scrolls through the
                     // charts and the two tables.
-                    .h(px(240.))
+                    .h(table_viewport_height(shown))
                     .child(
                         DataTable::new(&self.index_table)
                             .small()
@@ -3168,8 +4074,6 @@ impl Monitoring {
         let (figure, suffix) = latest
             .map(|value| unit.figure(value))
             .unwrap_or_else(|| ("—".to_string(), ""));
-        let scale_domain = unit.domain_max().unwrap_or_else(|| rate_domain_max(points));
-        let scale = unit.value_text(scale_domain);
         let reading = self.vital_reading(kind, series);
         div()
             .flex()
@@ -3192,9 +4096,7 @@ impl Monitoring {
                             .text_xs()
                             .text_color(muted)
                             .child(kind.title()),
-                    )
-                    .child(div().flex_1())
-                    .child(div().flex_none().text_xs().text_color(muted).child(scale)),
+                    ),
             )
             .child(
                 div()
@@ -3342,105 +4244,6 @@ impl Monitoring {
             .min_h_0()
             .min_w_0()
             .child(scale_line)
-            .child(body)
-            .into_any_element()
-    }
-
-    /// One larger chart with axes, used for the latency pair. The heading names the metric and
-    /// aggregation, the top-right corner the newest value, and the plot fills the rest. A chart is
-    /// only drawn from two points; with fewer it shows why, so a single sample never looks like a
-    /// flat trend.
-    fn render_chart(
-        &self,
-        kind: ChartKind,
-        series: &ChartSeries,
-        now: SystemTime,
-        surfaces: Surfaces,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::AnyElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let color = chart_color(kind, theme);
-        let points = kind.points(series);
-        let unit = kind.unit();
-        let latest_text = points
-            .last()
-            .map(|point| unit.value_text(point.value))
-            .unwrap_or_else(|| "—".into());
-        let message = self.empty_chart_message(kind, points);
-        let chart = (points.len() >= 2).then(|| {
-            let data = points.to_vec();
-            let max = rate_domain_max(&data);
-            let chart = LineChart::new(data)
-                .id(format!("monitoring-chart-{}-line", kind.slug()))
-                .accessibility_label(chart_label(kind, self.window, &latest_text))
-                .name(kind.title())
-                .interactive(true)
-                .x(move |point| ago_label(point.at, now))
-                .y(|point| point.value)
-                .tooltip_title(move |point| age_text(point.at, now).into())
-                .tooltip_value(move |_, value| unit.value_text(value))
-                .stroke(color)
-                .linear()
-                .x_axis(true)
-                .x_tick_count(4)
-                .y_axis(true)
-                .y_tick_count(4)
-                .y_tick_format(move |value| unit.axis_text(value))
-                .appear_key(self.window.as_secs());
-            match unit {
-                Unit::Percent => chart.y_domain(0.0, 100.0),
-                // Throughput and latency have no natural ceiling; fit the window's peak from a
-                // zero baseline so an idle cluster still has a visible scale.
-                Unit::PerSecond | Unit::Milliseconds => chart.y_domain(0.0, max),
-            }
-        });
-        let body = match chart {
-            Some(chart) => div()
-                .id(format!("monitoring-chart-{}-plot", kind.slug()))
-                .test_support()
-                .flex_1()
-                .min_h_0()
-                .child(chart)
-                .into_any_element(),
-            None => div()
-                .id(format!("monitoring-chart-{}-empty", kind.slug()))
-                .aria_label(message.clone())
-                .test_support()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().text_xs().text_color(muted).child(message))
-                .into_any_element(),
-        };
-        div()
-            .id(format!("monitoring-chart-{}", kind.slug()))
-            .test_support()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(300.))
-            .h(px(200.))
-            .gap_2()
-            .p_3()
-            .rounded(theme.radius_lg)
-            .bg(surfaces.panel)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(kind.heading()),
-                    )
-                    .child(div().flex_1())
-                    .child(div().text_xs().text_color(muted).child(latest_text)),
-            )
             .child(body)
             .into_any_element()
     }
@@ -3637,6 +4440,166 @@ fn chart_series(samples: &VecDeque<ClusterSample>, window: Duration) -> ChartSer
         previous = Some(sample);
     }
     series
+}
+
+/// The values one node's detail page draws over the retained fast samples. Rates come from each
+/// consecutive pair, so the first sample contributes no rate point.
+#[derive(Default)]
+struct NodeSeries {
+    cpu: Vec<ChartPoint>,
+    heap: Vec<ChartPoint>,
+    disk: Vec<ChartPoint>,
+    gc: Vec<ChartPoint>,
+    indexing: Vec<ChartPoint>,
+    search: Vec<ChartPoint>,
+    indexing_latency: Vec<ChartPoint>,
+    search_latency: Vec<ChartPoint>,
+    io_read_ops: Vec<ChartPoint>,
+    io_write_ops: Vec<ChartPoint>,
+}
+
+/// Builds one node's series. The window is measured back from the newest sample, matching the
+/// overview charts, so pausing keeps the sampled span on screen.
+fn node_series(samples: &VecDeque<ClusterSample>, id: &str, window: Duration) -> NodeSeries {
+    let mut series = NodeSeries::default();
+    let Some(latest) = samples.back() else {
+        return series;
+    };
+    let start = latest.at.checked_sub(window);
+    let mut previous: Option<&ClusterSample> = None;
+    for sample in samples {
+        let in_window = start.is_none_or(|start| sample.at >= start);
+        let node = sample.nodes.iter().find(|node| node.id == id);
+        if in_window && let Some(node) = node {
+            if let Some(value) = finite(node.cpu_percent) {
+                series.cpu.push(ChartPoint {
+                    at: sample.at,
+                    value,
+                });
+            }
+            if let Some(value) = finite(node.heap_used_percent()) {
+                series.heap.push(ChartPoint {
+                    at: sample.at,
+                    value,
+                });
+            }
+            if let Some(value) = finite(node.disk_used_percent()) {
+                series.disk.push(ChartPoint {
+                    at: sample.at,
+                    value,
+                });
+            }
+        }
+        if in_window && let Some(previous) = previous {
+            let rates = node_rates(
+                &previous.nodes,
+                &sample.nodes,
+                sample.at.duration_since(previous.at).unwrap_or_default(),
+            );
+            if let Some(rate) = rates.get(id) {
+                for (target, value) in [
+                    (&mut series.indexing, rate.indexing_per_sec),
+                    (&mut series.search, rate.search_per_sec),
+                    (&mut series.indexing_latency, rate.indexing_latency_ms),
+                    (&mut series.search_latency, rate.search_latency_ms),
+                    (&mut series.gc, rate.gc_percent),
+                    (&mut series.io_read_ops, rate.io_read_ops_per_sec),
+                    (&mut series.io_write_ops, rate.io_write_ops_per_sec),
+                ] {
+                    if let Some(value) = finite(value) {
+                        target.push(ChartPoint {
+                            at: sample.at,
+                            value,
+                        });
+                    }
+                }
+            }
+        }
+        previous = Some(sample);
+    }
+    series
+}
+
+/// One index's rate series, built from its retained slow-sample points.
+#[derive(Default)]
+struct IndexSeries {
+    indexing: Vec<ChartPoint>,
+    search: Vec<ChartPoint>,
+    indexing_latency: Vec<ChartPoint>,
+    search_latency: Vec<ChartPoint>,
+}
+
+fn index_series(points: Option<&VecDeque<IndexPoint>>, window: Duration) -> IndexSeries {
+    let mut series = IndexSeries::default();
+    let Some(points) = points else {
+        return series;
+    };
+    let Some(latest) = points.back() else {
+        return series;
+    };
+    let start = latest.at.checked_sub(window);
+    for point in points {
+        if start.is_some_and(|start| point.at < start) {
+            continue;
+        }
+        for (target, value) in [
+            (&mut series.indexing, point.indexing_per_sec),
+            (&mut series.search, point.search_per_sec),
+            (&mut series.indexing_latency, point.indexing_latency_ms),
+            (&mut series.search_latency, point.search_latency_ms),
+        ] {
+            if let Some(value) = finite(value) {
+                target.push(ChartPoint {
+                    at: point.at,
+                    value,
+                });
+            }
+        }
+    }
+    series
+}
+
+/// Appends the rows' rates to the retained history. A repeated call for the same slow sample is
+/// ignored, entries for indices that disappeared are dropped, and the number of tracked indices
+/// and points per index stay bounded. The open index is always tracked, even when a very large
+/// cluster would otherwise leave it out.
+fn record_index_points(
+    history: &mut HashMap<String, VecDeque<IndexPoint>>,
+    rows: &[IndexRow],
+    at: SystemTime,
+    selected: Option<&str>,
+) {
+    let live: HashSet<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+    history.retain(|name, _| live.contains(name.as_str()));
+    for (rank, row) in rows.iter().enumerate() {
+        if rank >= MAX_TRACKED_INDICES && selected != Some(row.name.as_str()) {
+            continue;
+        }
+        let point = IndexPoint {
+            at,
+            indexing_per_sec: finite(row.indexing_per_sec),
+            search_per_sec: finite(row.search_per_sec),
+            indexing_latency_ms: finite(row.indexing_latency_ms),
+            search_latency_ms: finite(row.search_latency_ms),
+        };
+        if point.indexing_per_sec.is_none()
+            && point.search_per_sec.is_none()
+            && point.indexing_latency_ms.is_none()
+            && point.search_latency_ms.is_none()
+        {
+            // The first slow sample has counters but no earlier sample to compare with, so there
+            // is no rate to draw yet.
+            continue;
+        }
+        let points = history.entry(row.name.clone()).or_default();
+        if points.back().is_some_and(|point| point.at == at) {
+            continue;
+        }
+        points.push_back(point);
+        while points.len() > MAX_INDEX_SAMPLES {
+            points.pop_front();
+        }
+    }
 }
 
 /// Turns one node stats response into table rows. Names, roles and percentages come straight from
@@ -4001,11 +4964,97 @@ mod tests {
         .unwrap()
     }
 
+    /// A node's id and roles sit on their own row under its name, not trailing it as one string
+    /// that runs across the window.
+    #[gpui_kit::test]
+    fn a_node_header_lists_the_roles_under_the_name(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.simulate_window_resize(window, size(px(1280.), px(801.)));
+        cx.update_window(window, |_, window, cx| {
+            let now = SystemTime::now();
+            page.update(cx, |page, cx| {
+                let mut node = named("n1", "Alpha");
+                node.roles = ["data", "data_hot", "ingest", "master", "ml"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                page.nodes.apply(Ok(vec![node]), now);
+                page.sync_nodes(Some(&[]), None, now, cx);
+                page.open_node("n1".into(), cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let header = window.find("monitoring-detail-header").bounds();
+            let title = window.find("monitoring-detail-title").bounds();
+            let meta = window.find("monitoring-detail-meta").bounds();
+            let id = window.find("monitoring-node-id").bounds();
+            assert!(
+                meta.origin.y >= title.bottom(),
+                "the metadata row starts below the title: title bottom {:?}, meta top {:?}",
+                title.bottom(),
+                meta.origin.y
+            );
+            assert!(meta.bottom() <= header.bottom());
+            assert_eq!(
+                meta.origin.x, title.origin.x,
+                "the metadata row shares the title's left edge"
+            );
+            assert!(
+                id.size.width < meta.size.width,
+                "the id is one chip, not a string across the row"
+            );
+        })
+        .unwrap();
+    }
+
+    /// A long index name gives way to the health chip instead of pushing it out of the header.
+    #[gpui_kit::test]
+    fn a_long_index_name_truncates_before_the_health_chip(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.simulate_window_resize(window, size(px(1280.), px(801.)));
+        let long = format!("logs-{}", "x".repeat(260));
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| {
+                page.detail = Some(Detail::Index(long.clone()));
+                page.index_rows = vec![IndexRow {
+                    name: long.clone(),
+                    health: HealthStatus::Green,
+                    primary_shards: Some(1),
+                    replica_shards: Some(0),
+                    ..IndexRow::default()
+                }];
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let header = window.find("monitoring-detail-header").bounds();
+            let title = window.find("monitoring-detail-title").bounds();
+            let chip = window.find("monitoring-detail-health").bounds();
+            assert!(
+                title.right() <= chip.left(),
+                "the name yields to the chip: title right {:?}, chip left {:?}",
+                title.right(),
+                chip.left()
+            );
+            assert!(
+                title.size.width < header.size.width,
+                "a name longer than the header is truncated"
+            );
+            assert!(
+                chip.right() <= header.right(),
+                "the chip stays inside the header"
+            );
+        })
+        .unwrap();
+    }
+
     /// The dashboard scrolls inside the window: the body takes the height the header leaves, so
     /// the details' scroll area has a range and the page does not run past the window's bottom.
     #[gpui_kit::test]
     fn the_dashboard_fits_its_scroll_area_to_the_window(cx: &mut TestAppContext) {
         let (window, page) = page(cx);
+        // A short window leaves the node and index tables taller than the body, which is the
+        // setup this test needs; a tall window would fit everything and prove nothing.
+        cx.simulate_window_resize(window, size(px(1280.), px(600.)));
         cx.update_window(window, |_, window, cx| {
             window.activate_window();
             page.update(cx, |page, cx| {
@@ -4335,6 +5384,107 @@ mod tests {
     }
 
     #[test]
+    fn a_node_detail_series_keeps_only_its_node_and_its_rates() {
+        let now = SystemTime::now();
+        let later = now + Duration::from_secs(5);
+        let mut samples = VecDeque::new();
+        samples.push_back(cluster_sample(
+            now,
+            vec![
+                node("a", 10.0, 20.0, 50, 100, 100, 1_000),
+                node("b", 80.0, 60.0, 90, 100, 200, 2_000),
+            ],
+        ));
+        samples.push_back(cluster_sample(
+            later,
+            vec![
+                node("a", 20.0, 30.0, 50, 100, 150, 1_500),
+                node("b", 90.0, 70.0, 90, 100, 300, 2_500),
+            ],
+        ));
+
+        let a = node_series(&samples, "a", Duration::from_secs(300));
+        assert_eq!(
+            a.cpu.iter().map(|point| point.value).collect::<Vec<_>>(),
+            vec![10.0, 20.0],
+            "one node's own values, not the cluster's worst"
+        );
+        assert_eq!(
+            a.heap.iter().map(|point| point.value).collect::<Vec<_>>(),
+            vec![20.0, 30.0]
+        );
+        assert_eq!(
+            a.disk.iter().map(|point| point.value).collect::<Vec<_>>(),
+            vec![50.0, 50.0]
+        );
+        assert_eq!(a.indexing[0].value, 10.0, "(150 - 100) / 5s");
+        assert_eq!(a.search[0].value, 100.0, "(1500 - 1000) / 5s");
+        assert_eq!(a.indexing[0].at, later);
+
+        let b = node_series(&samples, "b", Duration::from_secs(300));
+        assert_eq!(
+            b.cpu.iter().map(|point| point.value).collect::<Vec<_>>(),
+            vec![80.0, 90.0]
+        );
+        assert_eq!(b.indexing[0].value, 20.0, "(300 - 200) / 5s");
+        assert_eq!(b.search[0].value, 100.0, "(2500 - 2000) / 5s");
+
+        // A window that starts at the newest sample keeps that sample but still draws its rate,
+        // which needs the sample before the window.
+        let narrow = node_series(&samples, "a", Duration::ZERO);
+        assert_eq!(narrow.cpu.len(), 1);
+        assert_eq!(narrow.indexing.len(), 1);
+        assert_eq!(narrow.indexing[0].value, 10.0);
+    }
+
+    #[test]
+    fn index_history_is_bounded_and_forgets_dropped_indices() {
+        let now = SystemTime::now();
+        let mut rows: Vec<IndexRow> = (0..MAX_TRACKED_INDICES + 5)
+            .map(|i| IndexRow {
+                name: format!("index-{i}"),
+                indexing_per_sec: Some(i as f64),
+                ..IndexRow::default()
+            })
+            .collect();
+        let mut history = HashMap::new();
+        let selected = format!("index-{}", MAX_TRACKED_INDICES + 3);
+        record_index_points(&mut history, &rows, now, Some(&selected));
+        assert_eq!(
+            history.len(),
+            MAX_TRACKED_INDICES + 1,
+            "the largest indices plus the open one"
+        );
+        assert!(history.contains_key(&selected), "the open index is kept");
+        assert!(
+            !history.contains_key(&format!("index-{}", MAX_TRACKED_INDICES + 4)),
+            "an index beyond the cap and not open is skipped"
+        );
+
+        // The same slow sample does not append twice.
+        record_index_points(&mut history, &rows, now, None);
+        assert_eq!(history["index-0"].len(), 1);
+
+        for step in 1..=MAX_INDEX_SAMPLES + 3 {
+            let at = now + Duration::from_secs(step as u64);
+            record_index_points(&mut history, &rows, at, None);
+        }
+        assert_eq!(
+            history["index-0"].len(),
+            MAX_INDEX_SAMPLES,
+            "the oldest points fall out of the buffer"
+        );
+
+        // An index that disappears from the response loses its history; a row without a rate
+        // does not create an empty series.
+        rows.truncate(1);
+        rows[0].indexing_per_sec = None;
+        record_index_points(&mut history, &rows, now, None);
+        assert_eq!(history.len(), 1);
+        assert!(history.contains_key("index-0"));
+    }
+
+    #[test]
     fn charts_weight_latency_by_operation_count() {
         let now = SystemTime::now();
         let later = now + Duration::from_secs(5);
@@ -4482,9 +5632,16 @@ mod tests {
             }
             assert!(
                 window
-                    .try_find("monitoring-chart-indexing-latency-empty")
-                    .is_some(),
-                "latency waits for its own pair of samples"
+                    .try_find("monitoring-trend-indexing-latency")
+                    .is_none(),
+                "throughput history is the default"
+            );
+            window.click("monitoring-chart-mode-latency", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("monitoring-trends-empty").label(),
+                Some("No data in this window."),
+                "these nodes report no service-time counters"
             );
         })
         .unwrap();
@@ -4518,6 +5675,59 @@ mod tests {
             3,
             "the window is anchored to the newest sample, not to wall-clock now"
         );
+    }
+
+    /// The overview's trends card draws the moment a rate pair exists, and before that it collapses
+    /// to one line instead of two empty plots.
+    #[gpui_kit::test]
+    fn the_overview_trends_wait_for_two_rates(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            let now = SystemTime::now();
+            page.update(cx, |page, cx| {
+                page.health.apply(Ok(sample()), now);
+                page.nodes.apply(Ok(Vec::new()), now);
+                for step in 0..2 {
+                    page.push_sample(cluster_sample(
+                        now + Duration::from_secs(5 * step),
+                        vec![node("a", 80.0, 60.0, 90, 100, 100 * (step + 1), 1_000)],
+                    ));
+                }
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("monitoring-trends-empty").label(),
+                Some("Waiting for more samples."),
+                "one rate point is not a line"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_overview_trends_draw_when_rates_exist(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            let now = SystemTime::now();
+            page.update(cx, |page, cx| {
+                page.health.apply(Ok(sample()), now);
+                page.nodes.apply(Ok(Vec::new()), now);
+                for step in 0..3 {
+                    page.push_sample(cluster_sample(
+                        now + Duration::from_secs(5 * step),
+                        vec![node("a", 80.0, 60.0, 90, 100, 100 * (step + 1), 1_000)],
+                    ));
+                }
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("monitoring-trend-indexing-plot").is_some());
+            assert!(window.try_find("monitoring-trend-search-plot").is_some());
+        })
+        .unwrap();
     }
 
     /// One sample is not a curve: each card says what it is waiting for, and two samples draw the
@@ -5350,6 +6560,21 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("monitoring-node-detail").is_some());
             assert!(
+                window.try_find("monitoring-node-resources").is_some(),
+                "the resources band replaces the fact grid"
+            );
+            assert!(window.try_find("monitoring-node-totals").is_some());
+            assert!(
+                window.try_find("monitoring-node-io").is_none(),
+                "a node without IO stats does not get an empty IO band"
+            );
+            let cpu = window
+                .find("monitoring-node-cpu")
+                .label()
+                .unwrap_or_default()
+                .to_string();
+            assert!(cpu.contains("CPU: 40%"), "{cpu}");
+            assert!(
                 window.try_find("monitoring-nodes-table").is_none(),
                 "the detail replaces the overview body"
             );
@@ -5361,6 +6586,28 @@ mod tests {
         })
         .unwrap();
         page.read_with(cx, |page, _| assert_eq!(page.detail, None));
+    }
+
+    /// A node that reports IO counters keeps the read/write band.
+    #[gpui_kit::test]
+    fn a_node_with_io_counters_shows_the_io_band(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            let now = SystemTime::now();
+            page.update(cx, |page, cx| {
+                let mut node = named("n1", "Alpha");
+                node.io_read_operations = Some(12);
+                page.nodes.apply(Ok(vec![node]), now);
+                page.sync_nodes(Some(&[]), None, now, cx);
+                page.open_node("n1".into(), cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("monitoring-node-io").is_some());
+            assert!(window.try_find("monitoring-node-io-read").is_some());
+        })
+        .unwrap();
     }
 
     /// Shards are fetched only when an index detail opens, and node ids are resolved to the names
@@ -5441,6 +6688,59 @@ mod tests {
             assert_eq!(page.shards_for, None);
             assert!(page.shards.data.is_none());
         });
+    }
+
+    /// The index detail draws summary cards and a shard-state bar, not a grid of labelled values.
+    #[gpui_kit::test]
+    fn an_index_detail_shows_cards_and_a_shard_mix(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            page.update(cx, |page, cx| {
+                page.index_rows = vec![IndexRow {
+                    name: "logs".into(),
+                    health: HealthStatus::Yellow,
+                    docs: Some(42),
+                    store_bytes: Some(2_048),
+                    primary_shards: Some(1),
+                    replica_shards: Some(1),
+                    active_shards: Some(1),
+                    unassigned_shards: Some(1),
+                    segments_count: Some(1),
+                    ..IndexRow::default()
+                }];
+                page.refresh_index_rows(cx);
+                page.open_index("logs".into(), cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("monitoring-index-summary").is_some());
+            assert!(
+                window.try_find("monitoring-index-shard-state").is_none(),
+                "shard health lives in the summary, not in a second panel"
+            );
+            assert!(window.try_find("monitoring-index-shard-mix").is_some());
+            let shards = window
+                .find("monitoring-index-shard-count")
+                .label()
+                .unwrap_or_default()
+                .to_string();
+            assert_eq!(shards, "Active shards: 1. 2 total · 1 unassigned");
+            let docs = window
+                .find("monitoring-index-docs")
+                .label()
+                .unwrap_or_default()
+                .to_string();
+            assert!(docs.contains("42"), "{docs}");
+            assert!(docs.contains("1 active shard"), "{docs}");
+            let storage = window
+                .find("monitoring-index-storage")
+                .label()
+                .unwrap_or_default()
+                .to_string();
+            assert!(storage.contains("1 segment"), "{storage}");
+        })
+        .unwrap();
     }
 
     /// The shard table's empty text distinguishes a load in progress from an index that really has

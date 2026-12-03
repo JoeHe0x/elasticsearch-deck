@@ -2,7 +2,7 @@
 
 > 命名:界面与本文档使用 **Dashboard**;代码里的模块名、`Page::Monitoring`、`ShowMonitoring` action 与 PRD 5.11 的条目仍沿用 Monitoring(见 §4.1)。
 
-日期:2026-12-03(真实窗口验证补充于 2026-12-04;Dashboard 扩充与 Argus 式指标带见 §15)。状态:**范围与优先级已按推荐方案确认;`es-client` 解析、rail/`Page`、Dashboard 页骨架、快 tick、曲线网格、节点表、索引表与慢 tick、7.x / 8.x 真实响应 fixture 与 `it-cluster` 测试已实现;真实窗口交互已验证(见 §14);指标带、延迟曲线与新增指标已实现并通过无头测试,真实窗口观感待复核(§15.6);真实大集群仍未测试。**
+日期:2026-12-03(真实窗口验证补充于 2026-12-04;Dashboard 扩充与 Argus 式指标带见 §15)。状态:**范围与优先级已按推荐方案确认;`es-client` 解析、rail/`Page`、Dashboard 页骨架、快 tick、曲线网格、节点表、索引表与慢 tick、7.x / 8.x 真实响应 fixture 与 `it-cluster` 测试已实现;真实窗口交互已验证(见 §14);指标带、延迟曲线与新增指标已实现并通过无头测试;详情页的头部排版与紧凑化改版已完成,并在 1280×801 真实窗口复核(§16.9、§16.10);真实大集群仍未测试。**
 依据:Elasticsearch 官方 `elasticsearch-specification`(逐文件核对,见 §3.1)、Elastic 官方 Stack Monitoring 文档(2026-12-03 读取)、Argus 仓库 README 与 `src-gpui/src/frontend/layout.rs` / `docs/design/charts.md`、本仓库 `es-client` / `es-deck` 现有代码、GPUI Kit `=0.12.0` 本地源码。凡标【未验证】的条目没有对照真实集群或实际渲染确认。
 
 ## 1. 目标与非目标
@@ -531,7 +531,7 @@ status bar
 - 行数据来自最近一次成功的 `_nodes/stats` 响应,速率与上一个节点响应及其时间配对,因此某个 tick 的健康接口失败不影响节点表的速率。名称缺失时回退到节点 id;`heap_used_percent` / `disk_used_percent` 沿用 `es-client` 的派生规则;非有限的数值当作缺失,显示 `—` 而不是 `NaN`。行按名称排序(忽略大小写,同名字段用 id 决定顺序),避免响应对象顺序让表格跳动。
 - 表格用 `DataTable` + 自定义 `NodeTable` delegate,不复用 `HitsTable`:列为 Node / Roles / CPU / Heap / Disk / Indexing/s / Search/s,数字右对齐;Roles 用弱化前景;名称或角色可能被省略时悬停给出完整值。排序、列移动与列宽调整关闭,首版只按名称排序。
 - 无障碍:`DataTable` 以 `Nodes` 命名;每个单元格实现 `cell_label`,屏幕阅读器读到的值与画面一致;行名由各单元格标签拼接。空态按情况显示 `Waiting for node stats.` / `The cluster reported no nodes.` / `Sampling is paused.`。
-- 布局:表格视口固定 240px,由表格自己纵向/横向滚动;页面详情区只保留一个外层纵向滚动容器(表格自身的行视口除外),图表网格不再单独滚动,这样图表与表格可以同时存在。表格上方显示节点数;行数不设上限,由表格虚拟化处理。
+- 布局:表格由表格自己纵向/横向滚动;页面详情区只保留一个外层纵向滚动容器(表格自身的行视口除外),图表网格不再单独滚动,这样图表与表格可以同时存在。表格上方显示节点数;行数不设上限,由表格虚拟化处理。(初版视口固定 240px;§16.10 起按行数定高、上限 240px,单节点时不再留空表体。)
 - 窄窗口:窗口宽度低于 960px 时隐藏 Roles 列,再窄时由表格横向滚动。宽度通过 `Context::observe_window_bounds` 观察;只在列集合真正变化时 `refresh`,避免每个 tick 重置列布局。无头测试把窗口缩到 800px 再放大,断言 7 → 6 → 7 列且隐藏的是 Roles。
 
 300 点缓冲已被图表读取;真实窗口中的 300 点性能与换行效果仍待人工确认。
@@ -758,3 +758,120 @@ Argus 的指标带是一个圆角容器里的 5 张等宽卡片,卡片由纸面�
 - 7.x 的分片 `_stats?level=shards` 字段形状;解析按"缺了就不显示"处理,未用真实 7.x 响应核对。
 - 窄窗口与浅色主题下的详情/分片表观感,以及键盘焦点顺序。
 - 本地历史与应用内告警尚未实现。
+
+### 16.8 详情页视觉重构(2026-12-04,第二批)
+
+起因:用户反馈"Node 和 index 的详情咋全是字"。第一版详情以键值文本列表为主,信息齐全但难以扫读。本次把两个详情页改成"卡片 + 仪表 + 迷你趋势 + 图表"的结构,数据仍全部来自现有采样,不新增轮询请求。
+
+第二轮按用户提供的 Magpie 桌面应用截图收紧密度。可借鉴的点:首屏先给一排大号 KPI,卡片只保留一个主数值和 1–2 行次要信息;图表卡片高度克制、不画纵轴刻度;不可用的区块直接隐藏,不用一块空面板解释"没有数据"。对应调整见下面的高度与空态说明。
+
+节点详情(自上而下):
+
+- 资源带(固定高 160px):CPU、Heap、Disk、GC share 四张卡片。每张含大号数值、全宽进度条(75% / 90% 阈值着色)、阅读值(load 1/5/15、堆 used/max、磁盘 used/total/free、young/old)和当前时间窗内的 sparkline。历史不足时显示"正在采样"而不是 0。
+- 图表区 2×2(每张 150px):indexing rate、search rate、indexing latency、search latency;每张图右上角显示最新读数。图表不画纵轴与网格,只留横轴和时间标签,减少刻度文字对画面的切割;数值由右上角读数和 hover tooltip 承担。两列布局由 `chart_rows` 固定分组,避免 `flex_wrap` 出现 3+1。
+- 累计带(固定高 110px):Documents、Storage(附段数)、Segments(附 merges)、Merges、Refresh、Flush 六张统计卡。
+- IO 带(固定高 140px):Read / Write 两张卡片,ops/s 大数值 + KB/s 与累计操作数 + sparkline。只有节点报告 IO 计数或历史时才渲染;macOS 的 ES 不返回 `fs.io_stats`,整条带隐藏,不再留一块"No history"。
+- 线程池表保留在最后,表头 sticky。
+
+索引详情(自上而下):
+
+- 头部:健康状态 chip 与标题同行,标题可省略、不挤压 chip。
+- 摘要带(固定高 120px):Documents、Storage、Active shards(附 active/unassigned 迷你条)、Segments 四张卡。
+- Shard health 面板:active/unassigned 的堆叠条,下方是 Active / Initializing / Relocating / Unassigned 图例(带计数),颜色与健康语义一致。
+- 图表区 2×2(每张 150px):indexing/search 速率与延迟,与节点图同样的时间窗和轻量坐标。
+- Shard details 面板:分片表保留在最后;两个分片面板用不同标题,避免同名。
+
+数据与内存:
+
+- 节点趋势直接由已保留的 `samples`(最多 300 个)推导(`node_series`),不新增请求。
+- 索引趋势新增 `IndexPoint`,每个索引最多 60 点(`MAX_INDEX_SAMPLES`),最多跟踪 400 个索引(`MAX_TRACKED_INDICES`),当前打开的索引总是保留;只存数值与时间戳,不存完整 `IndexRow`。连接切换、停止采样、索引从响应中消失时清理。
+- 所有图表遵循页面顶部选择的时间窗(`self.window`),与总览图一致。
+
+实现:
+
+- 新增 `DetailMetric` / `DetailChart` 两个渲染描述结构;`render_detail_metric`、`render_detail_chart`、`render_detail_band`、`render_detail_panel` 统一卡片与面板外观;`mix_bar`、`legend_item`、`stat_card`、`percent_meter`、`pressure_color` 为纯展示辅助函数。
+- 元素 id 稳定(`monitoring-node-cpu`、`monitoring-index-shard-mix` 等)并带 `test_support()`,无头测试可直接查找。
+- 删除了被卡片替代的 `fact`、`heap_text`、`disk_text`、`merge_text`、`io_rate_text`。
+
+测试与验证:
+
+- `cargo test -p es-deck`:213 项通过;其中监控模块 35 项。新增 `an_index_detail_shows_cards_and_a_shard_mix`,断言摘要卡、分片堆叠条与图例存在;新增 `a_node_with_io_counters_shows_the_io_band`,并在双击下钻用例中断言没有 IO 计数时不渲染空 IO 带。
+- `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check` 通过;`ES_SPEC_SCHEMA=<8.19 schema> cargo test --workspace` 全部通过(357 项)。
+- 真实窗口(本机 8.19.25,优先点击后被前台连接):节点详情首屏同时容纳资源卡、2×2 图表和累计带;资源卡高 160px、图表 150px,纵向空白明显减少;IO 带因 macOS 无 `fs.io_stats` 整条隐藏,线程池只需一次滚动即可看到。索引详情首屏容纳摘要卡、Shard health、2×2 图表,分片表在底部;`on 1 active shard`、`1 segment` 文案已在真实窗口确认。
+
+未验证:
+
+- 用户截图中的大面积空白未在重建后的 1280×801 窗口中复现;若在其它窗口尺寸或旧构建中出现,需要按截图尺寸继续排查。
+- 窄窗口(卡片三列挤压)、浅色主题、纯键盘焦点顺序与屏幕阅读器朗读顺序未核对。
+- macOS 的 ES 不返回 `fs.io_stats`,IO 带在真实窗口处于隐藏路径;非 macOS 集群的 IO 曲线与 IO 带只由无头测试覆盖,未用真实数据核对。
+
+### 16.9 详情页头部排版(2026-12-04,第三批)
+
+起因:用户截图指出 Node 详情顶部的文字布局很差——返回按钮、"Overview"、节点名和角色粘在一起,角色是一行贯穿窗口的逗号列表,节点 id 被挤在列表末尾;随后又指出索引详情头部同样差劲。
+
+调整:
+
+- 返回按钮移出内容区,放进页面头部(Sampling 控件那一行)左侧:详情页显示 `‹ Overview`,总览页仍是 "Sampling" 标签。标题因此从页面左边缘开始,和下方卡片共用同一列,不再被按钮挤出一个 L 形缩进,也少占一行高度。
+- "Sampling" 标签本身从 16px 半粗改为 12px 弱化标签。它标注的是右侧采样控件,不是页面标题;此前和详情标题同为 16px 半粗,两个标题互相抢层级。
+- 详情标题提升到 18px(`text_lg`),独占第一行;元信息统一放到标题下方、与标题左对齐的一行,空间不足时换行。
+- 节点详情:元信息行 = 等宽字体节点 id chip + 每个角色一个 chip。id chip 是按钮(role=Button,tooltip "Copy node id"),点击写入剪贴板;不再把 id 拼在角色列表末尾。
+- 索引详情:健康 chip 与标题同行。标题不再 `flex_1`,过长时先收缩并省略,chip 保持紧邻标题、不会被挤出头部;分片数改为 `1 primary shard · 0 replicas` 这样的完整短语,放在标题下方的弱化文本行。
+- 详情页的降级头部(节点已消失/索引统计未到)不再用副标题重复正文已经说明的文案,改为只显示标题和正文。
+- 新增稳定 test id:`monitoring-detail-title`、`monitoring-detail-meta`、`monitoring-node-id`、`monitoring-detail-health`;`monitoring-detail-back` 随按钮移到页面头部,id 不变。
+
+测试与验证:
+
+- `cargo test -p es-deck`:216 项通过;`ES_SPEC_SCHEMA=<8.19 schema> cargo test --workspace`:360 项通过。新增 `a_node_header_lists_the_roles_under_the_name`(断言元信息行在标题下方、与标题左对齐、id 只占一个 chip)和 `a_long_index_name_truncates_before_the_health_chip`(超长索引名先被截断,健康 chip 仍在头部内);`a_double_click_opens_a_node_detail_and_back_keeps_the_samples` 继续覆盖移到页面头部后的返回按钮。
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+- 真实窗口(本机 8.19.25,1280×801):详情页头部左侧显示 `‹ Overview`,其下标题与卡片左边缘对齐;节点详情标题下为 id chip 与 11 个角色 chip,一行内无横向溢出。索引详情头部结构由同一组件渲染,分片短语与健康 chip 由无头测试覆盖。
+
+未验证:
+
+- 索引详情头部本批未在真实窗口截到图(窗口交互受限),只由无头测试与同一头部组件的节点页实测覆盖。
+- 窄窗口下角色 chip 会换行成多行,未逐一核对换行后的头部高度与下方卡片间距。
+- id chip 的点击复制只在无头测试之外由可访问性树确认是按钮,tooltip 与剪贴板写入未在真实窗口实际点击验证。
+- 浅色主题、纯键盘焦点顺序与屏幕阅读器朗读顺序未核对。
+
+
+
+### 16.10 紧凑化改版(2026-12-04,第四批)
+
+起因:用户指出界面与 Magpie 的差距明显——Magpie 的页面紧凑、只呈现关键信息,而我们的详情页堆了四张大图、重复面板和大面积空白。目标从"把数据都画出来"改为"站在功能导向,为人服务"。
+
+取舍原则:
+
+- 一屏先回答"现在怎么样":指标数字条 → 一处趋势 → 明细表。
+- 同一信息只出现一次;没有数据时用一行说明原因,而不是保留一个空面板。
+- 历史只保留一个图表区,用切换看吞吐或延迟,不再让四条曲线各占一张卡。
+
+调整:
+
+- 详情页指标卡改为紧凑单元格:色点 + 标签、28px 数字、可选的进度条/分片条、一行弱化说明;卡内不再画迷你曲线。资源带 160→112,累计带 110→96,IO 带 140→96,索引摘要带 120→112。
+- 节点/索引详情的 2×2 图表(每张 150px)和总览的两张延迟卡合并为一个 Trends 面板:标题右侧是 Throughput / Latency 两个分段按钮,下方两个并排图表(绘图区 136px、3 个 x 刻度、无 y 轴和网格)。两个序列都还画不出线时,面板折叠为一行说明,不显示两个空图。
+- 总览:删除独立延迟卡片区,由同一个 Trends 面板承担;vital 卡右上角的刻度(如 "100%")删除——它与当前值并列,容易被读成第二个数值。
+- 索引详情:删除 Shard health 面板;active/unassigned 堆叠条移入摘要带的 Active shards 卡(id 仍为 `monitoring-index-shard-mix`),Initializing/Relocating 只在非 0 时追加到说明行。页面结构变为 4 张摘要卡 + Trends + 分片表,与节点页一致。
+- 节点表、索引表、分片表高度按行数计算(28px 表头 + 30px/行 + 12px),上限 240px;1 个节点不再显示 240px 的空表体。
+- 修复索引副标题丢失计数的问题,现在显示 `1 primary shard · 0 replicas`。
+- 本节的高度、图表区和 Shard health 描述取代 §16.8 中详情页的对应部分;§16.9 的头部排版仍然有效。
+- 删除随之不再使用的 `render_detail_chart`、`chart_rows`、`legend_item`、`render_detail_panel`、`Unit::axis_text`。
+
+测试:
+
+- `cargo test -p es-deck`:218 项通过;`ES_SPEC_SCHEMA=<8.19 schema> cargo test --workspace`:362 项通过。
+- 新增 `the_overview_trends_wait_for_two_rates`(只有一个速率点时折叠为一行)与 `the_overview_trends_draw_when_rates_exist`(两个速率点后出现两个图)。
+- `the_band_shows_the_newest_figure_and_one_reading` 增加 Throughput/Latency 切换断言;`an_index_detail_shows_cards_and_a_shard_mix` 断言摘要内的分片条存在、独立的 Shard health 面板不存在;`the_dashboard_fits_its_scroll_area_to_the_window` 先把窗口缩到 1280×600 再断言溢出,避免紧凑布局下内容恰好放下而测试失去意义。
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
+
+真实窗口(本机 8.19.25,1280×801):
+
+- 总览:vital 条 + 一个 Trends 面板 + 节点表(单节点约 70px)+ 索引表;单节点时不再有大片空表体,索引列可见。
+- 节点详情:资源 4 卡(含进度条)、Trends、累计 6 卡、线程池同屏;IO 带因 macOS 不返回 `fs.io_stats` 而隐藏。
+- 索引详情(es-deck-demo):4 卡摘要含分片条、Trends、Shard details;副标题为 `1 primary shard · 0 replicas`,没有重复面板。
+- 图表的 x 轴刻度不再重复,显示为 `-1m / -58s / -9s` 这样的三个点。
+
+未验证:
+
+- 窄窗口(<1000px)下两个图表并排、切换按钮与表头的排布;浅色主题。
+- 切换按钮的纯键盘焦点顺序与屏幕阅读器朗读顺序。
+- 真实集群有非零延迟样本时的 Latency 曲线(本机空闲,延迟样本为 0,只有无头测试覆盖)。
+- 一次全量 workspace 测试在并行负载下出现 1 个偶发失败;随后单独重跑 6 次与两次全量测试均通过,失败用例名未捕获,未能定位。
