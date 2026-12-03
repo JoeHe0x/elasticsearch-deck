@@ -7,7 +7,9 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use es_dsl_core::{Endpoint, Index, OpenKey, Prop, TypeRef, Url, Version, parse_version};
+use es_dsl_core::{
+    Endpoint, EnumMember, Index, OpenKey, Prop, TypeRef, Url, Version, parse_version,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -151,6 +153,7 @@ const MAX_ALIAS_DEPTH: u8 = 8;
 #[derive(Deserialize)]
 struct SpecMember {
     name: String,
+    availability: Option<Availability>,
 }
 
 #[derive(Deserialize)]
@@ -384,7 +387,13 @@ pub fn convert(spec_json: &str) -> Result<Index> {
     for t in spec.types.iter().filter(|t| t.kind == "enum") {
         index.enums.insert(
             t.name.full(),
-            t.members.iter().map(|m| m.name.clone()).collect(),
+            t.members
+                .iter()
+                .map(|m| EnumMember {
+                    name: m.name.clone(),
+                    since: Availability::since(&m.availability),
+                })
+                .collect(),
         );
     }
     let requests: HashMap<String, &SpecType> = spec

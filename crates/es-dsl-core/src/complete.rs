@@ -59,6 +59,7 @@ pub fn candidates_with(
     version: Option<Version>,
     fields: &dyn Fields,
 ) -> Result<Vec<Candidate>, NoCompletion> {
+    let cursor = crate::json_path::safe_cursor(text, cursor);
     let line_start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
     if let Some(r) = complete_request_line(
         index,
@@ -731,7 +732,7 @@ fn complete_value(
     };
     let mut vals: Vec<Candidate> = tys
         .into_iter()
-        .flat_map(|t| values(env.index, t))
+        .flat_map(|t| values(env.index, t, env.version))
         .map(|(text, is_str)| (text, is_str, Kind::Value, None))
         .chain(
             // Only a slot that *is* a field name lists the mapping's fields; a field's value does
@@ -775,19 +776,21 @@ fn complete_value(
 }
 
 /// Candidate values of a type as `(text, is_string)`; `text` has no quotes.
-fn values(index: &Index, ty: &TypeRef) -> Vec<(String, bool)> {
+fn values(index: &Index, ty: &TypeRef, version: Option<Version>) -> Vec<(String, bool)> {
     match ty {
-        TypeRef::Named(n) => index
-            .enums
-            .get(n)
-            .map_or_else(Vec::new, |m| m.iter().map(|v| (v.clone(), true)).collect()),
+        TypeRef::Named(n) => index.enums.get(n).map_or_else(Vec::new, |m| {
+            m.iter()
+                .filter(|v| visible(v.since, version))
+                .map(|v| (v.name.clone(), true))
+                .collect()
+        }),
         TypeRef::Bool => vec![("true".into(), false), ("false".into(), false)],
         TypeRef::Literal(l) => match l.strip_prefix('"').and_then(|l| l.strip_suffix('"')) {
             Some(s) => vec![(s.to_string(), true)],
             None => vec![(l.clone(), false)],
         },
-        TypeRef::Array(t) => values(index, t),
-        TypeRef::Union(ts) => ts.iter().flat_map(|t| values(index, t)).collect(),
+        TypeRef::Array(t) => values(index, t, version),
+        TypeRef::Union(ts) => ts.iter().flat_map(|t| values(index, t, version)).collect(),
         TypeRef::Dict(_) | TypeRef::FieldDict(_) | TypeRef::Field | TypeRef::Other => Vec::new(),
     }
 }
@@ -1048,8 +1051,19 @@ mod tests {
                 value: named("Order"),
             },
         );
-        idx.enums
-            .insert("Order".into(), vec!["asc".into(), "desc".into()]);
+        idx.enums.insert(
+            "Order".into(),
+            vec![
+                crate::EnumMember {
+                    name: "asc".into(),
+                    since: None,
+                },
+                crate::EnumMember {
+                    name: "desc".into(),
+                    since: None,
+                },
+            ],
+        );
         idx.types.insert(
             "Q".into(),
             vec![
@@ -1893,6 +1907,7 @@ mod tests {
         idx.endpoints[0].body[1].since = Some([8, 0, 0]); // `size`
         idx.types.get_mut("Q").unwrap()[0].since = Some([7, 5, 0]); // `bool`
         idx.endpoints[1].since = Some([9, 0, 0]);
+        idx.enums.get_mut("Order").unwrap()[1].since = Some([8, 0, 0]); // `desc`
         let at = |text: &str, v| {
             let cursor = text.find('|').unwrap();
             complete(&idx, &text.replacen('|', "", 1), cursor, v)
@@ -1907,6 +1922,10 @@ mod tests {
         let q = "GET idx/_search\n{\"query\": {|";
         assert_eq!(at(q, Some([7, 4, 9])), ok(&["match"]));
         assert_eq!(at(q, Some([7, 5, 0])), ok(&["bool", "match"]));
+        // an enum member introduced later is not offered, just like a property or endpoint
+        let order = "GET idx/_search\n{\"order\": |";
+        assert_eq!(at(order, Some([7, 17, 0])), ok(&["\"asc\""]));
+        assert_eq!(at(order, Some([8, 0, 0])), ok(&["\"asc\"", "\"desc\""]));
         // the `GET /{index}/{id}` endpoint is 9.0+, so its body keys are gone on 8.x
         let get = "GET idx/1\n{|";
         assert_eq!(
@@ -1978,6 +1997,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_out_of_range_or_split_cursor_does_not_panic() {
+        let text = "GET idx/_search\n{\"query\": {\"match\": {\"a\": \"é\"}}}";
+        let inside = text.find('é').unwrap() + 1;
+        for cursor in [text.len() + 1, usize::MAX, inside] {
+            let _ = complete(&index(), text, cursor, None);
+            let _ = crate::path_at(text, cursor);
+        }
+    }
+
     proptest::proptest! {
         /// Random request-shaped soup with the cursor anywhere: must never panic.
         #[test]
@@ -1992,11 +2021,9 @@ mod tests {
             at in 0usize..400,
         ) {
             let text = parts.concat();
-            let mut cursor = at.min(text.len());
-            while !text.is_char_boundary(cursor) {
-                cursor -= 1;
-            }
-            let _ = candidates_with(&index(), &text, cursor, None, &NoFields);
+            // The offset is deliberately not clamped: callers hand over editor offsets that can
+            // be stale or sit inside a character.
+            let _ = candidates_with(&index(), &text, at, None, &NoFields);
         }
     }
 }

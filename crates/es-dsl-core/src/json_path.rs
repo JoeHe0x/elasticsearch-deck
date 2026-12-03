@@ -69,9 +69,20 @@ pub(crate) fn string_values(text: &str, key: &str) -> Vec<(Vec<Seg>, String)> {
         .collect()
 }
 
+/// `cursor` as a byte offset safe to slice `text` at. Editors and protocols can hand over a stale
+/// offset or one inside a multi-byte character; the parser must not panic on either.
+pub(crate) fn safe_cursor(text: &str, cursor: usize) -> usize {
+    let mut at = cursor.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
 /// The JSON path at `cursor` (byte offset) inside the request block that holds it; empty when the
 /// cursor is on a request line or outside any block.
 pub fn path_at(text: &str, cursor: usize) -> Vec<Seg> {
+    let cursor = safe_cursor(text, cursor);
     let Some(block) = crate::block_at(text, cursor) else {
         return Vec::new();
     };
@@ -221,6 +232,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_cursor_outside_the_text_or_inside_a_character_is_clamped() {
+        let text = "GET a/_search\n{\"query\": {\"q\": \"é\"}}";
+        let inside = text.find('é').unwrap() + 1;
+        assert_eq!(path_at(text, inside), path_at(text, inside - 1));
+        assert_eq!(path_at(text, usize::MAX), path_at(text, text.len()));
+        let _ = path_at(text, text.len() + 10);
+    }
 
     fn k(s: &str) -> Seg {
         Seg::Key(s.into())

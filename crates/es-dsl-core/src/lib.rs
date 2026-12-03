@@ -20,4 +20,6 @@ pub use highlight::{Token, block_spans, json_tokens, tokens};
 pub use json_path::{Cursor, KeyTok, Seg, Slot, cursor_at, keys, path_at};
 pub use request::{Block, block_at, split_blocks};
 pub use safety::{Danger, danger, is_write};
-pub use schema::{Endpoint, Index, OpenKey, Prop, TypeRef, Url, Version, doc_url, parse_version};
+pub use schema::{
+    Endpoint, EnumMember, Index, OpenKey, Prop, TypeRef, Url, Version, doc_url, parse_version,
+};

@@ -202,7 +202,7 @@ pub fn diagnostics(index: &Index, text: &str, version: Option<Version>) -> Vec<D
             });
             continue;
         };
-        query_params(&block, line, endpoint, &mut out);
+        query_params(&block, line, endpoint, version, &mut out);
         for unit in units(text, &block, endpoint) {
             if let Some(d) = syntax_error(&unit) {
                 out.push(d);
@@ -244,7 +244,13 @@ pub fn diagnostics(index: &Index, text: &str, version: Option<Version>) -> Vec<D
     out
 }
 
-fn query_params(block: &Block, line: &str, endpoint: &Endpoint, out: &mut Vec<Diagnostic>) {
+fn query_params(
+    block: &Block,
+    line: &str,
+    endpoint: &Endpoint,
+    version: Option<Version>,
+    out: &mut Vec<Diagnostic>,
+) {
     let (Some(q), Some(at)) = (&block.query, line.find('?')) else {
         return;
     };
@@ -255,13 +261,33 @@ fn query_params(block: &Block, line: &str, endpoint: &Endpoint, out: &mut Vec<Di
     let mut offset = block.line.start + at + 1;
     for kv in q.trim_end().split('&') {
         let name = kv.split('=').next().unwrap_or_default();
-        if !name.is_empty() && !endpoint.query.iter().any(|p| p.name == name) {
-            out.push(Diagnostic {
-                range: offset..offset + name.len(),
-                severity: Severity::Warning,
-                message: format!("Unknown parameter `{name}`"),
-            });
+        if name.is_empty() {
+            offset += kv.len() + 1;
+            continue;
         }
+        let found = endpoint.query.iter().find(|p| p.name == name);
+        let (severity, message) = match found {
+            Some(p) if visible(p.since, version) => {
+                offset += kv.len() + 1;
+                continue;
+            }
+            Some(p) => {
+                let since = p
+                    .since
+                    .map(|v| v.map(|n| n.to_string()).join("."))
+                    .unwrap_or_default();
+                (
+                    Severity::Warning,
+                    format!("`{name}` needs version {since} or later"),
+                )
+            }
+            None => (Severity::Warning, format!("Unknown parameter `{name}`")),
+        };
+        out.push(Diagnostic {
+            range: offset..offset + name.len(),
+            severity,
+            message,
+        });
         offset += kv.len() + 1;
     }
 }
@@ -421,6 +447,8 @@ mod tests {
         query.default = Some("{}".into());
         let mut new = Prop::new("fresh", TypeRef::Bool);
         new.since = Some([8, 5, 0]);
+        let mut new_param = Prop::new("fresh", TypeRef::Bool);
+        new_param.since = Some([8, 5, 0]);
         Index {
             endpoints: vec![
                 Endpoint {
@@ -430,7 +458,7 @@ mod tests {
                         methods: vec!["POST".into()],
                     }],
                     body: vec![query, Prop::new("size", TypeRef::Other), old, new],
-                    query: vec![Prop::new("pretty", TypeRef::Bool)],
+                    query: vec![Prop::new("pretty", TypeRef::Bool), new_param],
                     ..Endpoint::default()
                 },
                 Endpoint {
@@ -522,6 +550,17 @@ mod tests {
                 pair("Unknown parameter `x`", "x"),
             ]
         );
+    }
+
+    /// A parameter introduced later is reported as too new for the cluster, not as unknown.
+    #[test]
+    fn reports_parameters_the_cluster_does_not_have_yet() {
+        assert_eq!(
+            found("POST a/_search?fresh=1", Some([8, 0, 0])),
+            vec![pair("`fresh` needs version 8.5.0 or later", "fresh")]
+        );
+        assert_eq!(found("POST a/_search?fresh=1", Some([8, 5, 0])), vec![]);
+        assert_eq!(found("POST a/_search?fresh=1", None), vec![]);
     }
 
     #[test]

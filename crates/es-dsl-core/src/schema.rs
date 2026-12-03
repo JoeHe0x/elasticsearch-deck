@@ -29,14 +29,43 @@ pub(crate) fn visible(since: Option<Version>, cluster: Option<Version>) -> bool 
     matches!((since, cluster), (Some(s), Some(c)) if s > c).not()
 }
 
+/// A member of a spec enum: its JSON value and the version that introduced it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnumMember {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<Version>,
+}
+
+/// Older indexes stored enum members as bare strings. Accept both, so a bundled or cached index
+/// written before members carried availability keeps working.
+impl<'de> Deserialize<'de> for EnumMember {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Name(String),
+            Full {
+                name: String,
+                #[serde(default)]
+                since: Option<Version>,
+            },
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Name(name) => Self { name, since: None },
+            Repr::Full { name, since } => Self { name, since },
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Index {
     pub endpoints: Vec<Endpoint>,
     /// Object-like types (spec `interface`s) by full name.
     pub types: BTreeMap<String, Vec<Prop>>,
-    /// Enum member names (their JSON values) by full type name.
+    /// Enum members (their JSON values) by full type name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub enums: BTreeMap<String, Vec<String>>,
+    pub enums: BTreeMap<String, Vec<EnumMember>>,
     /// Types that also accept user-chosen keys (spec `AdditionalProperty(ies)` behavior), by full name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub open: BTreeMap<String, OpenKey>,
@@ -158,4 +187,32 @@ pub enum TypeRef {
     Literal(String),
     /// User-defined values and builtins with nothing to complete.
     Other,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Indexes written before enum members carried `since` stored bare strings; both shapes must
+    /// read, or the bundled and cached indexes would stop loading.
+    #[test]
+    fn enum_members_read_from_both_shapes() {
+        let idx: Index = serde_json::from_str(
+            r#"{"endpoints":[],"types":{},"enums":{"E":["a",{"name":"b","since":[8,0,0]}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            idx.enums["E"],
+            [
+                EnumMember {
+                    name: "a".into(),
+                    since: None
+                },
+                EnumMember {
+                    name: "b".into(),
+                    since: Some([8, 0, 0])
+                }
+            ]
+        );
+    }
 }
