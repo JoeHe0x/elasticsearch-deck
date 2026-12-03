@@ -209,6 +209,20 @@ Tauri + Monaco + JSON Schema。补全引擎保持独立 crate,可复用。
 - **只读**:Data Browser 不提供新增行、删除行、编辑单元格;不改变现有写操作的确认与只读模式规则。
 - 已知限制:`from + size` 受 `index.max_result_window`(默认 10000)限制,超出时提示,不静默截断。【待验证:翻页超出窗口的处理方式】
 
+### 5.10 Explain 与 Profile(2026-12-03 新增范围,经产品确认)
+设计见 `docs/explain-profile.md`。
+| 编号 | 需求 | 优先级 |
+|---|---|---|
+| X1 | **Explain(重写)**:对光标下的 `_search` / `_count` 请求不执行查询,通过 `_validate/query` 展示重写后的查询;相同的分片结果合并显示 | P1 |
+| X2 | **Explain scores**:对 `_search` 加 `explain: true` 执行,在命中行详情里展示该命中的打分解释树 | P1 |
+| X3 | **Profile**:对 `_search` 加 `profile: true` 执行,按分片、按查询树展示总耗时、自身耗时、占比和 breakdown;响应里有 `profile` 时自动出现该视图 | P1 |
+| X4 | 入口为 Send 的拆分按钮与菜单命令;不改动编辑器文本;沿用只读与危险确认规则 | P1 |
+| X5 | 粘贴已有的 profile JSON 直接渲染(不发请求) | P2 |
+
+- 不含:聚合结果的高级分析面板(V5 不变)、跨请求耗时对比、ES|QL / SQL 的 explain、自动优化建议。
+- Profile 的开销显著且不统计网络与协调节点耗时,界面需注明"不可与未开 profile 的耗时直接比较"。
+- 【待验证】Profile 各部分在 7.x / 8.x 的字段差异,以及 `_msearch`、`_async_search`、scroll 下的行为,v1 对后者不开放。
+
 ## 6. 补全引擎设计要点
 
 ### 6.1 数据来源
