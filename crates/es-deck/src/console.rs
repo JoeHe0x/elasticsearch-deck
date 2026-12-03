@@ -43,11 +43,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, Keystroke,
-    Menu, MenuItem, MouseButton, MouseDownEvent, OwnedMenu, ParentElement as _, Pixels, Render,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Task,
-    TestSupportExt as _, Window, actions, div, rems,
+    Action, Anchor, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity,
+    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    KeyDownEvent, Keystroke, Menu, MenuItem, MouseButton, MouseDownEvent, OwnedMenu,
+    ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledText, Task, TestSupportExt as _, Window, actions, div, rems,
 };
 
 use crate::appearance::{self, Pref};
@@ -2952,8 +2952,8 @@ struct TreeCrumb {
     field: Option<(SharedString, es_dsl_core::FieldKind)>,
 }
 
-/// What the title bar shows after the connection: the Data Browser's target, the request under the
-/// cursor, or the console's name.
+/// What the title bar's path names: the Data Browser's target, or, under the Consoles folder, the
+/// request under the cursor or the console's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TitleContext {
     Browser(String),
@@ -3043,6 +3043,16 @@ fn block_request_line(text: &str, block: Option<&Range<usize>>) -> String {
     text.get(block.start..)
         .and_then(|rest| rest.lines().next())
         .map_or_else(String::new, |line| line.trim_end().to_owned())
+}
+
+/// The root of a REST console's path: the same folder crumb the tree's path starts with.
+fn consoles_crumb(muted: Hsla) -> impl IntoElement {
+    context_crumb(
+        "crumb-consoles",
+        Folder::Consoles.icon(),
+        Folder::Consoles.title().into(),
+        muted,
+    )
 }
 
 /// A read-only crumb: an icon and a label, truncated so a long target does not push the title
@@ -3139,20 +3149,26 @@ impl Console {
                 // The bar takes its content width; flex_none keeps it from growing so it
                 // does not take the row and push the crumbs against the toolbar.
                 this.child(div().flex_none().child(self.menu_bar.clone()))
-                    // Without a break the connection's status dot reads as a badge on the last
-                    // menu: the menus are commands, the crumbs say where the window is.
-                    .child(bar_divider(border).mx_2())
             })
-            .child(self.render_crumbs(cx))
+            // The menus are commands, the crumbs say where the window is; a hairline keeps the
+            // first crumb from reading as one more menu. With no crumbs there is nothing to
+            // divide, so the hairline goes with them.
+            .when_some(self.render_crumbs(cx), |this, crumbs| {
+                this.when(!cfg!(target_os = "macos"), |this| {
+                    this.child(bar_divider(border).mx_2())
+                })
+                .child(crumbs)
+            })
             .child(div().flex_1())
             .child(self.render_toolbar(cx))
     }
 
-    /// Where the window is: the connection, then the active tab's target or request — or, while
-    /// the user is picking a line in the tree, that line's folder and name. The context crumb
-    /// changes with the tab or the tree, so the title bar names the place below it without adding
-    /// another row inside the panes.
-    fn render_crumbs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Where the window is: the active tab's target or request — or, while the user is picking a
+    /// line in the tree, that line's folder and name. The context crumb changes with the tab or
+    /// the tree, so the title bar names the place below it without adding another row inside the
+    /// panes. The connection is not part of the path: it is in the status bar, see
+    /// [`Self::render_connection_switcher`]. `None` when there is nothing to name.
+    fn render_crumbs(&self, cx: &mut Context<Self>) -> Option<Div> {
         let muted = cx.theme().muted_foreground;
         let dark = cx.theme().is_dark();
         let separator = || {
@@ -3166,23 +3182,21 @@ impl Console {
         let context = connected
             .then(|| title_context(&self.active, &self.request_line))
             .flatten();
-        let mut row = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .min_w_0()
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, no_drag)
-            .child(self.render_connection_crumb(cx));
+        // The steps of the path, outermost first; separators go between them below so the path
+        // never starts or ends on one.
+        let mut steps: Vec<AnyElement> = Vec::new();
         if let Some(crumb) = tree {
-            row = row.child(separator()).child(context_crumb(
-                "crumb-folder",
-                crumb.folder.icon(),
-                crumb.folder.title().into(),
-                muted,
-            ));
+            steps.push(
+                context_crumb(
+                    "crumb-folder",
+                    crumb.folder.icon(),
+                    crumb.folder.title().into(),
+                    muted,
+                )
+                .into_any_element(),
+            );
             if let Some(label) = crumb.label {
-                row = row.child(separator()).child(match crumb.folder {
+                steps.push(match crumb.folder {
                     Folder::Indices | Folder::Aliases => self
                         .render_target_crumb(label.to_string(), cx)
                         .into_any_element(),
@@ -3191,38 +3205,59 @@ impl Console {
                 });
             }
             if let Some((field, kind)) = crumb.field {
-                row = row.child(separator()).child(context_crumb(
-                    "crumb-field",
-                    field_icon(kind),
-                    field,
-                    muted,
-                ));
+                steps.push(
+                    context_crumb("crumb-field", field_icon(kind), field, muted).into_any_element(),
+                );
             }
         } else if let Some(context) = context {
-            row = match context {
-                TitleContext::Browser(target) => row
-                    .child(separator())
-                    .child(self.render_target_crumb(target, cx).into_any_element()),
-                // A REST console names the request under the caret. Its own name is on the active
-                // tab right below, so a second copy up here would only repeat it.
-                TitleContext::Request(line) => row.child(separator()).child(request_crumb(
-                    "crumb-request",
-                    line.into(),
-                    dark,
-                    muted,
-                )),
-                // No request under the caret: the active tab already names the console, so the
-                // path ends at the connection and the separator is not drawn.
-                TitleContext::Console(_) => row,
-            };
+            match context {
+                TitleContext::Browser(target) => {
+                    steps.push(self.render_target_crumb(target, cx).into_any_element())
+                }
+                // A REST console starts at the Consoles folder, as the tree's path does, then
+                // names the request under the caret. The console's own name is on the active tab
+                // right below, so it is not repeated while a request is named.
+                TitleContext::Request(line) => {
+                    steps.push(consoles_crumb(muted).into_any_element());
+                    steps.push(
+                        request_crumb("crumb-request", line.into(), dark, muted).into_any_element(),
+                    );
+                }
+                // No request under the caret: the path falls back to the console's name instead
+                // of ending at the folder.
+                TitleContext::Console(name) => {
+                    steps.push(consoles_crumb(muted).into_any_element());
+                    steps.push(
+                        context_crumb("crumb-console", Folder::Consoles.icon(), name.into(), muted)
+                            .into_any_element(),
+                    );
+                }
+            }
         }
-        row
+        if steps.is_empty() {
+            return None;
+        }
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, no_drag);
+        for (ix, step) in steps.into_iter().enumerate() {
+            if ix > 0 {
+                row = row.child(separator());
+            }
+            row = row.child(step);
+        }
+        Some(row)
     }
 
-    /// The connection switcher: the same menu as before, sized like a crumb so it reads as the
-    /// first step of the path rather than as a lone command. Its status dot shows whether the
-    /// cluster answered the last refresh, so the connection's health lives with the connection.
-    fn render_connection_crumb(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The connection switcher, first in the status bar: which cluster the window talks to is a
+    /// fact about the session, not a step of the path in the title bar. Its status dot shows
+    /// whether the cluster answered the last refresh, so the connection's health lives with the
+    /// connection. The menu opens upward: the bar is at the bottom edge of the window.
+    fn render_connection_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (dot, status) = if self.online {
             (theme.success, "Connected")
@@ -3239,11 +3274,11 @@ impl Console {
         let switcher = Button::new("connections")
             .ghost()
             .icon(IconName::Database)
-            .small()
+            .xsmall()
             .label(label)
             .max_w(rems(16.))
             .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, cx| {
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
                 let names = panel.read(cx).names();
                 let empty = names.is_empty();
                 let menu = names.into_iter().fold(menu, |menu, name| {
@@ -3483,9 +3518,11 @@ impl Console {
             })
     }
 
-    /// Bottom bar: where the caret is on the left, the last request's outcome and the document
-    /// check on the right.
+    /// Bottom bar: the connection and the last request's outcome on the left, the document check
+    /// and the connection's identity on the right.
     fn render_status(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
+        // Built before the theme is borrowed: it needs the context mutably.
+        let switcher = self.render_connection_switcher(cx);
         let theme = cx.theme();
         let (muted, danger, warning, success) = (
             theme.muted_foreground,
@@ -3571,7 +3608,11 @@ impl Console {
         });
         // The bar is window chrome: it shares the ground with the gutters instead of introducing
         // a third grey between the panels and the window edge.
-        let mut bar = StatusBar::new().bg(surfaces.ground).border_0();
+        // The switcher leads: it is the one control here, and it stays live without a connection.
+        let mut bar = StatusBar::new()
+            .bg(surfaces.ground)
+            .border_0()
+            .left(switcher);
         // The toolbar button shows the mode too, but the status bar sits next to the response it
         // protects: a write refused silently there would otherwise look like a bug.
         if self.readonly {
@@ -6026,6 +6067,59 @@ mod tests {
         });
     }
 
+    /// A REST console's path starts at the Consoles folder, like the tree's. While a request is
+    /// under the caret it follows; otherwise the console's own name does, so the path never ends
+    /// at the folder and never goes empty.
+    #[gpui_kit::test]
+    fn the_title_bar_path_of_a_console_starts_at_consoles(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        cx.update(|cx| {
+            console.update(cx, |this, _| {
+                this.summary = Some(Summary {
+                    name: "c1".into(),
+                    version: "".into(),
+                    identity: Default::default(),
+                });
+                this.tabs = vec!["ops".into()];
+                this.active = "ops".into();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            editor.update(cx, |state, cx| {
+                state.set_value("\n\nGET _cluster/health\n", window, cx);
+                state.set_selected_range(0..0, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(window.find("crumb-consoles").label(), Some("Consoles"));
+            assert!(window.try_find("crumb-console").is_none());
+        })
+        .unwrap();
+
+        // Off every request the name of the console takes the request's place.
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(window.find("crumb-consoles").label(), Some("Consoles"));
+            assert_eq!(window.find("crumb-console").label(), Some("ops"));
+            assert!(window.try_find("crumb-request").is_none());
+        })
+        .unwrap();
+    }
+
     /// The title bar names the request under the caret and not the console: the active tab right
     /// below already carries the console's name.
     #[gpui_kit::test]
@@ -7379,6 +7473,49 @@ mod tests {
             }
             assert!(text.is_empty() == got_spoken.is_empty());
         }
+    }
+
+    /// The connection is a fact about the session, so its switcher is the first thing in the
+    /// status bar, below the content, not a step of the title bar's path. Its menu opens upward,
+    /// away from the window's bottom edge.
+    #[gpui_kit::test]
+    fn the_connection_switcher_is_in_the_status_bar(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            console.update(cx, |this, _| {
+                this.summary = Some(Summary {
+                    name: "c1".into(),
+                    version: "8.19.0".into(),
+                    identity: Default::default(),
+                });
+                this.tabs = vec![saved::AUTO_CONSOLE.into(), browser_key("logs")];
+                this.active = browser_key("logs");
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            let switcher = window.find("connections").bounds();
+            let crumb = window.find("crumb-target").bounds();
+            let card = window.find("editor-card").bounds();
+            assert!(
+                switcher.origin.y > card.origin.y,
+                "the switcher is below the editor, in the status bar"
+            );
+            assert!(
+                crumb.origin.y < card.origin.y,
+                "the title bar keeps the target crumb"
+            );
+            window.click("connections", cx);
+            assert!(window.try_find_by_label("Add connection…").is_some());
+            let add = window.find_by_label("Add connection…").bounds();
+            assert!(
+                add.origin.y < switcher.origin.y,
+                "the menu opens above the status bar"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
