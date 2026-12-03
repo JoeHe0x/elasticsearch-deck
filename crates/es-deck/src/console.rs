@@ -718,6 +718,10 @@ pub struct Console {
     /// The connected cluster; `None` until a connection succeeds.
     http: Option<Arc<Client>>,
     response: Entity<EditorState>,
+    /// The side panel's text. A read-only editor rather than a text element, so the document has
+    /// line numbers, folding, selection and the same colors as the Data Browser's detail panel.
+    detail_view: Entity<EditorState>,
+    detail_paint: Paint,
     /// Set when the last response was a search; it is what the Table view shows.
     hits: Option<Entity<TableState<HitsTable>>>,
     /// The page as parsed, so hiding a column or sorting the table rebuilds it without a request.
@@ -933,6 +937,13 @@ impl Console {
                 .soft_wrap(false)
         });
         let response_paint = Paint::new(&response, true, cx);
+        // The Data Browser's detail panel: JSON coloring and soft wrap in a narrow column.
+        let detail_view = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .soft_wrap(true)
+        });
+        let detail_paint = Paint::new(&detail_view, true, cx);
         cx.subscribe(&response, |this, response, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 let text = response.read(cx).value().to_string();
@@ -1105,6 +1116,8 @@ impl Console {
             summary: None,
             http: None,
             response,
+            detail_view,
+            detail_paint,
             hits: None,
             parsed: None,
             hidden: HashSet::new(),
@@ -1497,12 +1510,26 @@ impl Console {
             }),
         );
         let table = cx.new(|cx| TableState::new(table, window, cx));
-        cx.subscribe(&table, |this, _, ev: &TableEvent, cx| {
-            if let TableEvent::SelectRow(ix) = ev {
-                this.detail = Some(*ix);
-                cx.notify();
-            }
-        })
+        cx.subscribe_in(
+            &table,
+            window,
+            |this, table, ev: &TableEvent, window, cx| {
+                if let TableEvent::SelectRow(ix) = ev {
+                    this.detail = Some(*ix);
+                    let text = table
+                        .read(cx)
+                        .delegate()
+                        .doc(*ix)
+                        .unwrap_or_default()
+                        .to_string();
+                    // `set_value` emits no change event, so the colors are refreshed by hand.
+                    this.detail_view
+                        .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+                    this.detail_paint.refresh(&text, cx);
+                    cx.notify();
+                }
+            },
+        )
         .detach();
         self.hits = Some(table);
         cx.notify();
@@ -1724,6 +1751,14 @@ impl Console {
         let response = self.response.clone();
         // Kept to repaint the response once it is written: `set_value` emits no change event.
         let shown_text = shown.clone();
+        // The entering pane's open document, restored into the one shared detail editor.
+        let doc = self.detail.and_then(|ix| {
+            self.hits
+                .as_ref()
+                .and_then(|table| table.read(cx).delegate().doc(ix).map(str::to_string))
+        });
+        let detail_view = self.detail_view.clone();
+        let shown_doc = doc.clone();
         let cursor = cursor
             .unwrap_or_else(|| es_dsl_core::block_at(&text, 0).map_or(0, |block| block.line.start));
         // Opened from a list click, the window is busy with that event and refuses a direct update,
@@ -1733,6 +1768,9 @@ impl Console {
                 if let Some(shown) = shown {
                     response.update(cx, |state, cx| state.set_value(shown, window, cx));
                 }
+                detail_view.update(cx, |state, cx| {
+                    state.set_value(doc.unwrap_or_default(), window, cx);
+                });
                 editor.update(cx, |state, cx| {
                     state.set_value(text, window, cx);
                     state.set_selected_range(cursor..cursor, cx);
@@ -1743,6 +1781,8 @@ impl Console {
                 if let Some(text) = &shown_text {
                     this.response_paint.refresh(text, cx);
                 }
+                this.detail_paint
+                    .refresh(shown_doc.as_deref().unwrap_or_default(), cx);
                 this.lint(cx)
             });
         })
@@ -4193,7 +4233,7 @@ impl Console {
                             .detail
                             .and_then(|ix| t.read(cx).delegate().doc(ix))
                             .map(|d| SharedString::from(d.to_string()));
-                        let (border, mono) = (theme.border, theme.mono_font_family.clone());
+                        let border = theme.border;
                         div()
                             .size_full()
                             .flex()
@@ -4252,11 +4292,12 @@ impl Console {
                                             .test_support()
                                             .flex_1()
                                             .min_h_0()
-                                            .overflow_y_scroll()
-                                            .p_2()
-                                            .text_xs()
-                                            .font_family(mono)
-                                            .child(doc),
+                                            .child(
+                                                Editor::new(&self.detail_view)
+                                                    .bordered(false)
+                                                    .readonly(true)
+                                                    .h_full(),
+                                            ),
                                     )
                             }))
                             .into_any_element()
@@ -8238,7 +8279,16 @@ mod tests {
             table.update(cx, |t, cx| t.set_selected_row(0, cx));
         });
         cx.run_until_parked();
-        cx.update(|cx| assert_eq!(console.read(cx).detail, Some(0)));
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(console.detail, Some(0));
+            // The side panel is a JSON editor, like the Data Browser's, not a flat text block.
+            let text = console.detail_view.read(cx).value().to_string();
+            assert!(
+                text.contains("\"n\": 10"),
+                "the detail editor holds the row's document: {text}"
+            );
+        });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
@@ -8249,6 +8299,82 @@ mod tests {
         })
         .unwrap();
         cx.update(|cx| assert_eq!(console.read(cx).detail, None));
+    }
+
+    /// The detail editor is one shared view, so a pane that comes back must write its open
+    /// document into it again instead of leaving the previous console's document showing.
+    #[gpui_kit::test]
+    fn switching_consoles_restores_the_open_document(cx: &mut TestAppContext) {
+        const HITS: &str = r#"{"hits":{"total":{"value":2,"relation":"eq"},"hits":[
+            {"_index":"logs","_id":"1","_source":{"n":10,"msg":"b"}},
+            {"_index":"logs","_id":"2","_source":{"n":2,"msg":"a"}}]}}"#;
+        let (window, console) = console_window(cx);
+        let first = cx.update(|cx| console.read(cx).active.clone());
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            console.update(cx, |this, cx| {
+                this.run = Run::Done {
+                    status: 200,
+                    took: Duration::from_millis(3),
+                    bytes: HITS.len(),
+                    cut: false,
+                    found: None,
+                };
+                this.parsed = es_client::parse_hits(HITS);
+                this.rebuild_hits(window, cx);
+                this.view = View::Table;
+            });
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let table = console.read(cx).hits.clone().unwrap();
+            table.update(cx, |t, cx| t.set_selected_row(0, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(console.detail, Some(0));
+            assert!(
+                console
+                    .detail_view
+                    .read(cx)
+                    .value()
+                    .to_string()
+                    .contains("\"n\": 10")
+            );
+        });
+
+        cx.update_window(window, |_, _, cx| {
+            console.update(cx, |this, cx| {
+                this.open_console("other".into(), String::new(), cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(console.detail, None);
+            assert!(console.detail_view.read(cx).value().to_string().is_empty());
+        });
+
+        cx.update_window(window, |_, _, cx| {
+            console.update(cx, |this, cx| this.open_console(first, String::new(), cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(console.detail, Some(0));
+            assert!(
+                console
+                    .detail_view
+                    .read(cx)
+                    .value()
+                    .to_string()
+                    .contains("\"n\": 10"),
+                "the returning pane's document is back"
+            );
+        });
     }
 
     /// An example in the empty response pane fills the editor and moves the cursor to the end, so
