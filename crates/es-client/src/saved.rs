@@ -41,7 +41,9 @@ pub fn name_of(text: &str) -> String {
     line.trim().chars().take(60).collect()
 }
 
-fn sensitive(text: &str) -> bool {
+/// Whether `text` may carry credentials. The security APIs take passwords and API keys in their
+/// bodies, so anything naming them is kept out of the files that outlive the session.
+pub fn sensitive(text: &str) -> bool {
     text.contains("_security") || text.contains("_xpack")
 }
 
