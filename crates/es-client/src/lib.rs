@@ -522,7 +522,8 @@ mod tests {
         let reason = err.reason();
         // Not reqwest's phase name, and not empty: the OS error that explains the refusal.
         assert_ne!(reason, "error sending request");
-        assert!(reason.to_lowercase().contains("connection"), "{reason}");
+        // The OS message is localized, so match the "(os error N)" suffix instead of its wording.
+        assert!(reason.contains("os error"), "{reason}");
     }
 
     #[test]
