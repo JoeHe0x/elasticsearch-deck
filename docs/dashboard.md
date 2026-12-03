@@ -748,11 +748,12 @@ Argus 的指标带是一个圆角容器里的 5 张等宽卡片,卡片由纸面�
 
 - `es-client`:扩展 `NodeSample`、`IndexStatsRow`、`IndexRate`、`IndexHealth`、`IndexRow`、`Rates`;新增 `ThreadPoolStats`、`ShardRow`、`ShardState`、`ShardHealth`;新增 `shard_health_request` / `shard_stats_request` 与对应解析、合并、排序;路径段百分号编码;分片解析加入 proptest。
 - `es-deck`:节点表与索引表支持行选择、双击、Details 按钮;新增节点详情、索引详情、线程池列表与分片表;分片按需并行加载,带在途/失败/过期守卫;切换连接与停止采样时清理新状态。
-- 测试:es-client 监控 25 项通过;es-deck 监控相关 33 项通过(含 Console 慢 tick 的 mock 路径更新,以及双击下钻、按需分片请求、分片表节点名与空态)。
+- 测试:es-client 监控 25 项通过;es-deck 监控相关 34 项通过(含 Console 慢 tick 的 mock 路径更新,以及双击下钻、按需分片请求、分片表节点名与空态)。
+- 真实窗口核对(2026-12-04,本机 8.19.25):Dashboard 指标带、节点表、索引表正常绘制;选中节点打开详情,资源/JVM/线程池/IO 数值来自真实响应;索引详情按需请求分片,表格显示 `0 / Primary / Started / hefeideMacBook-Air.local / 102 / 28.2KB`;详情内滚动可用。核对时修复了线程池表头 `Completed` 换行和详情标题/副标题溢出。
 
 未验证:
 
-- 分片接口在真实大集群上的响应大小与耗时;本批只用 fixture 与无头渲染验证。
+- 分片接口在真实大集群上的响应大小与耗时;本批只用单节点真实集群与 fixture 验证。
 - 7.x 的分片 `_stats?level=shards` 字段形状;解析按"缺了就不显示"处理,未用真实 7.x 响应核对。
-- 节点/索引详情的真实窗口观感、窄窗口布局与键盘焦点顺序。
+- 窄窗口与浅色主题下的详情/分片表观感,以及键盘焦点顺序。
 - 本地历史与应用内告警尚未实现。

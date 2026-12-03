@@ -1052,10 +1052,36 @@ fn thread_pool_row(
                 .text_ellipsis()
                 .child(name),
         )
-        .child(div().w(rems(4.)).text_right().child(active))
-        .child(div().w(rems(4.)).text_right().child(queue))
-        .child(div().w(rems(4.)).text_right().child(rejected))
-        .child(div().w(rems(4.)).text_right().child(completed))
+        .child(
+            div()
+                .w(rems(4.))
+                .text_right()
+                .whitespace_nowrap()
+                .child(active),
+        )
+        .child(
+            div()
+                .w(rems(4.))
+                .text_right()
+                .whitespace_nowrap()
+                .child(queue),
+        )
+        .child(
+            div()
+                .w(rems(4.5))
+                .text_right()
+                .whitespace_nowrap()
+                .child(rejected),
+        )
+        // "Completed" is wider than the other counters; without its own width it wraps to a
+        // second line and the header row grows taller than the rows below it.
+        .child(
+            div()
+                .w(rems(5.5))
+                .text_right()
+                .whitespace_nowrap()
+                .child(completed),
+        )
         .into_any_element()
 }
 
@@ -2346,12 +2372,20 @@ impl Monitoring {
                         div()
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .child(title),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .child(subtitle),
                     ),
             )
@@ -3437,9 +3471,15 @@ impl Render for Monitoring {
         let theme = cx.theme();
         let surfaces = Surfaces::new(theme);
         let body = match &self.detail {
+            // The body must take the height the header leaves. Sized by its content instead, the
+            // details' scroll area would be as tall as what it holds: nothing to scroll, no
+            // scrollbar, and the page runs past the window's bottom.
             None => div()
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
                 .gap_2()
                 .child(self.render_health(surfaces, cx))
                 .child(self.render_details(surfaces, cx))
@@ -3959,6 +3999,47 @@ mod tests {
             })
         })
         .unwrap()
+    }
+
+    /// The dashboard scrolls inside the window: the body takes the height the header leaves, so
+    /// the details' scroll area has a range and the page does not run past the window's bottom.
+    #[gpui_kit::test]
+    fn the_dashboard_fits_its_scroll_area_to_the_window(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            page.update(cx, |page, cx| {
+                page.active = true;
+                page.window_active = true;
+                page.health.apply(Ok(sample()), SystemTime::now());
+                page.nodes.apply(
+                    Ok((0..30)
+                        .map(|i| named(&format!("n{i}"), &format!("node-{i}")))
+                        .collect()),
+                    SystemTime::now(),
+                );
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let page = window.find("monitoring-page").bounds();
+            let details = window.find("monitoring-details").bounds();
+            assert!(
+                details.bottom() <= page.bottom(),
+                "the details must stay inside the page: page bottom {:?}, details bottom {:?}",
+                page.bottom(),
+                details.bottom()
+            );
+            // The content is taller than the details' viewport, so the page must offer a scroll
+            // range; the index card's layout bounds reach below the visible scroll area.
+            let indices = window.find("monitoring-indices").bounds();
+            assert!(
+                indices.bottom() > details.bottom(),
+                "the details must overflow their viewport: details bottom {:?}, indices bottom {:?}",
+                details.bottom(),
+                indices.bottom()
+            );
+        })
+        .unwrap();
     }
 
     /// The band shows the real status and counts, keeps them when one endpoint fails, and offers
