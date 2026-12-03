@@ -1,0 +1,673 @@
+{
+  "_nodes": {
+    "total": 1,
+    "successful": 1,
+    "failed": 0
+  },
+  "cluster_name": "es-deck-it",
+  "nodes": {
+    "it-node-1": {
+      "timestamp": 1796311409886,
+      "name": "it-node-1",
+      "transport_address": "127.0.0.1:9300",
+      "host": "127.0.0.1",
+      "ip": "127.0.0.1",
+      "roles": [
+        "data",
+        "data_cold",
+        "data_content",
+        "data_frozen",
+        "data_hot",
+        "data_warm",
+        "ingest",
+        "master",
+        "ml",
+        "remote_cluster_client",
+        "transform"
+      ],
+      "attributes": {
+        "ml.machine_memory": "17179869184",
+        "transform.config_version": "10.0.0",
+        "xpack.installed": "true",
+        "ml.config_version": "12.0.0",
+        "ml.max_jvm_size": "1073741824",
+        "ml.allocated_processors_double": "8.0",
+        "ml.allocated_processors": "8"
+      },
+      "indices": {
+        "docs": {
+          "count": 150,
+          "deleted": 0,
+          "total_size_in_bytes": 192136
+        },
+        "shard_stats": {
+          "total_count": 8
+        },
+        "store": {
+          "size_in_bytes": 195316,
+          "total_data_set_size_in_bytes": 195316,
+          "reserved_in_bytes": 0
+        },
+        "indexing": {
+          "index_total": 2,
+          "index_time_in_millis": 5,
+          "index_current": 0,
+          "index_failed": 0,
+          "index_failed_due_to_version_conflict": 0,
+          "delete_total": 0,
+          "delete_time_in_millis": 0,
+          "delete_current": 0,
+          "noop_update_total": 0,
+          "is_throttled": false,
+          "throttle_time_in_millis": 0,
+          "write_load": 4.775858812276535e-05
+        },
+        "get": {
+          "total": 1,
+          "time_in_millis": 4,
+          "exists_total": 1,
+          "exists_time_in_millis": 4,
+          "missing_total": 0,
+          "missing_time_in_millis": 0,
+          "current": 0
+        },
+        "search": {
+          "open_contexts": 0,
+          "query_total": 0,
+          "query_time_in_millis": 0,
+          "query_current": 0,
+          "query_failure": 0,
+          "fetch_total": 0,
+          "fetch_time_in_millis": 0,
+          "fetch_current": 0,
+          "fetch_failure": 0,
+          "scroll_total": 0,
+          "scroll_time_in_millis": 0,
+          "scroll_current": 0,
+          "suggest_total": 0,
+          "suggest_time_in_millis": 0,
+          "suggest_current": 0
+        },
+        "merges": {
+          "current": 0,
+          "current_docs": 0,
+          "current_size_in_bytes": 0,
+          "total": 0,
+          "total_time_in_millis": 0,
+          "total_docs": 0,
+          "total_size_in_bytes": 0,
+          "total_stopped_time_in_millis": 0,
+          "total_throttled_time_in_millis": 0,
+          "total_auto_throttle_in_bytes": 167772160
+        },
+        "refresh": {
+          "total": 17,
+          "total_time_in_millis": 12,
+          "external_total": 17,
+          "external_total_time_in_millis": 15,
+          "listeners": 0
+        },
+        "flush": {
+          "total": 0,
+          "periodic": 0,
+          "total_time_in_millis": 0,
+          "total_time_excluding_waiting_on_lock_in_millis": 0
+        },
+        "warmer": {
+          "current": 0,
+          "total": 9,
+          "total_time_in_millis": 3
+        },
+        "query_cache": {
+          "memory_size_in_bytes": 0,
+          "total_count": 0,
+          "hit_count": 0,
+          "miss_count": 0,
+          "cache_size": 0,
+          "cache_count": 0,
+          "evictions": 0
+        },
+        "fielddata": {
+          "memory_size_in_bytes": 0,
+          "evictions": 0,
+          "global_ordinals": {
+            "build_time_in_millis": 0
+          }
+        },
+        "completion": {
+          "size_in_bytes": 0
+        },
+        "segments": {
+          "count": 15,
+          "memory_in_bytes": 0,
+          "terms_memory_in_bytes": 0,
+          "stored_fields_memory_in_bytes": 0,
+          "term_vectors_memory_in_bytes": 0,
+          "norms_memory_in_bytes": 0,
+          "points_memory_in_bytes": 0,
+          "doc_values_memory_in_bytes": 0,
+          "index_writer_memory_in_bytes": 0,
+          "version_map_memory_in_bytes": 0,
+          "fixed_bit_set_memory_in_bytes": 88,
+          "max_unsafe_auto_id_timestamp": 1796220912685,
+          "file_sizes": {}
+        },
+        "translog": {
+          "operations": 2,
+          "size_in_bytes": 610,
+          "uncommitted_operations": 2,
+          "uncommitted_size_in_bytes": 610,
+          "earliest_last_modified_age": 10078
+        },
+        "request_cache": {
+          "memory_size_in_bytes": 0,
+          "evictions": 0,
+          "hit_count": 0,
+          "miss_count": 0
+        },
+        "recovery": {
+          "current_as_source": 0,
+          "current_as_target": 0,
+          "throttle_time_in_millis": 0
+        },
+        "bulk": {
+          "total_operations": 1,
+          "total_time_in_millis": 6,
+          "total_size_in_bytes": 40,
+          "avg_time_in_millis": 0,
+          "avg_size_in_bytes": 4
+        },
+        "mappings": {
+          "total_count": 282,
+          "total_estimated_overhead_in_bytes": 288768,
+          "total_segments": 14,
+          "total_segment_fields": 758,
+          "average_fields_per_segment": 54
+        },
+        "dense_vector": {
+          "value_count": 0
+        },
+        "sparse_vector": {
+          "value_count": 0
+        }
+      },
+      "os": {
+        "timestamp": 1796311409888,
+        "cpu": {
+          "percent": 27,
+          "load_average": {
+            "1m": 4.3408203125
+          }
+        },
+        "mem": {
+          "total_in_bytes": 17179869184,
+          "adjusted_total_in_bytes": 17179869184,
+          "free_in_bytes": 335036416,
+          "used_in_bytes": 16844832768,
+          "free_percent": 2,
+          "used_percent": 98
+        },
+        "swap": {
+          "total_in_bytes": 0,
+          "free_in_bytes": 0,
+          "used_in_bytes": 0
+        }
+      },
+      "jvm": {
+        "timestamp": 1796311409888,
+        "uptime_in_millis": 32512,
+        "mem": {
+          "heap_used_in_bytes": 223102712,
+          "heap_used_percent": 20,
+          "heap_committed_in_bytes": 1073741824,
+          "heap_max_in_bytes": 1073741824,
+          "non_heap_used_in_bytes": 221857688,
+          "non_heap_committed_in_bytes": 228458496,
+          "pools": {
+            "CodeHeap 'non-nmethods'": {
+              "used_in_bytes": 2163840,
+              "max_in_bytes": 5849088,
+              "peak_used_in_bytes": 2235392,
+              "peak_max_in_bytes": 5849088
+            },
+            "Metaspace": {
+              "used_in_bytes": 161087928,
+              "max_in_bytes": 0,
+              "peak_used_in_bytes": 161087928,
+              "peak_max_in_bytes": 0
+            },
+            "CodeHeap 'profiled nmethods'": {
+              "used_in_bytes": 16010432,
+              "max_in_bytes": 122912768,
+              "peak_used_in_bytes": 16010432,
+              "peak_max_in_bytes": 122912768
+            },
+            "Compressed Class Space": {
+              "used_in_bytes": 35879008,
+              "max_in_bytes": 1073741824,
+              "peak_used_in_bytes": 35879008,
+              "peak_max_in_bytes": 1073741824
+            },
+            "young": {
+              "used_in_bytes": 130023424,
+              "max_in_bytes": 0,
+              "peak_used_in_bytes": 624951296,
+              "peak_max_in_bytes": 0
+            },
+            "old": {
+              "used_in_bytes": 54275168,
+              "max_in_bytes": 1073741824,
+              "peak_used_in_bytes": 54275168,
+              "peak_max_in_bytes": 1073741824
+            },
+            "survivor": {
+              "used_in_bytes": 38804120,
+              "max_in_bytes": 0,
+              "peak_used_in_bytes": 54274008,
+              "peak_max_in_bytes": 0
+            },
+            "CodeHeap 'non-profiled nmethods'": {
+              "used_in_bytes": 6716480,
+              "max_in_bytes": 122912768,
+              "peak_used_in_bytes": 6716480,
+              "peak_max_in_bytes": 122912768
+            }
+          }
+        },
+        "threads": {
+          "count": 74,
+          "peak_count": 74
+        },
+        "gc": {
+          "collectors": {
+            "young": {
+              "collection_count": 10,
+              "collection_time_in_millis": 71
+            },
+            "G1 Concurrent GC": {
+              "collection_count": 8,
+              "collection_time_in_millis": 9
+            },
+            "old": {
+              "collection_count": 0,
+              "collection_time_in_millis": 0
+            }
+          }
+        },
+        "buffer_pools": {
+          "mapped": {
+            "count": 15,
+            "used_in_bytes": 178993,
+            "total_capacity_in_bytes": 178993
+          },
+          "direct": {
+            "count": 14,
+            "used_in_bytes": 8454161,
+            "total_capacity_in_bytes": 8454155
+          },
+          "mapped - 'non-volatile memory'": {
+            "count": 0,
+            "used_in_bytes": 0,
+            "total_capacity_in_bytes": 0
+          }
+        },
+        "classes": {
+          "current_loaded_count": 34477,
+          "total_loaded_count": 34477,
+          "total_unloaded_count": 0
+        }
+      },
+      "thread_pool": {
+        "analyze": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "auto_complete": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "azure_event_loop": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "ccr": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "cluster_coordination": {
+          "threads": 1,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 1,
+          "completed": 79
+        },
+        "downsample_indexing": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "esql_worker": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "fetch_shard_started": {
+          "threads": 8,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 8,
+          "completed": 15
+        },
+        "fetch_shard_store": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "flush": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "force_merge": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "generic": {
+          "threads": 9,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 9,
+          "completed": 140
+        },
+        "get": {
+          "threads": 1,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 1,
+          "completed": 1
+        },
+        "inference_utility": {
+          "threads": 1,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 1,
+          "completed": 462
+        },
+        "management": {
+          "threads": 3,
+          "queue": 0,
+          "active": 1,
+          "rejected": 0,
+          "largest": 3,
+          "completed": 39
+        },
+        "merge": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "ml_datafeed": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "ml_job_comms": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "ml_native_inference_comms": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "ml_utility": {
+          "threads": 2,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 2,
+          "completed": 39
+        },
+        "model_download": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "profiling": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "refresh": {
+          "threads": 2,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 2,
+          "completed": 109
+        },
+        "repository_azure": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "rollup_indexing": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "search": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "search_coordination": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "search_throttled": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "searchable_snapshots_cache_fetch_async": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "searchable_snapshots_cache_prewarming": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "security-crypto": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "security-token-key": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "snapshot": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "snapshot_meta": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "system_critical_read": {
+          "threads": 1,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 1,
+          "completed": 1
+        },
+        "system_critical_write": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "system_read": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "system_write": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "warmer": {
+          "threads": 2,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 2,
+          "completed": 3
+        },
+        "watcher": {
+          "threads": 0,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 0,
+          "completed": 0
+        },
+        "write": {
+          "threads": 3,
+          "queue": 0,
+          "active": 0,
+          "rejected": 0,
+          "largest": 3,
+          "completed": 3
+        }
+      },
+      "fs": {
+        "timestamp": 1796311409889,
+        "total": {
+          "total_in_bytes": 494384795648,
+          "free_in_bytes": 146400010240,
+          "available_in_bytes": 146400010240
+        },
+        "data": [
+          {
+            "path": "/var/lib/elasticsearch/data",
+            "mount": "/ (overlay)",
+            "type": "overlay",
+            "total_in_bytes": 494384795648,
+            "free_in_bytes": 146400010240,
+            "available_in_bytes": 146400010240,
+            "low_watermark_free_space_in_bytes": 74157719347,
+            "high_watermark_free_space_in_bytes": 49438479564,
+            "flood_stage_free_space_in_bytes": 24719239782
+          }
+        ]
+      }
+    }
+  }
+}

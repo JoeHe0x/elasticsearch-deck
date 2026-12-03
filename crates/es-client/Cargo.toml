@@ -13,6 +13,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 
+[features]
+# Tests that need running 7.x and 8.x clusters. Off by default; see tests/it-cluster/README.md.
+it-cluster = []
+
 [dev-dependencies]
 httpmock = "0.9"
+proptest = "1"
 tokio = { workspace = true, features = ["macros"] }

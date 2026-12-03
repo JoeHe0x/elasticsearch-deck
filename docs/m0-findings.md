@@ -449,3 +449,30 @@ Tree icons and group headings (checked on Windows at 200% scale, from screenshot
 - **Not changed.** The supersample-then-scale step is in the pinned renderer, so some softness remains by design. 100% scale, macOS, Linux and the dark theme were not looked at, and the 1.5 stroke is reasoned for 100% (1.00 px), not observed.
 
 Still not looked at: macOS and Linux rendering; the light theme beyond the editor, tree and the outline; folding and scrolling with the outline; line height (the editor's 1.5 is a constant in the kit); tabs, status bar and dialogs.
+
+## Monitoring on real 7.x / 8.x clusters (2026-12-03)
+
+Captured the four monitoring responses from fresh single-node clusters: 7.17.29 (darwin-aarch64
+tarball, security disabled, port 9201) and 8.19.25 (tarball, Basic auth, port 9200). Both had two
+test indices: `it-cluster-a` with two documents and `it-cluster-b` empty. The sanitized captures live
+in `crates/es-client/tests/fixtures/monitoring/{7x,8x}/` and are parsed by `monitoring_fixtures.rs`;
+the live check is `crates/es-client/tests/it_cluster.rs`, enabled by the `it-cluster` feature.
+
+- Every field the Monitoring page reads is present in both versions. The differences observed do not
+  affect parsing: 8.x health has `unassigned_primary_shards`; 8.x node `indices` counters have
+  `dense_vector`, `sparse_vector`, `bulk` and `mappings`; 8.x `_stats.indexing` has `write_load` and
+  `index_failed_due_to_version_conflict`; 7.x bulk responses still carry `_type`.
+- 403 with a role that could only read one index returned, for the four endpoints in order,
+  `cluster:monitor/health`, `cluster:monitor/nodes/stats`, `indices:monitor/stats` and
+  `cluster:monitor/health`. That matches the page's cluster monitor / index monitor messages.
+- Response sizes on the two-index clusters: 8.x was 419 B (health), 9.8 KB (nodes), 6.4 KB (stats),
+  1.6 KB (index health); 7.17 was 389 B, 7.2 KB, 3.9 KB and 393 B. curl wall time was 3-18 ms,
+  including first-request warm-up and the network, not parser time.
+- Synthetic payloads parsed once each: 1000 nodes (405,714 B), 5000 index stats rows (720,594 B) and
+  5000 index-health rows (385,013 B). Debug: 30.5 / 50.7 / 20.2 ms and 5.6 ms to merge; release:
+  12.8 / 14.3 / 3.9 ms and 2.3 ms. Single-machine measurements, not a benchmark.
+- The live test passed on both clusters in 0.42 s.
+
+Not verified: the Docker Compose setup (no Docker daemon was available, so both clusters were
+tarballs); multi-node clusters; Elastic Cloud Serverless and restricted managed services, which may
+hide or reshape `_nodes/stats`; a real large cluster and the UI at that size.
