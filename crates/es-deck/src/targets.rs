@@ -139,6 +139,24 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// How many trailing characters of a long name always stay visible.
+const NAME_TAIL: usize = 10;
+
+/// Splits a name into the part that may be cut with an ellipsis and the tail that is always shown.
+/// Generated names share a long prefix and differ at the end (`…-000001`, `…-000002`), so the tail
+/// is what a cut must keep. A name no longer than twice the tail stays in one piece.
+fn split_name(name: &str) -> (&str, &str) {
+    let len = name.chars().count();
+    if len <= NAME_TAIL * 2 {
+        return (name, "");
+    }
+    let at = name
+        .char_indices()
+        .nth(len - NAME_TAIL)
+        .map_or(name.len(), |(at, _)| at);
+    name.split_at(at)
+}
+
 /// One mapping field of an index or alias, as an expanded row lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldRow {
@@ -776,18 +794,31 @@ impl ListDelegate for Targets {
                         .text_color(if closed { muted } else { glyph }),
                     )
                     .child({
-                        // Names are cut at the panel's edge and the tail is what tells
-                        // `…-000001` from `…-000002`, so the whole name is one hover away.
-                        let full = SharedString::from(label.clone());
-                        let tip = full.clone();
+                        // The tail is what tells `…-000001` from `…-000002`, so a name that does
+                        // not fit loses its middle: the head is cut with an ellipsis and the
+                        // tail stays whole. The whole name is also one hover away.
+                        let tip = SharedString::from(label.clone());
+                        let (head, tail) = split_name(&label);
                         div()
                             .id(("tree-name", id as usize))
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .flex()
+                            .overflow_hidden()
                             .when(closed, |d| d.text_color(muted))
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .child(full)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(SharedString::from(head.to_string())),
+                            )
+                            .children((!tail.is_empty()).then(|| {
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .child(SharedString::from(tail.to_string()))
+                            }))
                     })
                     // Mono keeps the digits of a column of sizes the same width; the tint sets
                     // the badge apart from the name without a second text color to read.
@@ -1014,6 +1045,30 @@ mod tests {
             text: format!("GET {label}"),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_last_characters_out_of_the_cut() {
+        // Short names stay whole.
+        assert_eq!(split_name("logs"), ("logs", ""));
+        assert_eq!(
+            split_name("12345678901234567890"),
+            ("12345678901234567890", "")
+        );
+        // The three generated indices of one family differ only in the tail.
+        for (name, tail) in [
+            (".kibana-event-log-7.17.29-000001", "29-000001"),
+            (".kibana-event-log-7.17.29-000002", "29-000002"),
+        ] {
+            let (head, kept) = split_name(name);
+            assert_eq!(format!("{head}{kept}"), name);
+            assert!(kept.ends_with(tail) && kept.chars().count() == NAME_TAIL);
+        }
+        // The cut falls on a character boundary.
+        let name = "索引".repeat(12);
+        let (head, kept) = split_name(&name);
+        assert_eq!(format!("{head}{kept}"), name);
+        assert_eq!(kept.chars().count(), NAME_TAIL);
     }
 
     #[test]
