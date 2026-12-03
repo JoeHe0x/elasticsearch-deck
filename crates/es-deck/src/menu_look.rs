@@ -7,11 +7,11 @@
 //! menu sets in its own right-aligned shortcut column. Everything this module does is within
 //! those two.
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
-use gpui_kit::SharedString;
 #[cfg(target_os = "windows")]
 use gpui_kit::AssetSource as _;
+use gpui_kit::SharedString;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 
 use crate::appearance::{TEXT_DARK, TEXT_LIGHT};
 #[cfg(target_os = "windows")]
