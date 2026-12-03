@@ -4813,6 +4813,7 @@ impl Render for Console {
                     .child(
                         // The tree keeps its width: a drag on another handle never takes space from it. Panels clip their content and the editors do not wrap, so a narrower panel
                         // hides text instead of reflowing it.
+                        //
                         // The page takes what the rail leaves. Without `min_w_0`, a flex item's
                         // automatic minimum width is its content's min-content width: a wide
                         // table would push this container past the window instead of scrolling
@@ -8570,7 +8571,11 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             let console = console.read(cx);
-            let table = console.hits.as_ref().expect("a table for the hits").read(cx);
+            let table = console
+                .hits
+                .as_ref()
+                .expect("a table for the hits")
+                .read(cx);
             let horizontal = &table.horizontal_scroll_handle;
             let viewport = horizontal.bounds().size.width;
             let content = horizontal.content_size().width;
