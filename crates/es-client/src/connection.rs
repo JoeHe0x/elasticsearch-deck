@@ -147,8 +147,14 @@ pub trait Secrets {
 /// The OS credential store (Keychain, Credential Manager, Secret Service).
 pub struct Keychain;
 
+/// A failed keychain call keeps its own error kind: the secret may be typed in instead, and the
+/// UI offers that rather than a dead end.
+fn keychain_failure(e: impl std::fmt::Display) -> Error {
+    Error::Keychain(e.to_string())
+}
+
 fn entry(name: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(SERVICE, name).map_err(|e| Error::Config(format!("keychain: {e}")))
+    keyring::Entry::new(SERVICE, name).map_err(keychain_failure)
 }
 
 impl Secrets for Keychain {
@@ -156,20 +162,18 @@ impl Secrets for Keychain {
         match entry(name)?.get_password() {
             Ok(s) => Ok(Some(s)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(Error::Config(format!("keychain: {e}"))),
+            Err(e) => Err(keychain_failure(e)),
         }
     }
 
     fn set(&self, name: &str, secret: &str) -> Result<()> {
-        entry(name)?
-            .set_password(secret)
-            .map_err(|e| Error::Config(format!("keychain: {e}")))
+        entry(name)?.set_password(secret).map_err(keychain_failure)
     }
 
     fn delete(&self, name: &str) -> Result<()> {
         match entry(name)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(Error::Config(format!("keychain: {e}"))),
+            Err(e) => Err(keychain_failure(e)),
         }
     }
 }

@@ -41,6 +41,10 @@ pub enum Error {
     Response(String),
     #[error("request cancelled")]
     Cancelled,
+    /// The OS credential store refused a read or write. The session can still go ahead when the
+    /// secret is typed in, so callers may keep this apart from the other failures.
+    #[error("the system keychain could not be accessed: {0}")]
+    Keychain(String),
 }
 
 impl From<reqwest::Error> for Error {

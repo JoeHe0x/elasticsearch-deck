@@ -52,7 +52,7 @@ use gpui_kit::{
 
 use crate::appearance::{self, Pref};
 use crate::completion::{LspCompletion, LspHover};
-use crate::connect::{ConnectPanel, Connected, row_id};
+use crate::connect::{ConnectPanel, Connected, NeedsSecret, row_id};
 use crate::data_browser::DataBrowser;
 use crate::flagged_lines::FlaggedLines;
 use crate::history_list::HistoryList;
@@ -1077,6 +1077,17 @@ impl Console {
         cx.subscribe(&panel, |this, _, done: &Connected, cx| {
             this.connected(done, cx)
         })
+        .detach();
+        // A saved secret the keychain would not read brings the dialog up with the form filled,
+        // so the secret can be typed there instead of the switch ending in a toast.
+        cx.subscribe_in(
+            &panel,
+            window,
+            |this, panel, _: &NeedsSecret, window, cx| {
+                this.open_connections(None, window, cx);
+                panel.update(cx, |panel, cx| panel.focus_secret(window, cx));
+            },
+        )
         .detach();
         // The editor's draft is restored on startup, so the connection it ran against is too.
         panel.update(cx, |p, cx| p.reconnect_last(window, cx));

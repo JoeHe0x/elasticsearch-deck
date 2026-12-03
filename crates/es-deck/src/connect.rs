@@ -22,8 +22,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, div, rems,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Window, div, rems,
 };
 
 /// A cluster that answered `GET /`; the owner starts completion against it.
@@ -37,6 +38,29 @@ pub struct Connected {
 }
 
 impl EventEmitter<Connected> for ConnectPanel {}
+
+/// Emitted when a saved secret could not be read from the keychain. The owner shows the
+/// connection dialog, where typing the secret is the way past it.
+pub struct NeedsSecret;
+
+impl EventEmitter<NeedsSecret> for ConnectPanel {}
+
+/// Why an action on the form failed. A keychain failure keeps the person in the form with the
+/// secret field, since typing the secret is how to get past it; everything else is a toast.
+enum Failure {
+    Keychain(es_client::Error),
+    /// Already worded for the person.
+    Message(String),
+}
+
+impl Failure {
+    fn from_client(e: es_client::Error) -> Self {
+        match e {
+            es_client::Error::Keychain(_) => Self::Keychain(e),
+            e => Self::Message(e.to_string()),
+        }
+    }
+}
 
 /// The notification id of a connection-form failure. One per window: a later failure replaces
 /// the last toast instead of stacking another.
@@ -68,6 +92,8 @@ pub struct ConnectPanel {
     editing: Option<String>,
     /// The last success of Test or Save, shown with the actions.
     notice: Option<SharedString>,
+    /// A saved secret the keychain would not hand over, shown in the form next to the secret field.
+    secret_warning: Option<SharedString>,
     busy: bool,
     saved: Vec<Connection>,
 }
@@ -95,6 +121,7 @@ impl ConnectPanel {
             load_warning: None,
             announcement: None,
             notice: None,
+            secret_warning: None,
             editing: None,
             busy: false,
             saved,
@@ -124,7 +151,12 @@ impl ConnectPanel {
             String::new()
         };
         set(&self.timeout, &secs, window, cx);
-        (self.auth, self.insecure, self.load_warning) = (c.auth, c.insecure, None);
+        (
+            self.auth,
+            self.insecure,
+            self.load_warning,
+            self.secret_warning,
+        ) = (c.auth, c.insecure, None, None);
         self.editing = self
             .saved
             .iter()
@@ -143,7 +175,7 @@ impl ConnectPanel {
         let name = format!("{} copy", self.name(cx));
         self.name.update(cx, |s, cx| s.set_value(name, window, cx));
         self.secret.update(cx, |s, cx| s.set_value("", window, cx));
-        (self.load_warning, self.editing) = (None, None);
+        (self.load_warning, self.editing, self.secret_warning) = (None, None, None);
         cx.notify();
     }
 
@@ -221,11 +253,52 @@ impl ConnectPanel {
         cx.notify();
     }
 
+    /// Reports an action failure. A keychain failure is not a dead end: the form asks for the
+    /// secret again, with the caret in its box. When no dialog is open (a switch from the switcher
+    /// or at startup), the owner opens it in response to [`NeedsSecret`].
+    fn failed(
+        &mut self,
+        title: &'static str,
+        failure: Failure,
+        in_dialog: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Failure::Message(message) = failure {
+            // A later failure is not about the keychain, so the earlier warning no longer holds.
+            self.secret_warning = None;
+            self.report_failure(window, title, message, cx);
+            return;
+        }
+        let Failure::Keychain(e) = failure else {
+            return;
+        };
+        let message: SharedString = format!("{e}. Enter the secret here and connect again.").into();
+        self.secret_warning = Some(message.clone());
+        self.announcement = Some(format!("{title}. {message}").into());
+        if in_dialog {
+            self.focus_secret(window, cx);
+        } else {
+            cx.emit(NeedsSecret);
+        }
+        cx.notify();
+    }
+
+    /// Puts the caret in the secret box, where a keychain failure asks the person to type it.
+    pub fn focus_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.secret.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
     /// Checks that the cluster answers with the form's settings; nothing is saved or switched.
     fn test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (conn, typed) = self.read_form(cx);
         self.busy = true;
-        (self.load_warning, self.announcement, self.notice) = (None, None, None);
+        (
+            self.load_warning,
+            self.announcement,
+            self.notice,
+            self.secret_warning,
+        ) = (None, None, None, None);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             // The keychain may block on the platform service, so it stays off the UI thread.
@@ -233,7 +306,7 @@ impl ConnectPanel {
                 .background_spawn(async move { probe(&conn, &typed) })
                 .await;
             let outcome = match built {
-                Ok(client) => client.version().await.map_err(|e| e.to_string()),
+                Ok(client) => client.version().await.map_err(Failure::from_client),
                 Err(e) => Err(e),
             };
             this.update_in(cx, |this, window, cx| {
@@ -245,7 +318,7 @@ impl ConnectPanel {
                                 .into(),
                         )
                     }
-                    Err(e) => this.report_failure(window, "Could not connect", e, cx),
+                    Err(e) => this.failed("Could not connect", e, true, window, cx),
                 }
                 cx.notify();
             })
@@ -257,7 +330,12 @@ impl ConnectPanel {
     /// Writes the form to the saved list and the keychain without connecting.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (conn, typed) = self.read_form(cx);
-        (self.load_warning, self.announcement, self.notice) = (None, None, None);
+        (
+            self.load_warning,
+            self.announcement,
+            self.notice,
+            self.secret_warning,
+        ) = (None, None, None, None);
         if conn.name.is_empty() {
             self.report_failure(window, "Could not save", "A name is required.", cx);
             return;
@@ -278,7 +356,7 @@ impl ConnectPanel {
                         this.editing = Some(name);
                         this.notice = Some("Saved.".into());
                     }
-                    Err(e) => this.report_failure(window, "Could not save", e.to_string(), cx),
+                    Err(e) => this.failed("Could not save", e, true, window, cx),
                 }
                 cx.notify();
             })
@@ -299,7 +377,12 @@ impl ConnectPanel {
     ) {
         let path = self.path.clone();
         self.busy = true;
-        (self.load_warning, self.announcement, self.notice) = (None, None, None);
+        (
+            self.load_warning,
+            self.announcement,
+            self.notice,
+            self.secret_warning,
+        ) = (None, None, None, None);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             // The keychain may block on the platform service, so it stays off the UI thread.
@@ -325,7 +408,7 @@ impl ConnectPanel {
                                 saved,
                             )
                         })
-                        .map_err(|e| e.to_string())
+                        .map_err(Failure::from_client)
                 }
                 Err(e) => Err(e),
             };
@@ -341,7 +424,7 @@ impl ConnectPanel {
                             window.close_dialog(cx);
                         }
                     }
-                    Err(e) => this.report_failure(window, "Could not connect", e, cx),
+                    Err(e) => this.failed("Could not connect", e, !quiet, window, cx),
                 }
                 cx.notify();
             })
@@ -586,13 +669,15 @@ impl ConnectPanel {
             }))
     }
 
-    /// A connections file that could not be read, or the last Test/Save success, on its own line so
-    /// it never squeezes the buttons. Action failures are toasts instead.
+    /// A connections file that could not be read, a secret the keychain would not hand over, or
+    /// the last Test/Save success, on its own line so it never squeezes the buttons. Other action
+    /// failures are toasts.
     fn render_status(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let (icon, color, text) = match (&self.load_warning, &self.notice) {
-            (Some(warning), _) => (IconName::TriangleAlert, cx.theme().danger, warning),
-            (None, Some(notice)) => (IconName::CircleCheck, cx.theme().success, notice),
-            (None, None) => return None,
+        let (icon, color, text) = match (&self.secret_warning, &self.load_warning, &self.notice) {
+            (Some(warning), ..) => (IconName::KeyRound, cx.theme().danger, warning),
+            (None, Some(warning), _) => (IconName::TriangleAlert, cx.theme().danger, warning),
+            (None, None, Some(notice)) => (IconName::CircleCheck, cx.theme().success, notice),
+            (None, None, None) => return None,
         };
         Some(
             div()
@@ -672,38 +757,38 @@ fn prepare(
     path: &std::path::Path,
     conn: &Connection,
     typed: &str,
-) -> Result<(Client, Vec<Connection>), String> {
-    let show = |e: es_client::Error| e.to_string();
+) -> Result<(Client, Vec<Connection>), Failure> {
     if conn.auth != AuthKind::None && !typed.is_empty() {
-        Keychain.set(&conn.name, typed).map_err(show)?;
+        Keychain
+            .set(&conn.name, typed)
+            .map_err(Failure::from_client)?;
     }
     let secret = if conn.auth == AuthKind::None {
         None
     } else {
-        Keychain.get(&conn.name).map_err(show)?
+        Keychain.get(&conn.name).map_err(Failure::from_client)?
     };
-    let config = conn.config(secret).map_err(show)?;
-    let client = Client::new(config).map_err(show)?;
-    let mut saved = connection::load(path).map_err(show)?;
+    let config = conn.config(secret).map_err(Failure::from_client)?;
+    let client = Client::new(config).map_err(Failure::from_client)?;
+    let mut saved = connection::load(path).map_err(Failure::from_client)?;
     // The newest connection goes first: the form and the switcher default to the last one used.
     saved.retain(|c| c.name != conn.name);
     saved.insert(0, conn.clone());
-    connection::save(path, &saved).map_err(show)?;
+    connection::save(path, &saved).map_err(Failure::from_client)?;
     Ok((client, saved))
 }
 
 /// Builds a client from the form without touching the keychain or the saved list; a typed secret
 /// wins over the stored one.
-fn probe(conn: &Connection, typed: &str) -> Result<Client, String> {
-    let show = |e: es_client::Error| e.to_string();
+fn probe(conn: &Connection, typed: &str) -> Result<Client, Failure> {
     let secret = if conn.auth == AuthKind::None {
         None
     } else if !typed.is_empty() {
         Some(typed.to_string())
     } else {
-        Keychain.get(&conn.name).map_err(show)?
+        Keychain.get(&conn.name).map_err(Failure::from_client)?
     };
-    Client::new(conn.config(secret).map_err(show)?).map_err(show)
+    Client::new(conn.config(secret).map_err(Failure::from_client)?).map_err(Failure::from_client)
 }
 
 /// Stores the typed secret (if any) and writes the connection in place of `old`, the entry the form
@@ -713,24 +798,25 @@ fn persist(
     conn: &Connection,
     typed: &str,
     old: Option<&str>,
-) -> Result<Vec<Connection>, String> {
-    let show = |e: es_client::Error| e.to_string();
-    let mut saved = connection::load(path).map_err(show)?;
+) -> Result<Vec<Connection>, Failure> {
+    let mut saved = connection::load(path).map_err(Failure::from_client)?;
     let old = old.filter(|o| *o != conn.name);
     if old.is_some() && saved.iter().any(|c| c.name == conn.name) {
-        return Err(format!(
+        return Err(Failure::Message(format!(
             "A connection named \"{}\" already exists.",
             conn.name
-        ));
+        )));
     }
     if conn.auth != AuthKind::None {
         let secret = match (typed.is_empty(), old) {
             (false, _) => Some(typed.to_string()),
-            (true, Some(old)) => Keychain.get(old).map_err(show)?,
+            (true, Some(old)) => Keychain.get(old).map_err(Failure::from_client)?,
             (true, None) => None,
         };
         if let Some(secret) = secret {
-            Keychain.set(&conn.name, &secret).map_err(show)?;
+            Keychain
+                .set(&conn.name, &secret)
+                .map_err(Failure::from_client)?;
         }
     }
     let key = old.unwrap_or(&conn.name);
@@ -738,9 +824,9 @@ fn persist(
         Some(slot) => *slot = conn.clone(),
         None => saved.insert(0, conn.clone()),
     }
-    connection::save(path, &saved).map_err(show)?;
+    connection::save(path, &saved).map_err(Failure::from_client)?;
     if let Some(old) = old {
-        Keychain.delete(old).map_err(show)?;
+        Keychain.delete(old).map_err(Failure::from_client)?;
     }
     Ok(saved)
 }
@@ -857,5 +943,65 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Only a keychain failure is one the secret box can fix; a configuration error stays a message.
+    #[test]
+    fn only_a_keychain_failure_keeps_the_secret_field_open() {
+        let keychain = Failure::from_client(es_client::Error::Keychain("locked".into()));
+        assert!(matches!(keychain, Failure::Keychain(_)));
+        let message = Failure::from_client(es_client::Error::Config("no url".into()));
+        match message {
+            Failure::Message(text) => assert_eq!(text, "invalid configuration: no url"),
+            Failure::Keychain(_) => panic!("a configuration error must not ask for the secret"),
+        }
+    }
+
+    /// A keychain failure shows in the form and is announced; a plain failure leaves the form
+    /// alone. Both paths run through the same handler the actions use.
+    #[gpui_kit::test]
+    fn a_keychain_failure_asks_for_the_secret_in_the_form(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, panel) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ConnectPanel::new(PathBuf::from("unused.json"), window, cx))
+                })
+            })
+            .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.failed(
+                    "Could not connect",
+                    Failure::Keychain(es_client::Error::Keychain("locked".into())),
+                    true,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        let (warning, announcement) = cx.update(|cx| {
+            let panel = panel.read(cx);
+            (panel.secret_warning.clone(), panel.announcement.clone())
+        });
+        let warning = warning.expect("a keychain failure must show in the form");
+        assert!(warning.contains("locked"), "{warning}");
+        assert!(announcement.is_some_and(|a| a.contains("locked")));
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.failed(
+                    "Could not connect",
+                    Failure::Message("no url".into()),
+                    true,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| panel.read(cx).secret_warning.clone()), None);
     }
 }
