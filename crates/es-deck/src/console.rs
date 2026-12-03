@@ -2407,9 +2407,9 @@ impl Console {
     }
 
     /// Appends a request to the editor, puts the cursor on its first line and checks the document.
-    /// `close_dialog` also closes the dialog the request was picked from. A Data Browser in front
-    /// of the editor gives way to the console first; appending to a hidden console would look like
-    /// nothing happened.
+    /// `close_dialog` also closes the dialog the request was picked from. A Data Browser or the
+    /// Dashboard in front of the editor gives way to the console first; appending to a hidden
+    /// console would look like nothing happened.
     fn append_request(&mut self, request: String, close_dialog: bool, cx: &mut Context<Self>) {
         if self.browsers.contains_key(&self.active) {
             self.show_console(cx);
@@ -2425,6 +2425,13 @@ impl Console {
                 if close_dialog {
                     window.close_dialog(cx);
                 }
+                // History can be opened from the Dashboard; the request lands in the console's
+                // editor, so the page holding it must come back or the click is invisible.
+                let _ = this.update(cx, |this, cx| {
+                    if this.page != Page::Console {
+                        this.show_page(Page::Console, window, cx);
+                    }
+                });
                 editor.update(cx, |state, cx| {
                     let mut text = state.value().to_string();
                     if !text.is_empty() && !text.ends_with("\n\n") {
@@ -8844,6 +8851,65 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find_by_label("Theme: Follow system").is_some());
             assert_eq!(console.read(cx).page, Page::Console);
+        })
+        .unwrap();
+    }
+
+    /// Picking a request from History must show the console it lands in. The request is appended
+    /// to an editor that another page hides, so without the switch the dialog closes and the click
+    /// looks like it did nothing.
+    #[gpui_kit::test]
+    fn a_history_choice_from_the_dashboard_returns_to_the_console(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let library = cx.update(|cx| console.read(cx).library.clone());
+        let entry = Entry {
+            connection: "c1".into(),
+            method: "GET".into(),
+            path: "_cat/health".into(),
+            body: None,
+            at: 1_700_000_000,
+        };
+        cx.update(|cx| library.update(cx, |library, cx| library.record(entry.clone(), cx)));
+        cx.run_until_parked();
+        let key = format!("{}{}{}{:?}", entry.at, entry.method, entry.path, entry.body);
+        let row = ("history-row", row_id(&key));
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            console.update(cx, |this, cx| {
+                this.page = Page::Monitoring;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("rail-history", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Clear history").is_some(),
+                "History opens over the dashboard"
+            );
+            window.click(row, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.update(|cx| {
+            assert_eq!(
+                console.read(cx).page,
+                Page::Console,
+                "the request is in a hidden editor unless the console is shown"
+            );
+        });
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        assert!(
+            cx.update(|cx| editor.read(cx).value().to_string())
+                .contains("GET _cat/health"),
+            "the picked request reaches the editor"
+        );
+        cx.update_window(window, |_, window, _cx| {
+            assert!(
+                window.try_find_by_label("Clear history").is_none(),
+                "the dialog closes"
+            );
         })
         .unwrap();
     }
