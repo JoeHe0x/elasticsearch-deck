@@ -67,14 +67,19 @@ impl ClusterMeta {
             // refresh would double the load for a column the tree shows.
             let cat = get("_cat/indices?format=json&bytes=b&h=index,status,store.size").await?;
             let alias = get("_alias").await?;
-            let ok = |r: crate::Response| {
-                if r.status == 200 {
-                    r.body
-                } else {
-                    String::new()
-                }
-            };
-            let (cat, alias) = (ok(cat), ok(alias));
+            // Both reads build one picture of the cluster. A refused or failed read must not
+            // replace the previous names with an empty tree, and must not refresh the TTL: the
+            // next tick retries instead of showing an empty, "online" cluster for a minute.
+            let failed = [("_cat/indices", &cat), ("_alias", &alias)]
+                .into_iter()
+                .find(|(_, r)| r.status != 200);
+            if let Some((path, response)) = failed {
+                return Err(crate::Error::Response(format!(
+                    "{path} returned HTTP {}",
+                    response.status
+                )));
+            }
+            let (cat, alias) = (cat.body, alias.body);
             let (names, aliases) = (parse_names(&cat, &alias), parse_aliases(&alias));
             let (closed, sizes) = (parse_closed(&cat), parse_sizes(&cat));
             let bound = parse_bound_aliases(&alias);
@@ -330,6 +335,37 @@ mod tests {
         let f = meta.fields("logs");
         assert_eq!((f[0].name.as_str(), f[0].ty.as_str()), ("msg", "text"));
         assert!(!meta.lock().wanted.contains("../x?"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_name_read_keeps_the_previous_names() {
+        let server = MockServer::start_async().await;
+        names_mocks(&server);
+        let client = Client::new(Config::new(server.base_url())).unwrap();
+        let meta = ClusterMeta::default();
+        meta.refresh(&client).await.unwrap();
+        assert_eq!(meta.names(), ["logs", "logs-1"]);
+
+        let refused = MockServer::start_async().await;
+        refused.mock(|when, then| {
+            when.method(GET).path("/_cat/indices");
+            then.status(403).body("");
+        });
+        refused.mock(|when, then| {
+            when.method(GET).path("/_alias");
+            then.status(403).body("");
+        });
+        let refused_client = Client::new(Config::new(refused.base_url())).unwrap();
+        // Make the cached names stale without waiting a minute.
+        meta.lock().names_at = Some(Instant::now() - NAMES_TTL);
+        let err = meta.refresh(&refused_client).await.unwrap_err();
+        assert!(matches!(err, crate::Error::Response(_)), "{err:?}");
+        assert_eq!(
+            meta.names(),
+            ["logs", "logs-1"],
+            "a failure keeps the old names"
+        );
+        assert_eq!(meta.aliases(), ["logs"]);
     }
 
     #[tokio::test]
