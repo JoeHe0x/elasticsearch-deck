@@ -124,7 +124,7 @@ cargo install cargo-packager --locked
 cargo build --release -p es-deck                # cargo-packager does not build the binary
 cd crates/es-deck
 cargo packager --release --formats nsis         # Windows: es-deck_<version>_x64-setup.exe
-cargo packager --release --formats deb appimage # Linux
+cargo packager --release --formats deb,appimage # Linux
 ```
 
 Artifacts land in `target/release/`. Pick the format explicitly: the configured list also contains
