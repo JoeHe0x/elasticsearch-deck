@@ -109,6 +109,7 @@ cargo run -p es-deck
 | 显示补全 | `Ctrl+Space` | `Ctrl+Space` |
 | 下一个 / 上一个标签页 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | 新建 console | `Cmd+T` | `Ctrl+T` |
+| 命令面板 | `Cmd+Shift+P` | `Ctrl+Shift+P` |
 | 关闭标签页 | `Cmd+W` | `Ctrl+W` |
 
 <kbd>Enter</kbd> 接受补全，<kbd>Esc</kbd> 关闭菜单。

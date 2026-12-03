@@ -16,6 +16,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::command::{Command, CommandState};
 use gpui_kit::component::dialog::{AlertDialog, DialogFooter};
 use gpui_kit::component::input::{
     Editor, EditorState, Enter, Input, InputEditsEvent, InputEvent, InputState, ShowCompletions,
@@ -61,6 +62,7 @@ use crate::hits_table::{self, HitsTable};
 use crate::library::{Changed, Library};
 use crate::lsp_client::LspClient;
 use crate::paint::{self, Paint};
+use crate::palette;
 use crate::schema_source;
 use crate::surface::Surfaces;
 use crate::targets::{
@@ -101,7 +103,8 @@ actions!(
         NextTab,
         PreviousTab,
         NewConsole,
-        CloseTab
+        CloseTab,
+        ShowPalette
     ]
 );
 
@@ -143,6 +146,8 @@ fn request_menu(readonly: bool) -> Menu {
 /// What changes what the window shows: panels, past requests, folded blocks and which tab is up.
 fn view_menu() -> Menu {
     Menu::new("View").items([
+        MenuItem::action("Command palette…", ShowPalette),
+        MenuItem::separator(),
         MenuItem::action("Toggle tree", ToggleTree),
         MenuItem::action("History…", ShowHistory),
         MenuItem::separator(),
@@ -248,6 +253,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(NEW_CONSOLE_KEY, NewConsole, None),
         KeyBinding::new(CLOSE_TAB_KEY, CloseTab, None),
         KeyBinding::new(SETTINGS_KEY, OpenSettings, None),
+        KeyBinding::new(PALETTE_KEY, ShowPalette, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new(QUIT_KEY, Quit, None),
     ]);
@@ -259,14 +265,14 @@ const OPEN_BROWSER_KEY: &str = "cmd-down";
 const OPEN_BROWSER_KEY: &str = "ctrl-down";
 
 #[cfg(target_os = "macos")]
-const SEND_KEY: &str = "cmd-enter";
+pub(crate) const SEND_KEY: &str = "cmd-enter";
 #[cfg(not(target_os = "macos"))]
-const SEND_KEY: &str = "ctrl-enter";
+pub(crate) const SEND_KEY: &str = "ctrl-enter";
 
 #[cfg(target_os = "macos")]
-const FORMAT_KEY: &str = "cmd-shift-f";
+pub(crate) const FORMAT_KEY: &str = "cmd-shift-f";
 #[cfg(not(target_os = "macos"))]
-const FORMAT_KEY: &str = "ctrl-shift-f";
+pub(crate) const FORMAT_KEY: &str = "ctrl-shift-f";
 
 /// A chord, as in VS Code: a single key would take one from the editor's own text editing.
 #[cfg(target_os = "macos")]
@@ -286,19 +292,26 @@ const UNFOLD_KEY: &str = "cmd-k cmd-j";
 const UNFOLD_KEY: &str = "ctrl-k ctrl-j";
 
 #[cfg(target_os = "macos")]
-const NEW_CONSOLE_KEY: &str = "cmd-t";
+pub(crate) const NEW_CONSOLE_KEY: &str = "cmd-t";
 #[cfg(not(target_os = "macos"))]
-const NEW_CONSOLE_KEY: &str = "ctrl-t";
+pub(crate) const NEW_CONSOLE_KEY: &str = "ctrl-t";
 
 #[cfg(target_os = "macos")]
-const CLOSE_TAB_KEY: &str = "cmd-w";
+pub(crate) const CLOSE_TAB_KEY: &str = "cmd-w";
 #[cfg(not(target_os = "macos"))]
-const CLOSE_TAB_KEY: &str = "ctrl-w";
+pub(crate) const CLOSE_TAB_KEY: &str = "ctrl-w";
 
 #[cfg(target_os = "macos")]
-const SETTINGS_KEY: &str = "cmd-,";
+pub(crate) const SETTINGS_KEY: &str = "cmd-,";
 #[cfg(not(target_os = "macos"))]
-const SETTINGS_KEY: &str = "ctrl-,";
+pub(crate) const SETTINGS_KEY: &str = "ctrl-,";
+
+/// Not Ctrl/Cmd+K: that starts the editor's chords (documentation, fold, unfold), and a binding
+/// that is also the first stroke of a chord would wait for a second stroke before it fired.
+#[cfg(target_os = "macos")]
+const PALETTE_KEY: &str = "cmd-shift-p";
+#[cfg(not(target_os = "macos"))]
+const PALETTE_KEY: &str = "ctrl-shift-p";
 
 #[cfg(target_os = "macos")]
 const QUIT_KEY: &str = "cmd-q";
@@ -337,7 +350,7 @@ enum Run {
 
 /// One key cap per keystroke of a binding string such as `ctrl-k ctrl-i`. A stroke the keymap
 /// would not parse is shown as written rather than dropped.
-fn key_caps(keys: &'static str) -> Vec<Kbd> {
+pub(crate) fn key_caps(keys: &'static str) -> Vec<Kbd> {
     keys.split_whitespace()
         .map(|stroke| match Keystroke::parse(stroke) {
             Ok(parsed) => Kbd::new(parsed),
@@ -2316,6 +2329,94 @@ impl Console {
         });
     }
 
+    /// Opens the command palette over a snapshot of the console: what it offers is read once, so
+    /// a refresh behind the dialog cannot shift the rows under the highlight.
+    fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let connected = self.summary.is_some();
+        let (indices, aliases) = {
+            let list = self.targets.read(cx);
+            let targets = list.delegate();
+            let names = |folder, alias| {
+                targets
+                    .rows(folder)
+                    .iter()
+                    .map(|r| (r.label.clone(), alias))
+                    .collect::<Vec<_>>()
+            };
+            (names(Folder::Indices, false), names(Folder::Aliases, true))
+        };
+        let inputs = palette::Inputs {
+            connected,
+            readonly: self.readonly,
+            tabs: self.tabs.clone(),
+            active_tab: self.active.clone(),
+            targets: indices.into_iter().chain(aliases).collect(),
+            connections: self.panel.read(cx).names(),
+            connection: self.summary.as_ref().map(|s| s.name.to_string()),
+        };
+        let groups = Rc::new(palette::groups(&inputs));
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        let console = cx.entity();
+        let focus = state.clone();
+        window.open_dialog(cx, move |dialog, window, _| {
+            let (groups, console) = (groups.clone(), console.clone());
+            let picks = groups.clone();
+            dialog
+                .close_button(false)
+                .w(rems(36.).to_pixels(window.rem_size()))
+                .child(
+                    palette::command_groups(&groups)
+                        .into_iter()
+                        .fold(Command::new(&state), |command, group| command.group(group))
+                        .large()
+                        .bordered(false)
+                        .placeholder("Type a command, tab, index or connection")
+                        .max_h(rems(24.))
+                        .highlight_matches(true)
+                        .empty(|_, _, _| div().p_4().text_sm().child("Nothing matches"))
+                        .on_confirm(move |ix, window, cx| {
+                            let Some(pick) = palette::pick_at(&picks, ix).cloned() else {
+                                return;
+                            };
+                            window.close_dialog(cx);
+                            console.update(cx, |this, cx| this.run_pick(pick, window, cx));
+                        }),
+                )
+        });
+        window.defer(cx, move |window, cx| {
+            focus.update(cx, |state, cx| state.focus(window, cx))
+        });
+    }
+
+    /// Does what a confirmed palette row stands for, by calling the same methods the menu and the
+    /// keys reach.
+    fn run_pick(&mut self, pick: palette::Pick, window: &mut Window, cx: &mut Context<Self>) {
+        use palette::{Cmd, Pick};
+        match pick {
+            Pick::Command(cmd) => match cmd {
+                Cmd::Send => self.send(window, cx),
+                Cmd::Cancel => self.cancel(cx),
+                Cmd::Format => self.format(window, cx),
+                Cmd::NewConsole => self.new_console(cx),
+                Cmd::CloseTab => self.close_active_tab(cx),
+                Cmd::History => self.show_history(window, cx),
+                Cmd::ToggleTree => {
+                    self.sidebar_open = !self.sidebar_open;
+                    cx.notify();
+                }
+                Cmd::ToggleReadonly => self.toggle_readonly(cx),
+                Cmd::Settings => self.show_settings(window, cx),
+                Cmd::Shortcuts => self.show_help(window, cx),
+            },
+            Pick::Tab(ix) => self.select_tab(ix, cx),
+            Pick::Target(name) => self.open_browser(name, cx),
+            Pick::Connection(name) => {
+                let panel = self.panel.clone();
+                panel.update(cx, |p, cx| p.switch_to(&name, window, cx));
+            }
+        }
+    }
+
     /// Folds or unfolds every block of the editor that has focus: the response when it does,
     /// otherwise the request editor, which is where the menu bar's commands land too.
     fn fold_editor(&mut self, fold: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2358,6 +2459,7 @@ impl Console {
                     .child(line(SEND_KEY, "Send the request at the cursor"))
                     .child(line(FORMAT_KEY, "Re-indent the request body"))
                     .child(line(NEW_CONSOLE_KEY, "Open a new console in a tab"))
+                    .child(line(PALETTE_KEY, "Open the command palette"))
                     .child(line(
                         HOVER_KEY,
                         "Show documentation for the word at the cursor",
@@ -3941,6 +4043,9 @@ impl Render for Console {
             .on_action(cx.listener(|this, _: &ToggleReadonly, _, cx| this.toggle_readonly(cx)))
             .on_action(
                 cx.listener(|this, _: &ShowHistory, window, cx| this.show_history(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowPalette, window, cx| this.show_palette(window, cx)),
             )
             .on_action(
                 cx.listener(|this, _: &ShowShortcuts, window, cx| this.show_help(window, cx)),
@@ -6675,6 +6780,80 @@ mod tests {
         }
     }
 
+    /// The palette opens from its key, lists the commands by their names, narrows as the query is
+    /// typed, and runs the confirmed one through the console, closing itself first.
+    #[gpui_kit::test]
+    fn the_palette_filters_and_runs_a_command(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update(bind_keys);
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            // Dispatch starts at the focused node; without one the chord has nowhere to go.
+            editor.update(cx, |state, cx| state.focus(window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(window, PALETTE_KEY);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Turn readonly on").is_some(),
+                "the palette lists the commands"
+            );
+        })
+        .unwrap();
+        cx.update(|cx| assert!(!console.read(cx).readonly));
+        // Typed text goes to the palette's search field, and the first match is highlighted.
+        cx.simulate_keystrokes(window, "r e a d o n l y enter");
+        cx.run_until_parked();
+        cx.update(|cx| assert!(console.read(cx).readonly, "the confirmed command ran"));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Turn readonly off").is_none(),
+                "the palette closed on confirm"
+            );
+        })
+        .unwrap();
+    }
+
+    /// A disabled row is listed but picks nothing. `Toggle tree` needs a connection, so with none
+    /// it stays inert: had it run, the tree would have closed.
+    #[gpui_kit::test]
+    fn the_palette_does_not_run_a_disabled_command(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        // The window starts connected; drop the connection, which also removes the editor, so
+        // the palette is opened by the console's own method rather than through a focused node.
+        cx.update(|cx| {
+            console.update(cx, |this, _| {
+                (this.summary, this.http, this.online) = (None, None, false);
+            })
+        });
+        let open_before = cx.update(|cx| console.read(cx).sidebar_open);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            console.update(cx, |this, cx| this.show_palette(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window, "t o g g l e space t r e e");
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Toggle tree").is_some(),
+                "the row is listed even though it cannot run"
+            );
+        })
+        .unwrap();
+        cx.simulate_keystrokes(window, "enter");
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(console.read(cx).sidebar_open, open_before));
+    }
+
     /// Settings opens from its command, reads the console's current choice, and writes the next
     /// one through the console, which is where every appearance change goes.
     #[gpui_kit::test]
@@ -6755,6 +6934,7 @@ mod tests {
                 "Readonly",
             ],
             &[
+                "Command palette…",
                 "Toggle tree",
                 "History…",
                 "Fold all",

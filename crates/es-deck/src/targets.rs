@@ -414,6 +414,11 @@ impl Targets {
         true
     }
 
+    /// Every row of a folder as last set, before the filter box narrows what the tree shows.
+    pub fn rows(&self, folder: Folder) -> &[Row] {
+        &self.all[folder.slot()]
+    }
+
     /// Gives the console rows a right-click menu and the index rows their expand control.
     pub fn set_menu(&mut self, menu: ConsoleMenu) {
         self.menu = Some(menu);

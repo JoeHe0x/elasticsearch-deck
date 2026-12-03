@@ -142,6 +142,7 @@ resolvable, otherwise linuxdeploy fails with `Could not find dependency`.
 | Show completions | `Ctrl+Space` | `Ctrl+Space` |
 | Next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | New console | `Cmd+T` | `Ctrl+T` |
+| Command palette | `Cmd+Shift+P` | `Ctrl+Shift+P` |
 | Close tab | `Cmd+W` | `Ctrl+W` |
 
 <kbd>Enter</kbd> accepts a completion and <kbd>Esc</kbd> dismisses the menu.

@@ -82,7 +82,15 @@ Windows/Linux: [菜单栏] [DB] dev-cluster ▸ [Table2] logs-2026.11 ▸ …   
 - 命令:发送当前请求、取消、格式化、历史、设置、主题、显示/隐藏树、断开连接、复制当前请求。
 - 最近历史:按文本搜索后插入编辑器(可选,受 H1 范围)。
 
+**调研结论(2026-12-03,对着 `gpui-component 0.12.0` 源码核过)**:按「仓库已有 → Kit 自带 → 第三方 → 手写」的顺序,Kit 自带的 `Command` 在第二级就够用,不手写、不引入新依赖(Apache-2.0,与 Kit 同一依赖)。核对到的事实:
+- 条目 `CommandItem` 有 `label`、`icon`、`keywords`、`checked`、`disabled`、`child`;分组用 `CommandGroup`;`on_confirm(IndexPath)` 的 `section` 是组的位置、`row` 是组内位置,过滤不改变这些坐标。
+- 条目绑 `Action` 时,确认会 `window.dispatch_action`。但面板放在 `open_dialog` 里,对话框由窗口的 `Root` 绘制、不在 `Console` 的元素树内,所以分发的 Action 到不了 `Console` 的处理器。因此**不绑 Action,按坐标路由**(`palette::pick_at`),直接调 `Console` 的方法。
+- 自定义 `child` 的行每次渲染都会重新测量;所以只有命令行(十行左右,要显示键帽)用它,Tab、索引、连接行保持纯文本,让几千个索引的集群仍能用 Kit 缓存的行高(未对大集群实测)。
+- 快捷键:文档原写 `Ctrl/Cmd+K`,但它是编辑器已有和弦(`Ctrl+K Ctrl+I` 文档、`Ctrl+K Ctrl+0/J` 折叠)的第一击,单独绑定会等第二击才触发,所以改用 `Ctrl/Cmd+Shift+P`(VS Code 习惯)。
+
 0.12.0 自带 `gpui_component::command::{Command, CommandState, CommandGroup, CommandItem}`,条目可以绑 `Action` 并自动显示键位提示;`on_confirm(IndexPath)` 能拿到条目坐标,按坐标路由即可。宿主放进现有 `window.open_dialog` 或一个自绘 `occlude` 覆盖层;`Command` 的 `on_cancel` 文档写明应由宿主 Dialog 负责关闭。入口:标题栏中央或工具栏按钮 + `Cmd/Ctrl+K`,菜单里也加一项。
+
+**实现状态**(`palette.rs`,`Console::show_palette` / `run_pick`):已做 `Ctrl/Cmd+Shift+P` 和 View › Command palette…,面板是一个 `open_dialog` 里的 `Command`,打开时对控制台取一次快照,分四组:Commands(发送、取消、格式化、新建 console、关闭 Tab、History、切换树、只读开关——按当前状态写成 `Turn readonly on/off`、Settings、快捷键;需要连接的在无连接时置灰,最后一个 Tab 不能关)、Tabs(当前的带勾)、Indices and aliases(回车开 Data Browser)、Connections(当前的带勾,回车切换)。空的组不显示。无头测试覆盖了按键打开、输入过滤、回车执行并关闭、置灰项不执行,以及分组、坐标映射的表驱动断言。**还没做**:`Cmd+Enter` 在 REST Console 打开索引(`Command` 的确认只给坐标,不区分 `secondary`,要自己处理)、已保存 console 条目、最近历史条目、标题栏上的入口按钮;焦点在关闭后是否回到编辑器、面板在真实窗口里的观感都未验证。置灰项上按回车会让面板关闭(没有命令执行),是 Kit 在没有可选行时的行为,没有追究具体是哪一层关的。
 
 ### 2.2 状态栏
 

@@ -15,6 +15,7 @@ mod hits_table;
 mod library;
 mod lsp_client;
 mod paint;
+mod palette;
 mod schema_source;
 mod settings;
 mod surface;
