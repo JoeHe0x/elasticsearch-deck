@@ -44,7 +44,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _,
+    Action, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, Focusable as _,
     FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, Keystroke,
     Menu, MenuItem, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Task,
@@ -2687,6 +2687,11 @@ fn request_crumb(
         .test_support()
 }
 
+/// A hairline between two groups of title-bar controls.
+fn bar_divider(color: Hsla) -> Div {
+    div().flex_none().w_px().h_4().bg(color)
+}
+
 /// Title-bar controls must not start a window drag, which would swallow their click.
 fn no_drag(_: &MouseDownEvent, window: &mut Window, cx: &mut App) {
     window.prevent_default();
@@ -2702,11 +2707,7 @@ fn install(state: &mut EditorState, client: &Arc<LspClient>) {
 
 impl Console {
     fn render_titlebar(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let version = self
-            .summary
-            .as_ref()
-            .map_or(SharedString::default(), |s| s.version.clone());
+        let border = cx.theme().border;
         // The title bar is window chrome, not an island: it uses the same ground as the gutters
         // so the top edge and the panels below read as one window.
         TitleBar::new()
@@ -2718,18 +2719,13 @@ impl Console {
                 // AppMenuBar is `size_full`; flex_none keeps it at its content width so it
                 // does not take the row and push the crumbs against the toolbar.
                 this.child(div().flex_none().child(self.menu_bar.clone()))
+                    // Without a break the connection's status dot reads as a badge on the last
+                    // menu: the menus are commands, the crumbs say where the window is.
+                    .child(bar_divider(border).mx_2())
             })
             .child(self.render_crumbs(cx))
             .child(div().flex_1())
             .child(self.render_toolbar(cx))
-            .child(
-                div()
-                    .pl_2()
-                    .pr_3()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(version),
-            )
     }
 
     /// Where the window is: the connection, then the active tab's target or request — or, while
@@ -2783,36 +2779,21 @@ impl Console {
                 ));
             }
         } else if let Some(context) = context {
-            row = row.child(separator());
             row = match context {
-                TitleContext::Browser(target) => {
-                    row.child(self.render_target_crumb(target, cx).into_any_element())
-                }
-                // A REST console is two steps: the console the request lives in, then the
-                // request under the caret. Naming only the request would drop the level that
-                // says which console the window shows.
-                TitleContext::Request(line) => {
-                    let console = self.active.clone();
-                    row.child(context_crumb(
-                        "crumb-console",
-                        IconName::SquareTerminal,
-                        console.into(),
-                        muted,
-                    ))
+                TitleContext::Browser(target) => row
                     .child(separator())
-                    .child(request_crumb(
-                        "crumb-request",
-                        line.into(),
-                        dark,
-                        muted,
-                    ))
-                }
-                TitleContext::Console(name) => row.child(context_crumb(
-                    "crumb-console",
-                    IconName::SquareTerminal,
-                    name.into(),
+                    .child(self.render_target_crumb(target, cx).into_any_element()),
+                // A REST console names the request under the caret. Its own name is on the active
+                // tab right below, so a second copy up here would only repeat it.
+                TitleContext::Request(line) => row.child(separator()).child(request_crumb(
+                    "crumb-request",
+                    line.into(),
+                    dark,
                     muted,
                 )),
+                // No request under the caret: the active tab already names the console, so the
+                // path ends at the connection and the separator is not drawn.
+                TitleContext::Console(_) => row,
             };
         }
         row
@@ -2938,11 +2919,17 @@ impl Console {
         // Without a connection there is no editor or tree for these commands to act on; leave
         // the connection switcher as the only live control.
         let connected = self.http.is_some();
+        let border = cx.theme().border;
+        // Groups: window layout, running, the console's own text, then the safety switch. The
+        // gaps inside a group are tight; a hairline marks where one group ends.
+        let divider = move || bar_divider(border).mx_1();
         div()
             .flex()
             .items_center()
             .gap_0p5()
             .ml_2()
+            // Clear of the window controls on the right.
+            .mr_2()
             .on_mouse_down(MouseButton::Left, no_drag)
             // The tree toggle leads the row: it sits at the edge of the window, next to the panel
             // it controls, where it reads as window layout rather than one of the request commands.
@@ -2960,6 +2947,7 @@ impl Console {
                         cx.notify();
                     })),
             )
+            .child(divider())
             .child(
                 Button::new("send")
                     .small()
@@ -2979,6 +2967,7 @@ impl Console {
                     .tooltip("Cancel the request in flight")
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
             )
+            .child(divider())
             .child(
                 Button::new("save-console")
                     .ghost()
@@ -3006,6 +2995,7 @@ impl Console {
                     .tooltip("History")
                     .on_click(cx.listener(|this, _, window, cx| this.show_history(window, cx))),
             )
+            .child(divider())
             .child({
                 // One of the icon commands: the lock changes shape with the mode and is pressed
                 // while the mode is on, and the status bar repeats the state next to the response.
@@ -3158,6 +3148,17 @@ impl Console {
         }
         if let Some(problems) = problems.filter(|_| self.http.is_some()) {
             bar = bar.right(problems);
+        }
+        // The cluster's version is a fact about the connection, not a command, so it sits with
+        // the other status text instead of in the title bar's toolbar.
+        if let Some(summary) = self.summary.as_ref().filter(|s| !s.version.is_empty()) {
+            bar = bar.right(
+                div()
+                    .id("cluster-version")
+                    .flex_none()
+                    .text_color(muted)
+                    .child(summary.version.clone()),
+            );
         }
         bar
     }
@@ -5460,10 +5461,10 @@ mod tests {
         });
     }
 
-    /// A REST console path is two levels: the console's name, then the request under the caret.
-    /// Naming only the request would leave out which console the window shows.
+    /// The title bar names the request under the caret and not the console: the active tab right
+    /// below already carries the console's name.
     #[gpui_kit::test]
-    fn the_title_bar_names_the_console_before_the_request(cx: &mut TestAppContext) {
+    fn the_title_bar_names_the_request_and_leaves_the_console_to_the_tab(cx: &mut TestAppContext) {
         let (window, console) = console_window(cx);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         cx.update(|cx| {
@@ -5488,7 +5489,6 @@ mod tests {
         cx.update_window(window, |_, window, cx| window.render_frame(cx))
             .unwrap();
         cx.update_window(window, |_, window, _| {
-            assert_eq!(window.find("crumb-console").label(), Some("ops"));
             assert_eq!(
                 window.find("crumb-request").label(),
                 Some("GET _cluster/health")
