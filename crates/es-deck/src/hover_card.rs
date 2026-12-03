@@ -18,6 +18,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::EditorState;
+use gpui_kit::component::link::Link;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, ThemeStyled as _};
@@ -76,6 +77,15 @@ fn link_of(markdown: &str) -> Option<String> {
     let at = markdown.rfind("[Open documentation](")? + "[Open documentation](".len();
     let url = markdown[at..].split(')').next()?;
     (!url.is_empty()).then(|| url.to_string())
+}
+
+/// The summary without the closing `Open documentation` line. The card shows that link in its
+/// footer, at the bottom right, rather than as the last paragraph of the text.
+fn without_link(markdown: &str) -> SharedString {
+    let Some(at) = markdown.rfind("[Open documentation](") else {
+        return markdown.into();
+    };
+    markdown[..at].trim_end().into()
 }
 
 impl HoverCard {
@@ -324,7 +334,7 @@ fn prepare(
     };
     let (text, mode) = match &open.page {
         Page::Loaded(page) => (page.clone(), 1),
-        _ => (open.markdown.clone(), 0),
+        _ => (without_link(&open.markdown), 0),
     };
     let mut element = deferred(
         div()
@@ -396,8 +406,9 @@ fn paint(prepared: Prepared, card: Entity<HoverCard>, window: &mut Window, cx: &
     });
 }
 
-/// The line under a summary that leads to the whole page: the button, or how the fetch is going.
-/// Nothing once the page is shown, or when the docs site has no page for this token.
+/// The line under a summary that leads to the whole page: the button, or how the fetch is going,
+/// and the reference page in the bottom right. Nothing once the page is shown, or when the docs
+/// site has no page for this token.
 fn footer(open: &Open, card: &Entity<HoverCard>, cx: &App) -> Option<AnyElement> {
     open.link.as_deref().and_then(docs_page::page_path)?;
     let muted = cx.theme().muted_foreground;
@@ -419,20 +430,32 @@ fn footer(open: &Open, card: &Entity<HoverCard>, cx: &App) -> Option<AnyElement>
             .test_support()
             .flex()
             .items_center()
+            .justify_between()
             .gap_2()
             .px_2()
             .pb_2()
             .text_xs()
             .text_color(muted)
-            .children(button.map(|label| {
-                Button::new("hover-card-expand")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::BookOpen)
-                    .label(label)
-                    .on_click(expand)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(button.map(|label| {
+                        Button::new("hover-card-expand")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::BookOpen)
+                            .label(label)
+                            .on_click(expand)
+                    }))
+                    .children(note),
+            )
+            .children(open.link.as_deref().map(|link| {
+                Link::new("hover-card-reference")
+                    .href(link)
+                    .child("Open documentation")
             }))
-            .children(note)
             .into_any_element(),
     )
 }
@@ -571,6 +594,17 @@ mod tests {
             8.0,
         );
         assert_eq!(y, 800.0 - 8.0 - 200.0);
+    }
+
+    #[test]
+    fn the_closing_link_leaves_the_summary_for_the_footer() {
+        let summary = "**match**\n\nMatches.\n\n[Open documentation](https://docs/x)";
+        assert_eq!(link_of(summary).as_deref(), Some("https://docs/x"));
+        assert_eq!(without_link(summary), "**match**\n\nMatches.");
+        assert_eq!(
+            without_link("**match**\n\nMatches."),
+            "**match**\n\nMatches."
+        );
     }
 
     #[test]
