@@ -226,15 +226,16 @@ fn item(c: Candidate, text: &str, cursor: usize, order: usize, snippet: bool) ->
         Some(Edit {
             range,
             text: mut new_text,
-            inside,
+            closing,
         }) => {
             let mut format = None;
-            if inside && snippet {
-                // The caret belongs between the braces the edit opens. `body_edit` only marks a
+            if let Some(close) = closing.filter(|_| snippet) {
+                // The caret belongs between the brackets the edit opens. `body_edit` only marks a
                 // container it wrote itself, so the trailing character is that container's close.
                 let mut expanded = escape_snippet(&new_text);
-                expanded.truncate(expanded.len() - 1);
-                expanded.push_str("$0}");
+                expanded.truncate(expanded.len() - close.len_utf8());
+                expanded.push_str("$0");
+                expanded.push(close);
                 new_text = expanded;
                 format = Some(InsertTextFormat::SNIPPET);
             }
@@ -303,12 +304,12 @@ fn documentation(c: &Candidate) -> Option<Documentation> {
     })
 }
 
-/// What a completion inserts: the replaced byte range, the text, and whether the caret belongs
-/// inside a container the edit introduced (so a snippet-aware client can put `$0` there).
+/// What a completion inserts: the replaced byte range, the text, and the closing character of a
+/// container the edit introduced (so a snippet-aware client can put `$0` before it).
 struct Edit {
     range: std::ops::Range<usize>,
     text: String,
-    inside: bool,
+    closing: Option<char>,
 }
 
 /// The exact edit for a JSON key or value: it swallows what the user already typed, quotes included,
@@ -328,7 +329,7 @@ fn body_edit(c: &Candidate, text: &str, cursor: usize) -> Option<Edit> {
         return Some(Edit {
             range: start..cursor,
             text: c.label.clone(),
-            inside: false,
+            closing: None,
         });
     }
     let before = &text[..cursor];
@@ -369,7 +370,7 @@ fn body_edit(c: &Candidate, text: &str, cursor: usize) -> Option<Edit> {
     // A key is followed by its value, unless one is already there or this is a value position.
     let is_value = text[..start].trim_end().ends_with(':');
     let has_colon = text[end..].trim_start().starts_with(':');
-    let mut inside = false;
+    let mut closing = None;
     if matches!(c.kind, Kind::Key | Kind::Field) && !is_value && !has_colon {
         new_text.push_str(": ");
         // A key whose value is an object or an array gets its container in one step. Fields are
@@ -378,11 +379,11 @@ fn body_edit(c: &Candidate, text: &str, cursor: usize) -> Option<Edit> {
             match c.shape {
                 Some(Shape::Object) => {
                     new_text.push_str("{}");
-                    inside = true;
+                    closing = Some('}');
                 }
                 Some(Shape::Array) => {
                     new_text.push_str("[]");
-                    inside = true;
+                    closing = Some(']');
                 }
                 None => {}
             }
@@ -391,7 +392,7 @@ fn body_edit(c: &Candidate, text: &str, cursor: usize) -> Option<Edit> {
     Some(Edit {
         range: start..end,
         text: new_text,
-        inside,
+        closing,
     })
 }
 
@@ -587,6 +588,19 @@ mod tests {
         };
         assert_eq!(new_text(true), "\"bool\": {$0}");
         assert_eq!(new_text(false), "\"bool\": {}");
+
+        // An array container closes with `]`, not `}`.
+        let array = Candidate {
+            label: "fields".into(),
+            shape: Some(Shape::Array),
+            ..object.clone()
+        };
+        let array_text = |snippet| match item(array.clone(), "{\"fi\"}", 4, 0, snippet).text_edit {
+            Some(CompletionTextEdit::Edit(edit)) => edit.new_text,
+            other => panic!("expected a plain edit, got {other:?}"),
+        };
+        assert_eq!(array_text(true), "\"fields\": [$0]");
+        assert_eq!(array_text(false), "\"fields\": []");
 
         // Metacharacters in a snippet's literal text are escaped, so they stay literal.
         let dollar = Candidate {
