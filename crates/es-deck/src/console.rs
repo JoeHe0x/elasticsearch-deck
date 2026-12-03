@@ -100,6 +100,7 @@ actions!(
         Quit,
         NextTab,
         PreviousTab,
+        NewConsole,
         CloseTab
     ]
 );
@@ -114,7 +115,10 @@ const APP_NAME: &str = "elasticsearch-deck";
 /// `desktop` adds the items the macOS application menu holds instead: Settings in File and About in
 /// Help, for the platforms where the window draws the only menu bar.
 fn file_menu(desktop: bool) -> Menu {
-    let mut items = vec![MenuItem::action("Close tab", CloseTab)];
+    let mut items = vec![
+        MenuItem::action("New console", NewConsole),
+        MenuItem::action("Close tab", CloseTab),
+    ];
     if desktop {
         items.push(MenuItem::separator());
         items.push(MenuItem::action("Settings…", OpenSettings));
@@ -241,6 +245,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(SEND_KEY, OpenInRestConsole, Some("List")),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new(NEW_CONSOLE_KEY, NewConsole, None),
         KeyBinding::new(CLOSE_TAB_KEY, CloseTab, None),
         KeyBinding::new(SETTINGS_KEY, OpenSettings, None),
         #[cfg(target_os = "macos")]
@@ -279,6 +284,11 @@ const FOLD_KEY: &str = "ctrl-k ctrl-0";
 const UNFOLD_KEY: &str = "cmd-k cmd-j";
 #[cfg(not(target_os = "macos"))]
 const UNFOLD_KEY: &str = "ctrl-k ctrl-j";
+
+#[cfg(target_os = "macos")]
+const NEW_CONSOLE_KEY: &str = "cmd-t";
+#[cfg(not(target_os = "macos"))]
+const NEW_CONSOLE_KEY: &str = "ctrl-t";
 
 #[cfg(target_os = "macos")]
 const CLOSE_TAB_KEY: &str = "cmd-w";
@@ -1589,6 +1599,21 @@ impl Console {
         self.open_console(name, text, cx);
     }
 
+    /// Opens an empty console in a new tab. It is saved under its name once it holds a request: an
+    /// empty console is never stored, so closing it unused leaves nothing behind.
+    fn new_console(&mut self, cx: &mut Context<Self>) {
+        // Consoles belong to a connection; without one there is nowhere to store the new one.
+        if self.summary.is_none() {
+            return;
+        }
+        let conn = self.connection_name();
+        let library = self.library.read(cx);
+        let name = next_console_name(|name| {
+            self.tabs.iter().any(|t| t == name) || library.console(&conn, name).is_some()
+        });
+        self.open_console(name, String::new(), cx);
+    }
+
     /// Closes the tab at `ix`; the last one stays. The console itself stays saved in the tree.
     fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if self.tabs.len() < 2 || ix >= self.tabs.len() {
@@ -1746,7 +1771,7 @@ impl Console {
         let console = cx.entity();
         let theme = cx.theme();
         let (muted, foreground, radius) = (theme.muted_foreground, theme.foreground, theme.radius);
-        div()
+        let strip = div()
             .flex()
             .items_center()
             .gap_1()
@@ -1859,7 +1884,25 @@ impl Console {
                         ))
                 })
                 .into_any_element()
-            }))
+            }));
+        // The new-console button stays outside the scrolling strip, so it is still there when the
+        // tabs outgrow the width. Without a connection there is no console to store a new one in.
+        let new_console = Button::new("new-console")
+            .ghost()
+            .small()
+            .icon(IconName::Plus)
+            .disabled(self.summary.is_none())
+            .tooltip(format!("New console ({NEW_CONSOLE_SHORTCUT})"))
+            .accessibility_label("New console")
+            .on_click(cx.listener(|this, _, _, cx| this.new_console(cx)));
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            // The strip takes its content width and only shrinks when the tabs run out of room,
+            // so the button follows the last tab instead of sitting at the card's far edge.
+            .child(strip.min_w_0())
+            .child(div().flex_none().child(new_console))
     }
 
     fn save_active(&mut self, cx: &mut Context<Self>) {
@@ -2288,6 +2331,7 @@ impl Console {
                     .gap_1()
                     .child(line(SEND_KEY, "Send the request at the cursor"))
                     .child(line(FORMAT_KEY, "Re-indent the request body"))
+                    .child(line(NEW_CONSOLE_KEY, "Open a new console in a tab"))
                     .child(line(
                         HOVER_KEY,
                         "Show documentation for the word at the cursor",
@@ -2561,6 +2605,14 @@ fn title_context(active: &str, request_line: &str) -> Option<TitleContext> {
     } else {
         TitleContext::Request(request_line.to_owned())
     })
+}
+
+/// The first `Console N` that no tab or saved console uses.
+fn next_console_name(taken: impl Fn(&str) -> bool) -> String {
+    (1..)
+        .map(|n| format!("Console {n}"))
+        .find(|name| !taken(name))
+        .unwrap_or_default()
 }
 
 /// The first line of `block`, which is the request line a run would send.
@@ -3635,6 +3687,11 @@ const FORMAT_SHORTCUT: &str = "Cmd+Shift+F";
 const FORMAT_SHORTCUT: &str = "Ctrl+Shift+F";
 
 #[cfg(target_os = "macos")]
+const NEW_CONSOLE_SHORTCUT: &str = "Cmd+T";
+#[cfg(not(target_os = "macos"))]
+const NEW_CONSOLE_SHORTCUT: &str = "Ctrl+T";
+
+#[cfg(target_os = "macos")]
 const SEND_SHORTCUT: &str = "Cmd+Enter";
 #[cfg(not(target_os = "macos"))]
 const SEND_SHORTCUT: &str = "Ctrl+Enter";
@@ -3818,6 +3875,7 @@ impl Render for Console {
             .on_action(cx.listener(|this, _: &CancelRequest, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| this.cycle_tab(1, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.cycle_tab(-1, cx)))
+            .on_action(cx.listener(|this, _: &NewConsole, _, cx| this.new_console(cx)))
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.close_active_tab(cx)))
             .on_action(cx.listener(|this, _: &ToggleTree, _, cx| {
                 this.sidebar_open = !this.sidebar_open;
@@ -5680,6 +5738,42 @@ mod tests {
         (window, console)
     }
 
+    /// The `+` after the tabs opens an empty console of its own, named so that no tab or saved
+    /// console already has the name.
+    #[gpui_kit::test]
+    fn the_new_console_button_opens_an_empty_tab_with_a_free_name(cx: &mut TestAppContext) {
+        let (window, console) = three_tabs(cx, "Default");
+        for expected in ["Console 1", "Console 2"] {
+            cx.update_window(window, |_, window, cx| window.click("new-console", cx))
+                .unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.update(|cx| {
+                let console = console.read(cx);
+                assert_eq!(console.active, expected);
+                assert_eq!(console.tabs.last().map(String::as_str), Some(expected));
+            });
+        }
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        assert_eq!(cx.update(|cx| editor.read(cx).value().to_string()), "");
+    }
+
+    #[test]
+    fn a_new_console_never_reuses_a_name() {
+        let taken = ["Console 1", "Console 3"];
+        assert_eq!(next_console_name(|name| taken.contains(&name)), "Console 2");
+        assert_eq!(next_console_name(|_| false), "Console 1");
+    }
+
+    /// Without a connection there is no console to store a new one in.
+    #[gpui_kit::test]
+    fn the_new_console_command_needs_a_connection(cx: &mut TestAppContext) {
+        let (_window, console) = console_window(cx);
+        cx.update(|cx| console.update(cx, |this, cx| this.new_console(cx)));
+        cx.update(|cx| assert_eq!(console.read(cx).tabs, vec!["Default".to_string()]));
+    }
+
     /// Opens the context menu of the tab called `name`.
     fn open_tab_menu(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, name: &str) {
         cx.update_window(window, |_, window, cx| {
@@ -5895,6 +5989,7 @@ mod tests {
             HOVER_KEY,
             FOLD_KEY,
             UNFOLD_KEY,
+            NEW_CONSOLE_KEY,
             CLOSE_TAB_KEY,
         ];
         for keys in keys {
@@ -6475,7 +6570,7 @@ mod tests {
 
         let by_menu: Vec<Vec<String>> = menus.iter().map(menu_actions).collect();
         let expected: [&[&str]; 4] = [
-            &["Close tab", "Settings…"],
+            &["New console", "Close tab", "Settings…"],
             &[
                 "Send",
                 "Cancel",
