@@ -46,12 +46,19 @@ impl Library {
         std::fs::read_to_string(&self.draft_path).unwrap_or_default()
     }
 
-    /// Writes the editor text off the UI thread so the next run can restore it.
+    /// Writes the editor text off the UI thread so the next run can restore it. A draft that may
+    /// hold credentials is never written; an older draft is removed instead, so a later start does
+    /// not restore text the user has moved on from.
     pub fn save_draft(&self, text: String, cx: &mut Context<Self>) {
         let path = self.draft_path.clone();
+        let keep = !saved::sensitive(&text);
         // A failed write only loses this session's draft.
         cx.background_spawn(async move {
-            let _ = std::fs::write(path, text);
+            if keep {
+                let _ = std::fs::write(path, text);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
         })
         .detach();
     }
@@ -259,5 +266,36 @@ mod tests {
         // The stale row of another connection matches nothing.
         library.update(cx, |l, cx| l.remove_history("b", &keep, cx));
         library.read_with(cx, |l, _| assert_eq!(&l.history("a")[0], &keep));
+    }
+
+    /// The draft is the one editor text written outside the credential gate; it must follow the
+    /// same rule as saved consoles and history.
+    #[gpui_kit::test]
+    fn a_draft_that_may_hold_credentials_is_never_written(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("esdeck-draft-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let draft_path = dir.join("draft.txt");
+        let _ = std::fs::remove_file(&draft_path);
+        let library = cx.new(|_| Library {
+            saved: Vec::new(),
+            saved_path: dir.join("saved.json"),
+            history: Vec::new(),
+            history_path: dir.join("history.json"),
+            draft_path: draft_path.clone(),
+        });
+        library.update(cx, |l, cx| {
+            l.save_draft("POST _security/user/u\n{\"password\": \"x\"}".into(), cx)
+        });
+        cx.run_until_parked();
+        assert!(!draft_path.exists(), "credentials never reach the draft");
+
+        library.update(cx, |l, cx| l.save_draft("GET _search".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&draft_path).unwrap(), "GET _search");
+
+        // Moving to a credential-bearing edit removes the draft it would otherwise restore.
+        library.update(cx, |l, cx| l.save_draft("PUT _security/role/r".into(), cx));
+        cx.run_until_parked();
+        assert!(!draft_path.exists(), "the older draft is not kept either");
     }
 }
