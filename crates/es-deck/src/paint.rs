@@ -7,7 +7,7 @@ use std::ops::Range;
 use es_dsl_core::{Token, json_tokens, tokens};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{EditorState, TextDecoration, TextDecorationCollection};
-use gpui_kit::{App, Entity, FontWeight, HighlightStyle, Hsla, IntoElement, rgb};
+use gpui_kit::{AnyElement, App, Entity, FontWeight, HighlightStyle, Hsla, IntoElement, rgb};
 
 use crate::active_frame::{self, Lines};
 
@@ -81,9 +81,10 @@ impl Paint {
         })
     }
 
-    /// The outline over the editor; place it in a `relative` container with the editor.
-    pub fn frame_overlay(&self) -> impl IntoElement + use<> {
-        active_frame::overlay(self.editor.clone(), self.frame.clone())
+    /// The outline over the editor, with `toolbar` docked above it; place it in a `relative`
+    /// container with the editor and the room the toolbar needs above the first line.
+    pub fn frame_overlay(&self, toolbar: AnyElement) -> impl IntoElement + use<> {
+        active_frame::overlay(self.editor.clone(), self.frame.clone(), toolbar)
     }
 
     /// Records the schema's classes of keys and repaints.

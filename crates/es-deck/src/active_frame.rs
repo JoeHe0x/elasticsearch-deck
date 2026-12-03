@@ -6,6 +6,11 @@
 //! That is not a shape the kit draws, so it is painted over the editor from positions the editor
 //! reports itself (`bounds_for_range`, the call that places IME candidates). Asking the editor
 //! keeps the box right under scrolling, folding and resizing without duplicating its layout.
+//!
+//! The request's own commands sit on the same outline: [`overlay`] places a toolbar element above
+//! the box, left edges aligned, so the commands are at the request they act on. The toolbar is
+//! prepainted in the same pass that measures the lines, so it follows the box within one frame
+//! while scrolling.
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -14,8 +19,8 @@ use std::rc::Rc;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::EditorState;
 use gpui_kit::{
-    App, Bounds, Entity, EntityInputHandler as _, Hsla, IntoElement, PathBuilder, Pixels,
-    Styled as _, Window, canvas, point, px, rgb,
+    AnyElement, App, AvailableSpace, Bounds, Entity, EntityInputHandler as _, Hsla, IntoElement,
+    PathBuilder, Pixels, Styled as _, Window, canvas, point, px, rgb, size,
 };
 
 /// The request's lines as UTF-16 ranges, which is what the editor's position queries take. Shared
@@ -26,6 +31,11 @@ pub type Lines = Rc<RefCell<Option<Vec<Range<usize>>>>>;
 /// text ends ragged there; on the left the text starts at a fixed column.
 const PAD_LEFT: f32 = 6.0;
 const PAD_RIGHT: f32 = 10.0;
+
+/// Space between the toolbar's bottom edge and the outline, in logical pixels. Small on purpose: a
+/// request is usually separated from the one above by a single blank line, which is the room the
+/// toolbar has to fit in.
+const DOCK_GAP: f32 = 1.0;
 
 /// One line's box in window coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -109,24 +119,69 @@ fn visible_run(candidates: &[(bool, Row)]) -> Vec<Row> {
     rows
 }
 
+/// The box that contains every corner of an outline.
+fn bounding_row(corners: &[(f32, f32)]) -> Row {
+    let fold = |pick: fn(&(f32, f32)) -> f32, init: f32, f: fn(f32, f32) -> f32| {
+        corners.iter().map(pick).fold(init, f)
+    };
+    Row {
+        left: fold(|c| c.0, f32::INFINITY, f32::min),
+        right: fold(|c| c.0, f32::NEG_INFINITY, f32::max),
+        top: fold(|c| c.1, f32::INFINITY, f32::min),
+        bottom: fold(|c| c.1, f32::NEG_INFINITY, f32::max),
+    }
+}
+
+/// Where the top-left corner of a toolbar of `tool` (width, height) goes, in window coordinates:
+/// just above the outline, left edges aligned. `view` is the area the overlay may paint in; the
+/// toolbar never leaves it, so the room reserved above the first line is the lowest it can go.
+pub fn dock(frame: Row, tool: (f32, f32), view: Row) -> (f32, f32) {
+    let (w, h) = tool;
+    let x = frame.left.min(view.right - w).max(view.left);
+    let y = (frame.top - DOCK_GAP - h).max(view.top);
+    (x, y)
+}
+
+/// What the prepaint pass hands to the paint pass: the outline and the toolbar already placed.
+struct Prepared {
+    corners: Vec<(f32, f32)>,
+    toolbar: AnyElement,
+}
+
 /// The overlay to place over the request editor, inside a container that is `relative`.
-pub fn overlay(editor: Entity<EditorState>, lines: Lines) -> impl IntoElement {
+/// `toolbar` is shown above the outline while the caret is in a request, and not at all otherwise.
+/// The overlay covers the whole container, so the container decides how far above the first line
+/// the toolbar may go.
+pub fn overlay(editor: Entity<EditorState>, lines: Lines, toolbar: AnyElement) -> impl IntoElement {
     canvas(
-        |_, _, _| (),
-        move |_, _, window, cx| paint(&editor, &lines, window, cx),
+        move |bounds, window, cx| prepare(bounds, &editor, &lines, toolbar, window, cx),
+        |_, prepared, window, cx| {
+            if let Some(prepared) = prepared {
+                paint(prepared, window, cx);
+            }
+        },
     )
     .absolute()
     .size_full()
 }
 
-fn paint(editor: &Entity<EditorState>, lines: &Lines, window: &mut Window, cx: &mut App) {
-    let Some(lines) = lines.borrow().clone() else {
-        return;
-    };
-    let color: Hsla = if cx.theme().is_dark() {
-        Hsla::from(rgb(0xFFFFFF)).opacity(0.22)
-    } else {
-        Hsla::from(rgb(0x000000)).opacity(0.22)
+/// Measures the request's lines and places the toolbar. This runs in prepaint, after the editor's
+/// own prepaint has stored this frame's layout, and before paint, because the toolbar's buttons
+/// register their hit areas while being prepainted.
+fn prepare(
+    view: Bounds<Pixels>,
+    editor: &Entity<EditorState>,
+    lines: &Lines,
+    mut toolbar: AnyElement,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Prepared> {
+    let lines = lines.borrow().clone()?;
+    let to_row = |b: Bounds<Pixels>| Row {
+        left: f32::from(b.left()),
+        right: f32::from(b.right()),
+        top: f32::from(b.top()),
+        bottom: f32::from(b.bottom()),
     };
     let candidates: Vec<(bool, Row)> = editor.update(cx, |state, cx| {
         let Some(at) = state.text_bounds() else {
@@ -135,36 +190,52 @@ fn paint(editor: &Entity<EditorState>, lines: &Lines, window: &mut Window, cx: &
         lines
             .iter()
             .filter_map(|range| {
-                let b: Bounds<Pixels> = state.bounds_for_range(range.clone(), at, window, cx)?;
-                let row = Row {
-                    left: f32::from(b.left()),
-                    right: f32::from(b.right()),
-                    top: f32::from(b.top()),
-                    bottom: f32::from(b.bottom()),
-                };
-                Some((range.is_empty(), row))
+                let b = state.bounds_for_range(range.clone(), at, window, cx)?;
+                Some((range.is_empty(), to_row(b)))
             })
             .collect()
     });
-    let Some(corners) = outline(&visible_run(&candidates)) else {
-        return;
+    let corners = outline(&visible_run(&candidates))?;
+    let measured = toolbar.layout_as_root(
+        size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+        window,
+        cx,
+    );
+    let (x, y) = dock(
+        bounding_row(&corners),
+        (f32::from(measured.width), f32::from(measured.height)),
+        to_row(view),
+    );
+    toolbar.prepaint_at(point(px(x), px(y)), window, cx);
+    Some(Prepared { corners, toolbar })
+}
+
+fn paint(prepared: Prepared, window: &mut Window, cx: &mut App) {
+    let Prepared {
+        corners,
+        mut toolbar,
+    } = prepared;
+    let color: Hsla = if cx.theme().is_dark() {
+        Hsla::from(rgb(0xFFFFFF)).opacity(0.22)
+    } else {
+        Hsla::from(rgb(0x000000)).opacity(0.22)
     };
     // A one-pixel line is only crisp when it sits on a device pixel.
     let scale = window.scale_factor();
     let snap = |v: f32| px(((v * scale).round() + 0.5) / scale);
     let mut builder = PathBuilder::stroke(px(1.0));
     let mut points = corners.iter().map(|&(x, y)| point(snap(x), snap(y)));
-    let Some(first) = points.next() else {
-        return;
-    };
-    builder.move_to(first);
-    for p in points {
-        builder.line_to(p);
+    if let Some(first) = points.next() {
+        builder.move_to(first);
+        for p in points {
+            builder.line_to(p);
+        }
+        builder.close();
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
     }
-    builder.close();
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
+    toolbar.paint(window, cx);
 }
 
 #[cfg(test)]
@@ -240,6 +311,56 @@ mod tests {
             (true, row(0.0, 1.0, 400.0)),
         ]);
         assert_eq!(rows.len(), 2);
+    }
+
+    fn view() -> Row {
+        Row {
+            left: 0.0,
+            right: 800.0,
+            top: 100.0,
+            bottom: 600.0,
+        }
+    }
+
+    #[test]
+    fn the_toolbar_sits_above_the_outline_with_the_left_edges_aligned() {
+        let frame = Row {
+            left: 94.0,
+            right: 410.0,
+            top: 300.0,
+            bottom: 400.0,
+        };
+        let (x, y) = dock(frame, (120.0, 28.0), view());
+        assert_eq!(x, 94.0);
+        assert_eq!(y, 300.0 - DOCK_GAP - 28.0);
+    }
+
+    #[test]
+    fn the_toolbar_never_leaves_the_overlay() {
+        // A frame so close to the top that the toolbar would stick out; and one so far right that
+        // it would run off the other side.
+        let near_top = Row {
+            left: 94.0,
+            right: 410.0,
+            top: 110.0,
+            bottom: 200.0,
+        };
+        assert_eq!(dock(near_top, (120.0, 28.0), view()).1, 100.0);
+        let far_right = Row {
+            left: 790.0,
+            ..near_top
+        };
+        assert_eq!(dock(far_right, (120.0, 28.0), view()).0, 800.0 - 120.0);
+    }
+
+    #[test]
+    fn the_bounding_row_spans_a_stepped_outline() {
+        let corners = outline(&[row(100.0, 300.0, 0.0), row(100.0, 180.0, 20.0)]).unwrap();
+        let b = bounding_row(&corners);
+        assert_eq!(
+            (b.left, b.right, b.top, b.bottom),
+            (100.0 - PAD_LEFT, 300.0 + PAD_RIGHT, 0.0, 40.0)
+        );
     }
 
     #[test]
