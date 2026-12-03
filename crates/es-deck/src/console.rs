@@ -69,8 +69,8 @@ use crate::palette;
 use crate::schema_source;
 use crate::surface::Surfaces;
 use crate::targets::{
-    ConsoleOp, FieldRow, Folder, OpenInDataBrowser, OpenInRestConsole, Row, Targets, field_icon,
-    search_text,
+    ConsoleOp, FieldRow, Folder, Group, OpenInDataBrowser, OpenInRestConsole, Row, Targets,
+    field_icon, search_text,
 };
 use es_dsl_core::Token;
 
@@ -736,6 +736,128 @@ struct Summary {
     identity: es_client::Identity,
 }
 
+/// The rows of the Indices and Aliases folders.
+///
+/// Indices stay the primary rows. When several indices answer the same alias, their rows are kept
+/// adjacent and tagged with a [`Group`], so the tree can rule them apart from the rows above and
+/// name the alias once under the run. A single-index alias stays a chip under its index, and the
+/// Aliases folder still lists every alias. If an index answers several shared aliases, the first
+/// by name decides which run it joins; the others stay chips.
+fn target_rows(
+    names: Vec<String>,
+    aliases: &[String],
+    bound: &HashMap<String, Vec<String>>,
+    closed: &[String],
+    sizes: &HashMap<String, u64>,
+) -> (Vec<Row>, Vec<Row>) {
+    let closed: HashSet<&str> = closed.iter().map(String::as_str).collect();
+    let indices: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| aliases.binary_search_by(|a| a.as_str().cmp(*n)).is_err())
+        .collect();
+
+    // Which alias really joins indices. A one-index alias is just a chip on that index.
+    let mut shared: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (index, index_aliases) in bound {
+        for alias in index_aliases {
+            if aliases.binary_search(alias).is_ok() {
+                shared
+                    .entry(alias.as_str())
+                    .or_default()
+                    .push(index.as_str());
+            }
+        }
+    }
+    shared.retain(|_, members| members.len() >= 2);
+
+    // The alias each index joins. `bound` lists aliases sorted, so the first shared one wins.
+    let chosen: HashMap<&str, &str> = indices
+        .iter()
+        .filter_map(|index| {
+            let alias = bound
+                .get(*index)?
+                .iter()
+                .map(String::as_str)
+                .find(|alias| shared.get(alias).is_some_and(|members| members.len() >= 2))?;
+            Some((*index, alias))
+        })
+        .collect();
+
+    // A run needs at least two indices after the choice above; the rest fall back to chips.
+    let mut runs: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (index, alias) in &chosen {
+        runs.entry(alias).or_default().push(index);
+    }
+    runs.retain(|_, members| members.len() >= 2);
+    let grouped: HashSet<&str> = runs.keys().copied().collect();
+
+    let rows: Vec<Row> = indices
+        .iter()
+        .map(|index| {
+            let group_alias = chosen
+                .get(index)
+                .copied()
+                .filter(|alias| grouped.contains(*alias));
+            let aliases = bound
+                .get(*index)
+                .map(|all| {
+                    all.iter()
+                        .filter(|alias| Some(alias.as_str()) != group_alias)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let group = group_alias.map(|alias| {
+                let mut members: Vec<String> = runs
+                    .get(alias)
+                    .map(|members| members.iter().map(|index| index.to_string()).collect())
+                    .unwrap_or_default();
+                members.sort();
+                Group {
+                    alias: alias.to_string(),
+                    members,
+                }
+            });
+            Row {
+                label: (*index).to_string(),
+                text: search_text(index),
+                closed: closed.contains(index),
+                size: sizes.get(*index).copied(),
+                aliases,
+                group,
+            }
+        })
+        .collect();
+
+    // Keep each run together at the position its first index would take. Group members are
+    // index names, so the run reads in the same order as the rest of the list.
+    let mut rows: Vec<(String, Row)> = rows
+        .into_iter()
+        .map(|row| {
+            let key = row
+                .group
+                .as_ref()
+                .and_then(|group| group.members.first())
+                .cloned()
+                .unwrap_or_else(|| row.label.clone());
+            (key, row)
+        })
+        .collect();
+    rows.sort_by(|a, b| (&a.0, &a.1.label).cmp(&(&b.0, &b.1.label)));
+    let rows: Vec<Row> = rows.into_iter().map(|(_, row)| row).collect();
+
+    let alias_rows = aliases
+        .iter()
+        .map(|alias| Row {
+            label: alias.clone(),
+            text: search_text(alias),
+            ..Default::default()
+        })
+        .collect();
+    (rows, alias_rows)
+}
+
 pub struct Console {
     editor: Entity<EditorState>,
     /// The documentation card for the token under the pointer or the caret in the request editor.
@@ -1060,8 +1182,8 @@ impl Console {
                 let label = list
                     .read(cx)
                     .delegate()
-                    .selected()
-                    .map(|(_, row)| row.label.clone());
+                    .selected_path()
+                    .and_then(|(_, label, _)| label.map(str::to_string));
                 if let (Some((folder, text)), Some(label)) = (picked, label) {
                     match folder {
                         Folder::Consoles => this.open_console(label, text, cx),
@@ -2581,7 +2703,7 @@ impl Console {
             ConsoleOp::Delete => self.confirm_delete_console(name, window, cx),
             ConsoleOp::OpenBrowser => self.open_browser(name, cx),
             ConsoleOp::OpenConsole => self.open_named(name, cx),
-            ConsoleOp::ToggleFields => self.toggle_fields(&name, cx),
+            ConsoleOp::ToggleFields(folder) => self.toggle_fields(folder, &name, cx),
         }
     }
 
@@ -3018,7 +3140,7 @@ impl Console {
 
     /// Shows or hides an index or alias row's mapping fields. A cached mapping appears at once; a
     /// miss leaves a loading line and records the target, which wakes the metadata loop to fetch it.
-    fn toggle_fields(&mut self, target: &str, cx: &mut Context<Self>) {
+    fn toggle_fields(&mut self, folder: Folder, target: &str, cx: &mut Context<Self>) {
         let fields = self
             .meta
             .as_ref()
@@ -3031,7 +3153,7 @@ impl Console {
                 }
             });
         self.targets.update(cx, |list, cx| {
-            list.delegate_mut().toggle_fields(target, fields);
+            list.delegate_mut().toggle_fields_in(folder, target, fields);
             cx.notify();
         });
     }
@@ -3165,24 +3287,8 @@ impl Console {
                 let aliases = es_dsl_core::Fields::aliases(&meta);
                 let closed = meta.closed();
                 let sizes = meta.sizes();
-                let mut bound = meta.bound_aliases();
-                let indices = names
-                    .into_iter()
-                    .filter(|n| aliases.binary_search(n).is_err());
-                // Only an index is in `bound`: an alias cannot share an index's name.
-                let mut rows = |names: Vec<String>| -> Vec<Row> {
-                    names
-                        .into_iter()
-                        .map(|n| Row {
-                            text: search_text(&n),
-                            closed: closed.contains(&n),
-                            size: sizes.get(&n).copied(),
-                            aliases: bound.remove(&n).unwrap_or_default(),
-                            label: n,
-                        })
-                        .collect()
-                };
-                let (indices, aliases) = (rows(indices.collect()), rows(aliases));
+                let bound = meta.bound_aliases();
+                let (indices, aliases) = target_rows(names, &aliases, &bound, &closed, &sizes);
                 let alive = this.update(cx, |this, cx| {
                     if this.online != reached {
                         this.online = reached;
@@ -3195,9 +3301,9 @@ impl Console {
                         // An expanded row shows the mapping the refresh loop fetched. Reading the
                         // cache does not ask for anything, so a failed fetch is retried only when
                         // the user collapses and reopens the row, not on every tick.
-                        for target in d.expanded_targets() {
+                        for (folder, target) in d.expanded_targets() {
                             let fields = meta.cached(&target).map(|fields| field_rows(&fields));
-                            changed |= d.set_fields(&target, fields);
+                            changed |= d.set_fields(folder, &target, fields);
                         }
                         if changed {
                             cx.notify();
@@ -5069,6 +5175,81 @@ mod tests {
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use httpmock::prelude::*;
 
+    /// Indices stay the rows; a shared alias only tags them as one run and is named once. The
+    /// members keep their own size and closed state, and the alias chip is not repeated.
+    #[test]
+    fn an_alias_over_several_indices_tags_their_rows_as_one_run() {
+        let names = ["logs", "logs-1", "logs-2", "orders"]
+            .map(String::from)
+            .to_vec();
+        let aliases = vec!["logs".to_string()];
+        let bound = HashMap::from([
+            ("logs-1".to_string(), vec!["logs".to_string()]),
+            ("logs-2".to_string(), vec!["logs".to_string()]),
+        ]);
+        let closed = vec!["logs-2".to_string()];
+        let sizes = HashMap::from([("logs-1".to_string(), 100), ("logs-2".to_string(), 200)]);
+        let (indices, alias_rows) = target_rows(names, &aliases, &bound, &closed, &sizes);
+        let labels: Vec<&str> = indices.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["logs-1", "logs-2", "orders"]);
+
+        let first = indices[0].group.as_ref().expect("logs-1 joins the run");
+        assert_eq!(first.alias, "logs");
+        assert_eq!(first.members, ["logs-1", "logs-2"]);
+        assert!(
+            indices[0].aliases.is_empty(),
+            "the group alias is not repeated as a chip"
+        );
+        assert_eq!(indices[0].size, Some(100));
+
+        let last = indices[1].group.as_ref().expect("logs-2 joins the run");
+        assert_eq!(last.alias, "logs");
+        assert!(indices[1].closed);
+        assert_eq!(indices[1].size, Some(200));
+
+        assert!(indices[2].group.is_none());
+        assert_eq!(alias_rows.len(), 1);
+        assert_eq!(alias_rows[0].label, "logs");
+    }
+
+    /// One index per alias is not a run: the index keeps its row and the alias stays a chip.
+    #[test]
+    fn a_single_index_alias_leaves_the_index_row_alone() {
+        let names = ["logs", "logs-1"].map(String::from).to_vec();
+        let aliases = vec!["logs".to_string()];
+        let bound = HashMap::from([("logs-1".to_string(), vec!["logs".to_string()])]);
+        let closed = Vec::new();
+        let sizes = HashMap::from([("logs-1".to_string(), 100)]);
+        let (indices, _) = target_rows(names, &aliases, &bound, &closed, &sizes);
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].label, "logs-1");
+        assert!(indices[0].group.is_none());
+        assert_eq!(indices[0].aliases, ["logs"]);
+    }
+
+    /// A run stays contiguous at its first index's place in the alphabetical list.
+    #[test]
+    fn a_run_sits_where_its_first_index_would() {
+        let names = ["a", "m", "z", "shared"].map(String::from).to_vec();
+        let aliases = vec!["shared".to_string()];
+        let bound = HashMap::from([
+            ("a".to_string(), vec!["shared".to_string()]),
+            ("z".to_string(), vec!["shared".to_string()]),
+        ]);
+        let (indices, _) = target_rows(
+            names,
+            &aliases,
+            &bound,
+            &[],
+            &HashMap::from([("a".to_string(), 1), ("z".to_string(), 1)]),
+        );
+        let labels: Vec<&str> = indices.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["a", "z", "m"]);
+        assert!(indices[0].group.is_some());
+        assert!(indices[1].group.is_some());
+        assert!(indices[2].group.is_none());
+    }
+
     /// Real editor, real provider, real server: typing a key prefix opens the menu and Enter inserts the key.
     #[gpui_kit::test]
     fn typing_a_key_prefix_completes_through_the_lsp(cx: &mut TestAppContext) {
@@ -6014,6 +6195,64 @@ mod tests {
         .unwrap();
     }
 
+    /// A shared alias is a subordinate label under its index run, not a parent row: both indices
+    /// keep their own expandable rows and the alias is named once with its members.
+    #[gpui_kit::test]
+    fn a_shared_alias_is_a_label_under_its_index_run(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let targets = cx.update(|cx| console.read(cx).targets.clone());
+        cx.update(|cx| {
+            console.update(cx, |this, _| {
+                this.http = Some(Arc::new(
+                    Client::new(es_client::Config::new("http://127.0.0.1:1")).unwrap(),
+                ));
+            });
+            targets.update(cx, |list, cx| {
+                let group = Group {
+                    alias: "demo-shared".into(),
+                    members: vec!["index1".into(), "index2".into()],
+                };
+                list.delegate_mut().set(
+                    Folder::Indices,
+                    vec![
+                        Row {
+                            label: "index1".into(),
+                            text: "GET index1/_search".into(),
+                            group: Some(group.clone()),
+                            ..Default::default()
+                        },
+                        Row {
+                            label: "index2".into(),
+                            text: "GET index2/_search".into(),
+                            group: Some(group),
+                            ..Default::default()
+                        },
+                    ],
+                );
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Show fields of index1").is_some());
+            assert!(window.try_find_by_label("Show fields of index2").is_some());
+            assert!(
+                window
+                    .try_find_by_label("Alias demo-shared: index1, index2")
+                    .is_some(),
+                "the run names its shared alias once"
+            );
+            assert!(
+                window
+                    .try_find_by_label("Show indices of demo-shared")
+                    .is_none(),
+                "the alias is not a parent row with a chevron"
+            );
+        })
+        .unwrap();
+    }
+
     /// An index shows the aliases bound to it, named in the accessibility tree; one with none, and
     /// every alias row, draws no chip.
     #[gpui_kit::test]
@@ -6434,8 +6673,11 @@ mod tests {
                 );
                 // The Consoles folder is always shown; Indices follows it and starts open, so the
                 // index is on line 2 and its expanded field on line 3.
-                list.delegate_mut()
-                    .toggle_fields("logs", Some(vec![FieldRow::new("msg", "text")]));
+                list.delegate_mut().toggle_fields_in(
+                    Folder::Indices,
+                    "logs",
+                    Some(vec![FieldRow::new("msg", "text")]),
+                );
                 cx.notify();
             });
         });

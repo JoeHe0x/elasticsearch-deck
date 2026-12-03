@@ -88,12 +88,23 @@ pub enum ConsoleOp {
     /// Index and alias rows only.
     OpenBrowser,
     OpenConsole,
-    /// Index and alias rows only: show or hide the row's mapping fields.
-    ToggleFields,
+    /// Index and alias rows only: show or hide the row's mapping fields. The folder tells an
+    /// index apart from an alias row that shares its name.
+    ToggleFields(Folder),
 }
 
 /// Called with the operation and the console's name; the owner of the tree performs it.
 pub type ConsoleMenu = std::rc::Rc<dyn Fn(ConsoleOp, String, &mut Window, &mut App)>;
+
+/// A run of index rows sharing an alias: a hairline above the first row marks where the run
+/// starts and a small elbow under the last row names the alias. Indices stay the primary rows;
+/// the group only explains that they answer the same name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Group {
+    pub alias: String,
+    /// Every index in the run, sorted; the label's tooltip and accessible name list them.
+    pub members: Vec<String>,
+}
 
 /// One entry in a folder.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -108,6 +119,9 @@ pub struct Row {
     /// Aliases bound to an index, sorted; drawn on a line of their own under the row. Empty for
     /// every other kind of row, which gets no such line.
     pub aliases: Vec<String>,
+    /// The shared alias this index row belongs to, when several indices answer it. The group's
+    /// alias is left out of `aliases`, so it is not repeated as a chip.
+    pub group: Option<Group>,
 }
 
 /// How many aliases the line under an index names before the rest collapse into `+N`.
@@ -177,6 +191,30 @@ fn alias_line(
                     (others > 0).then(|| div().flex_none().text_xs().child(format!("+{others}"))),
                 ),
         )
+}
+
+/// The column an index's icon starts in, in rems: the row's indent, the chevron's width and the
+/// gap after it. Alias chips, the group label and the rules under a run share this column.
+const ICON_COLUMN_X: f32 = 1.5 + 1.0 + 0.375;
+
+/// The alias label's connector starts in the chevron column and turns into the icon column, so
+/// it reads as a small elbow under the last index rather than a bracket around the whole run.
+const GROUP_LINE_X: f32 = 1.5;
+const GROUP_LINE_RADIUS: f32 = 0.25;
+
+/// The row under a group's last index: a short elbow down to the label's icon.
+fn group_label_rule(color: Hsla) -> impl IntoElement {
+    div()
+        .absolute()
+        .left(rems(GROUP_LINE_X))
+        // From the row boundary above down to the label's center.
+        .top(rems(-0.25))
+        .w(rems(ICON_COLUMN_X - GROUP_LINE_X))
+        .h(rems(1.125))
+        .border_l_1()
+        .border_b_1()
+        .border_color(color)
+        .rounded_bl(rems(GROUP_LINE_RADIUS))
 }
 
 /// A byte count as the badge shows it: three significant digits and the largest unit that keeps
@@ -417,6 +455,8 @@ enum Line {
     Item(usize, usize),
     /// The aliases bound to an index row, under it: slot and row.
     Aliases(usize, usize),
+    /// The shared alias under the last index of a group: slot and row.
+    GroupLabel(usize, usize),
     /// An expanded row whose mapping has not arrived yet, by slot and row.
     Loading(usize, usize),
     /// A mapping field of an expanded row: slot, row, field.
@@ -510,15 +550,22 @@ impl Targets {
         self.refilter();
     }
 
-    /// Opens or closes an index or alias row's field list. `fields` is the mapping when it is
-    /// already known; `None` leaves a loading line until [`Targets::set_fields`] supplies one.
-    /// Returns whether the row is now expanded.
-    pub fn toggle_fields(&mut self, label: &str, fields: Option<Vec<FieldRow>>) -> bool {
-        let slot = (0..FOLDERS.len()).find(|slot| {
-            matches!(FOLDERS[*slot], Folder::Indices | Folder::Aliases)
-                && self.all[*slot].iter().any(|r| r.label == label)
-        });
-        let Some(slot) = slot else { return false };
+    /// Opens or closes an index or alias row's disclosure. An index or a plain alias row shows
+    /// its fields (`fields` is the mapping when it is already known; `None` leaves a loading line
+    /// until [`Targets::set_fields`] supplies one). Returns whether the row is now expanded.
+    pub fn toggle_fields_in(
+        &mut self,
+        folder: Folder,
+        label: &str,
+        fields: Option<Vec<FieldRow>>,
+    ) -> bool {
+        if !matches!(folder, Folder::Indices | Folder::Aliases) {
+            return false;
+        }
+        let slot = folder.slot();
+        if !self.all[slot].iter().any(|r| r.label == label) {
+            return false;
+        }
         let key = (slot, label.to_string());
         if self.expanded.remove(&key) {
             self.relayout();
@@ -534,16 +581,17 @@ impl Targets {
 
     /// Replaces the fields of an expanded row. `None` means the mapping is still missing, which
     /// keeps the loading line. Returns whether the tree changed.
-    pub fn set_fields(&mut self, target: &str, fields: Option<Vec<FieldRow>>) -> bool {
-        let Some(fields) = fields else { return false };
-        let Some(key) = self
-            .expanded
-            .iter()
-            .find(|(_, label)| label == target)
-            .cloned()
-        else {
+    pub fn set_fields(
+        &mut self,
+        folder: Folder,
+        target: &str,
+        fields: Option<Vec<FieldRow>>,
+    ) -> bool {
+        let key = (folder.slot(), target.to_string());
+        if !self.expanded.contains(&key) {
             return false;
-        };
+        }
+        let Some(fields) = fields else { return false };
         let tree = field_tree(&fields);
         if self.trees.get(&key) == Some(&tree) {
             return false;
@@ -579,11 +627,12 @@ impl Targets {
         open
     }
 
-    /// The labels whose mapping the caller should supply to [`Targets::set_fields`].
-    pub fn expanded_targets(&self) -> Vec<String> {
+    /// The rows whose mapping the caller should supply to [`Targets::set_fields`]. The folder
+    /// keeps an index in Indices apart from an alias row with the same name in Aliases.
+    pub fn expanded_targets(&self) -> Vec<(Folder, String)> {
         self.expanded
             .iter()
-            .map(|(_, label)| label.clone())
+            .map(|(slot, label)| (FOLDERS[*slot], label.clone()))
             .collect()
     }
 
@@ -598,13 +647,16 @@ impl Targets {
         matches!(FOLDERS[slot], Folder::Indices | Folder::Aliases)
     }
 
-    /// The selected row of a folder; a selected folder line or field gives `None`.
+    /// The selected row of a folder; a selected folder line, alias line, group label or field
+    /// gives `None`.
     pub fn selected(&self) -> Option<(Folder, &Row)> {
         match self.lines.get(self.selected?.row)? {
             Line::Item(slot, i) => Some((FOLDERS[*slot], self.shown[*slot].get(*i)?)),
-            Line::Folder(_) | Line::Aliases(_, _) | Line::Loading(_, _) | Line::Field(_, _, _) => {
-                None
-            }
+            Line::Folder(_)
+            | Line::Aliases(_, _)
+            | Line::GroupLabel(_, _)
+            | Line::Loading(_, _)
+            | Line::Field(_, _, _) => None,
         }
     }
 
@@ -627,6 +679,10 @@ impl Targets {
                     Some((field.path.as_str(), field.kind)),
                 ))
             }
+            Line::GroupLabel(slot, i) => {
+                let group = self.shown[*slot].get(*i)?.group.as_ref()?;
+                Some((FOLDERS[*slot], Some(group.alias.as_str()), None))
+            }
             Line::Aliases(slot, i) | Line::Loading(slot, i) => {
                 let row = self.shown[*slot].get(*i)?;
                 Some((FOLDERS[*slot], Some(row.label.as_str()), None))
@@ -644,7 +700,8 @@ impl Targets {
         double
     }
 
-    /// Enter or click: a folder line opens or closes, a row returns its folder and text.
+    /// Enter or click: a folder line opens or closes, a row or a group's alias returns its folder
+    /// and text.
     pub fn activate(&mut self, ix: IndexPath) -> Option<(Folder, String)> {
         match *self.lines.get(ix.row)? {
             Line::Folder(slot) => {
@@ -653,8 +710,30 @@ impl Targets {
                 None
             }
             Line::Item(slot, i) => Some((FOLDERS[slot], self.shown[slot].get(i)?.text.clone())),
+            Line::GroupLabel(slot, i) => {
+                let alias = &self.shown[slot].get(i)?.group.as_ref()?.alias;
+                Some((FOLDERS[slot], search_text(alias)))
+            }
             Line::Aliases(_, _) | Line::Loading(_, _) | Line::Field(_, _, _) => None,
         }
+    }
+
+    /// Whether the row at `row` opens or closes its alias run among the rows currently shown. A
+    /// filter can remove neighbours, so the edges are read from `shown`, not from the folder.
+    fn group_edges(&self, slot: usize, row: usize) -> (bool, bool) {
+        let Some(group) = self.shown[slot].get(row).and_then(|row| row.group.as_ref()) else {
+            return (false, false);
+        };
+        let alias = group.alias.as_str();
+        let previous = row
+            .checked_sub(1)
+            .and_then(|previous| self.shown[slot][previous].group.as_ref())
+            .map(|group| group.alias.as_str());
+        let next = self.shown[slot]
+            .get(row + 1)
+            .and_then(|row| row.group.as_ref())
+            .map(|group| group.alias.as_str());
+        (previous != Some(alias), next != Some(alias))
     }
 
     /// A filter opens folders so matches are not hidden behind a collapsed one.
@@ -697,6 +776,9 @@ impl Targets {
                 self.lines.push(Line::Item(slot, row));
                 if !self.shown[slot][row].aliases.is_empty() {
                     self.lines.push(Line::Aliases(slot, row));
+                }
+                if self.group_edges(slot, row).1 {
+                    self.lines.push(Line::GroupLabel(slot, row));
                 }
                 if !Self::expandable(slot) {
                     continue;
@@ -763,6 +845,9 @@ impl ListDelegate for Targets {
             theme.foreground.opacity(CHEVRON_STRENGTH),
         );
         let divider = theme.foreground.opacity(0.07);
+        // The connector under a run stays quieter than a border: it is a relationship, not a
+        // surface.
+        let rule = muted.opacity(0.3);
         let mono = theme.mono_font_family.clone();
         let line = *self.lines.get(ix.row)?;
         // The kit paints hover and selection on the item, from the list tokens the appearance
@@ -827,11 +912,12 @@ impl ListDelegate for Targets {
                 )
             }
             Line::Item(slot, i) => {
-                let (label, closed, size) = {
+                let (label, closed, size, group) = {
                     let r = self.shown[slot].get(i)?;
-                    (r.label.clone(), r.closed, r.size)
+                    (r.label.clone(), r.closed, r.size, r.group.clone())
                 };
                 let id = row_id(&format!("{slot}/{label}"));
+                let (group_first, _) = self.group_edges(slot, i);
                 // A closed index has no readable mapping, so it does not offer to expand.
                 let expandable = Self::expandable(slot) && !closed;
                 let open = self.expanded.contains(&(slot, label.clone()));
@@ -843,7 +929,8 @@ impl ListDelegate for Targets {
                     .items_center()
                     .justify_center()
                     .children(expandable.then(|| {
-                        let (menu, name, open) = (toggle, label.clone(), open);
+                        let (menu, name, open, folder) =
+                            (toggle, label.clone(), open, FOLDERS[slot]);
                         div()
                             .id(("tree-expand", id as usize))
                             .test_support()
@@ -861,12 +948,26 @@ impl ListDelegate for Targets {
                             .hover(|hover| hover.bg(muted.opacity(0.15)))
                             .on_click(move |_, window, cx| {
                                 if let Some(menu) = &menu {
-                                    menu(ConsoleOp::ToggleFields, name.clone(), window, cx);
+                                    menu(ConsoleOp::ToggleFields(folder), name.clone(), window, cx);
                                 }
                             })
                             .child(chevron_icon(open).text_color(arrow))
                     }));
                 let inner = row()
+                    .relative()
+                    // A hairline above the first row of a run marks where its shared alias
+                    // starts; the label under the last row names the alias.
+                    .children((group.is_some() && group_first).then(|| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            // From the chevron column to the row's right inset: as wide as the
+                            // content it separates, without running to the panel edges.
+                            .left_6()
+                            .right_2()
+                            .h(px(1.))
+                            .bg(divider)
+                    }))
                     // The chevron column keeps every row's icon in one line whether or not the
                     // row can expand.
                     .pl_6()
@@ -996,10 +1097,52 @@ impl ListDelegate for Targets {
                 item(("tree-alias-line", id))
                     .child(alias_line(id, &r.label, &r.aliases, radius, glyph))
             }
+            Line::GroupLabel(slot, i) => {
+                let (alias, members) = {
+                    let group = self.shown[slot].get(i)?.group.as_ref()?;
+                    (group.alias.clone(), group.members.clone())
+                };
+                let id = row_id(&format!("{slot}/group/{alias}")) as usize;
+                let tip = SharedString::from(format!("Alias {alias}\n{}", members.join("\n")));
+                item(("tree-group-label", id)).child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(rems(1.75))
+                        // The chevron column, then the icon column the index rows use, so the
+                        // label and the alias chips under the run share one left edge.
+                        .pl_6()
+                        .pr_4()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(div().size_4().flex_none())
+                        .child(group_label_rule(rule))
+                        .child(tree_icon(IconName::Link2).text_color(muted))
+                        .child(
+                            div()
+                                .id(("tree-group-name", id))
+                                .test_support()
+                                .aria_label(format!("Alias {alias}: {}", members.join(", ")))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(muted)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .child(SharedString::from(alias)),
+                        ),
+                )
+            }
             Line::Loading(slot, i) => {
                 let label = self.shown[slot].get(i)?.label.clone();
                 item(("tree-loading", row_id(&format!("{slot}/{label}")) as usize)).child(
                     div()
+                        .relative()
                         .w_full()
                         // The list measures one row and gives every item that height, so every
                         // kind of row has to be the same height or the slots drift apart.
@@ -1166,7 +1309,7 @@ mod tests {
                 Line::Item(1, 1),
             ]
         );
-        t.toggle_fields("logs-1", None);
+        t.toggle_fields_in(Folder::Indices, "logs-1", None);
         assert_eq!(t.lines[3..5], [Line::Aliases(1, 0), Line::Loading(1, 0)]);
         // The line belongs to its index: selecting it names the index, and it opens nothing.
         t.selected = Some(at(3));
@@ -1328,7 +1471,7 @@ mod tests {
             [Line::Folder(0), Line::Folder(1), Line::Item(1, 0)]
         );
         assert!(
-            t.toggle_fields("logs", None),
+            t.toggle_fields_in(Folder::Indices, "logs", None),
             "a miss expands with a placeholder"
         );
         assert_eq!(
@@ -1340,15 +1483,88 @@ mod tests {
                 Line::Loading(1, 0)
             ]
         );
-        assert_eq!(t.expanded_targets(), ["logs"]);
-        assert!(t.set_fields("logs", Some(vec![field("msg", "text")])));
+        assert_eq!(
+            t.expanded_targets(),
+            [(Folder::Indices, "logs".to_string())]
+        );
+        assert!(t.set_fields(Folder::Indices, "logs", Some(vec![field("msg", "text")])));
         assert_eq!(t.lines.last(), Some(&Line::Field(1, 0, 0)));
-        assert!(!t.set_fields("logs", Some(vec![field("msg", "text")])));
-        assert!(!t.toggle_fields("logs", None), "a second click collapses");
+        assert!(!t.set_fields(Folder::Indices, "logs", Some(vec![field("msg", "text")])));
+        assert!(
+            !t.toggle_fields_in(Folder::Indices, "logs", None),
+            "a second click collapses"
+        );
         assert!(!t.lines.contains(&Line::Field(1, 0, 0)));
         // Reopening shows the mapping that is already cached instead of loading again.
-        assert!(t.toggle_fields("logs", Some(vec![field("msg", "text")])));
+        assert!(t.toggle_fields_in(Folder::Indices, "logs", Some(vec![field("msg", "text")])));
         assert_eq!(t.lines.last(), Some(&Line::Field(1, 0, 0)));
+    }
+
+    /// A run of index rows stays index-led; the shared alias is named once under the run and
+    /// opens the alias when activated.
+    #[test]
+    fn a_group_names_its_alias_after_the_last_index() {
+        let mut t = Targets::default();
+        let grouped = |label: &str| Row {
+            label: label.into(),
+            text: search_text(label),
+            group: Some(Group {
+                alias: "logs".into(),
+                members: vec!["logs-1".into(), "logs-2".into()],
+            }),
+            ..Default::default()
+        };
+        t.set(
+            Folder::Indices,
+            vec![grouped("logs-1"), grouped("logs-2"), row("orders")],
+        );
+        assert_eq!(
+            t.lines,
+            [
+                Line::Folder(0),
+                Line::Folder(1),
+                Line::Item(1, 0),
+                Line::Item(1, 1),
+                Line::GroupLabel(1, 1),
+                Line::Item(1, 2),
+            ]
+        );
+        assert_eq!(t.group_edges(1, 0), (true, false));
+        assert_eq!(t.group_edges(1, 1), (false, true));
+        t.selected = Some(at(4));
+        assert_eq!(
+            t.selected_path(),
+            Some((Folder::Indices, Some("logs"), None))
+        );
+        assert_eq!(t.selected(), None, "the label is not a folder row");
+        assert_eq!(
+            t.activate(at(4)),
+            Some((Folder::Indices, search_text("logs")))
+        );
+    }
+
+    /// A filter that leaves one index of a run keeps the alias label, and the elbow hangs from
+    /// the surviving row instead of the full run.
+    #[test]
+    fn a_filter_recomputes_a_groups_edges() {
+        let mut t = Targets::default();
+        let grouped = |label: &str| Row {
+            label: label.into(),
+            text: search_text(label),
+            group: Some(Group {
+                alias: "logs".into(),
+                members: vec!["logs-1".into(), "logs-2".into()],
+            }),
+            ..Default::default()
+        };
+        t.set(Folder::Indices, vec![grouped("logs-1"), grouped("logs-2")]);
+        t.query = "logs-2".into();
+        t.refilter();
+        assert_eq!(
+            t.lines,
+            [Line::Folder(1), Line::Item(1, 0), Line::GroupLabel(1, 0),]
+        );
+        assert_eq!(t.group_edges(1, 0), (true, true));
     }
 
     /// The rows shown under an expanded index, as (label, depth, open).
@@ -1369,7 +1585,8 @@ mod tests {
     fn objects_nest_and_open_level_by_level() {
         let mut t = Targets::default();
         t.set(Folder::Indices, vec![row("logs")]);
-        t.toggle_fields(
+        t.toggle_fields_in(
+            Folder::Indices,
             "logs",
             Some(vec![
                 field("access", "object"),
@@ -1424,7 +1641,7 @@ mod tests {
     fn only_index_and_alias_rows_expand() {
         let mut t = Targets::default();
         t.set(Folder::Nodes, vec![row("n1")]);
-        assert!(!t.toggle_fields("n1", None));
+        assert!(!t.toggle_fields_in(Folder::Nodes, "n1", None));
         t.set(Folder::Indices, vec![row("logs")]);
         t.selected = Some(at(2));
         assert_eq!(
@@ -1432,7 +1649,7 @@ mod tests {
             Some((Folder::Indices, Some("logs"), None))
         );
         // A field line keeps its index and names the field under it, rather than replacing it.
-        t.toggle_fields("logs", Some(vec![field("msg", "text")]));
+        t.toggle_fields_in(Folder::Indices, "logs", Some(vec![field("msg", "text")]));
         t.selected = Some(at(3));
         assert_eq!(
             t.selected_path(),
@@ -1450,10 +1667,13 @@ mod tests {
     fn a_refreshed_folder_forgets_rows_that_are_gone() {
         let mut t = Targets::default();
         t.set(Folder::Indices, vec![row("logs")]);
-        t.toggle_fields("logs", Some(vec![field("msg", "text")]));
-        assert_eq!(t.expanded_targets(), ["logs"]);
+        t.toggle_fields_in(Folder::Indices, "logs", Some(vec![field("msg", "text")]));
+        assert_eq!(
+            t.expanded_targets(),
+            [(Folder::Indices, "logs".to_string())]
+        );
         t.set(Folder::Indices, vec![row("other")]);
         assert!(t.expanded_targets().is_empty());
-        assert!(!t.set_fields("logs", Some(vec![field("msg", "text")])));
+        assert!(!t.set_fields(Folder::Indices, "logs", Some(vec![field("msg", "text")])));
     }
 }
