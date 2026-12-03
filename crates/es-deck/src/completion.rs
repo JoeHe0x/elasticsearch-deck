@@ -154,7 +154,7 @@ impl HoverProvider for LspHover {
         if self.card.read(cx).covers(offset) {
             return Task::ready(Ok(None));
         }
-        let asked_at = self.card.read(cx).revision();
+        let asked_at = self.card.update(cx, |card, _| card.begin());
         let pos = text.offset_to_position(offset);
         let rope = text.clone();
         let source = text.to_string();

@@ -61,14 +61,14 @@ impl MenuBar {
         }
     }
 
-    /// The focus handle of trigger `ix`, for the tests.
-    #[cfg(test)]
+    /// The focus handle of trigger `ix`, for the window menu bar's tests.
+    #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn focus_handle_at(&self, ix: usize) -> FocusHandle {
         self.focus[ix].clone()
     }
 
-    /// Which menu is open, for the tests.
-    #[cfg(test)]
+    /// Which menu is open, for the window menu bar's tests.
+    #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn open_index(&self) -> Option<usize> {
         self.open
     }

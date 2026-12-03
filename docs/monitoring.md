@@ -1,0 +1,581 @@
+# Monitoring 与顶层导航设计
+
+日期:2026-12-03。状态:**范围与优先级已按推荐方案确认(2026-12-03);`es-client` 解析、rail/`Page`、Monitoring 页骨架、快 tick、曲线网格、节点表、索引表与慢 tick、7.x / 8.x 真实响应 fixture 与 `it-cluster` 测试已实现;真实大集群与人工 UI 验证未开始。**
+依据:Elasticsearch 官方 `elasticsearch-specification`(逐文件核对,见 §3.1)、Elastic 官方 Stack Monitoring 文档(2026-12-03 读取)、Argus 仓库 README 与 `src-gpui/src/frontend/layout.rs` / `docs/design/charts.md`、本仓库 `es-client` / `es-deck` 现有代码、GPUI Kit `=0.12.0` 本地源码。凡标【未验证】的条目没有对照真实集群或实际渲染确认。
+
+## 1. 目标与非目标
+
+目标:
+
+- 在应用里提供一个**只读的集群实时总览**:打开就能看到健康状态、节点压力、索引与搜索吞吐,以及节点/索引两张表。
+- 入口是新的左侧 48px 图标栏(`Monitoring`),与 Console / History / Settings 并列;不改变现有 Tab 与左树的职责。
+- 采样和解析全部离开 UI 线程;页面不可见或窗口在后台时停止采样。
+- 失败可解释:某个接口 403、超时或 5xx 时,其他面板继续工作,并标出失败原因和数据的最后时间。
+
+非目标(本期不做):
+
+- 不做 Kibana Stack Monitoring 的等价物:不安装/读取 Metricbeat 或 Agent,不读取 `.monitoring-*` 索引,不做告警、日志、长期存储和跨重启历史。
+- 不做集群运维:不关闭/删除索引,不重分配分片,不改副本,不执行任何写请求。
+- 不做节点/索引下钻详情、分片恢复明细、自定义仪表盘、拖拽面板、ES|QL 查询。
+- 不做多集群同屏;只监控当前连接。
+- 不做遥测或数据上传。
+
+## 2. 现状(读代码得出,未运行)
+
+- `Console` 目前就是整个窗口的外壳:`render`(`console.rs:4381`)画标题栏、左侧资源树、顶部 Tab、编辑器/响应区和状态栏。左侧还没有独立图标栏。
+- 连接切换在标题栏的 `render_connection_switcher`(`console.rs:3352`);History 与 Settings 目前都是 `open_dialog`(`show_history` `console.rs:2617`、`settings.rs`),不是独立页面。
+- 已有后台轮询的现成模式:`self.refresh = Some(cx.spawn(...))`(`console.rs:2964`),循环里用 `cx.background_executor().timer(REFRESH_EVERY)`;没有活动窗口时跳过采样(`cx.active_window().is_none()`)。任务被替换或丢弃即停止。
+- `es_client::Client::send` 返回 `Task<Response>`;`es-client/src/lib.rs` 顶部文档写明**丢弃 `Task` 或 `abort()` 会取消在途请求**。请求超时来自连接配置(`Config.timeout`,默认 30 秒)。
+- `es-client` 已有 `ClusterMeta` 的 mapping/索引缓存和 `catalog` 的节点/任务解析,但没有集群健康、节点统计或索引统计的解析。
+- `es-deck` 的表格有两种用法:`HitsTable` 基于 `TableState`(`hits_table.rs`),左树基于 `List`(`targets.rs`)。都还没有用于监控数据。
+- 仓库目前**没有任何图表使用**;GPUI Kit 的 `chart` 模块尚未在本项目渲染过。
+
+## 3. 调研结论(CLAUDE.md "调研优先")
+
+按 仓库已有 → GPUI Kit → 官方/标准 → 第三方 crate → 手写 的顺序:
+
+| 需要 | 选择 | 理由 |
+|---|---|---|
+| HTTP、认证、TLS、超时、取消 | 仓库已有 `es_client::Client::send` | 直接复用,不新增网络层 |
+| 轮询节奏与停止 | 仓库已有 `cx.spawn` + `background_executor().timer` 模式 | 与 `ClusterMeta` 刷新循环一致 |
+| 页面导航 | GPUI Kit `sidebar` 的图标折叠模式 | 0.12.0 自带,不手写导航组件(§3.4) |
+| 曲线 | GPUI Kit `chart::{LineChart, AreaChart}` | 已有折线/面积图、坐标轴、网格、tooltip、`reference_line`、无障碍标签(§3.4)【未渲染】 |
+| 表格 | GPUI Kit `TableState` / `DataTable` | 仓库已用;为节点/索引各写一个最小 delegate,不复用 `HitsTable`(模型不同) |
+| 健康、节点、索引数据 | Elasticsearch 官方 REST API,字段以 `elasticsearch-specification` 为准 | 不手写指标表,不依赖 `_cat`(§3.1) |
+| 解析 | `serde_json::Value` 手写最小结构 | 前几级没有现成的、容忍字段缺失的 ES 监控解析;这是唯一手写的部分 |
+| 参考产品 | Kibana Stack Monitoring(文档)、Argus(GPUI Kit) | 借信息架构与外壳;不复制实现(§3.2、§3.3) |
+
+不新增 Rust 依赖。
+
+### 3.1 Elasticsearch 侧(官方 spec)
+
+逐文件核对自 `elastic/elasticsearch-specification`(2026-12-03 通过 GitHub API 读取):
+
+| 接口 | 用途 | 权限 | 说明 |
+|---|---|---|---|
+| `GET /_cluster/health` | 集群健康、节点数、分片计数、待处理任务 | 集群 `monitor` / `manage` | `@availability stack since=1.3.0 stability=stable`;`level` 枚举为 `cluster / indices / shards` |
+| `GET /_nodes/stats/{metric}` | 每节点 CPU、JVM、磁盘、索引/搜索计数、线程池 | 集群 `monitor` / `manage` | 指标路径如 `os,jvm,fs,indices,thread_pool`;默认 `level=node`(不返回逐索引明细) |
+| `GET /_stats/{metric}` | 索引级文档数、存储、索引/搜索计数 | 索引 `monitor` | 稳定;支持 `level=cluster / indices / shards`,默认索引级 |
+| `GET /_cluster/health?level=indices` | 每个索引的健康状态 | 集群 `monitor` / `manage` | 与 `_stats` 按索引名合并成索引表 |
+
+不使用 `GET /_cat/*`。`CatIndicesRequest.ts` 的文档原文:
+
+> CAT APIs are only intended for human consumption using the command line or Kibana console. They are not intended for use by applications.
+
+本设计需要的字段(均为可选,缺了就不显示;实现前按 spec 再核一遍):
+
+- 健康:官方示例(`specification/cluster/health/examples/response/ClusterHealthResponseExample1.yaml`)包含 `status`、`number_of_nodes`、`number_of_data_nodes`、`active_primary_shards`、`active_shards`、`relocating_shards`、`initializing_shards`、`unassigned_shards`、`delayed_unassigned_shards`、`number_of_pending_tasks`、`active_shards_percent_as_number`。
+- 节点:`nodes.<id>.name`、`.roles`、`.os.cpu.percent`、`.os.cpu.load_average`、`.jvm.mem.heap_used_percent`、`.jvm.mem.heap_used_in_bytes`、`.jvm.mem.heap_max_in_bytes`、`.fs.total.total_in_bytes`、`.fs.total.available_in_bytes`、`.indices.indexing.index_total`、`.indices.search.query_total`、`.thread_pool.<pool>.rejected`(`Cpu` / `JvmMemoryStats` / `FileSystemTotal` / `ShardStats` 类型)。
+- 索引:`_stats` 的 `indices.<name>.total.docs.count`、`.total.store.size_in_bytes`、`.total.indexing.index_total`、`.total.search.query_total`,集群合计读 `_all.total.*`。
+
+版本与可用性:
+
+- spec 把 `cluster.health`、`cluster.stats`、`indices.stats` 标为 `stack stability=stable`;`nodes.stats` 也是 `stack stability=stable`。支持范围仍按 PRD G5:7.x / 8.x。
+- 部分接口的 `@availability serverless ... visibility=private`;Elastic Cloud Serverless 与部分托管服务可能限制 `_nodes/stats` 或返回不同字段。【未验证】
+- 7.x 与 8.x 的实际响应字段差异没有对照真实集群,见 §11、§12。
+
+### 3.2 Kibana Stack Monitoring(文档,非源码)
+
+Elastic 官方文档(2026-12-03 读取)描述的信息架构:
+
+- **Cluster Overview**:当前集群统计、搜索与索引性能曲线、正在恢复的分片表;需要关注的问题用黄/红标出。
+- **Nodes**:所有节点状态;点节点名进入该节点的高层统计,Advanced 视图再加内存与 GC。
+- **Indices**:集群搜索结果与索引指标,加所有索引的表;点索引名进入索引详情,Advanced 视图再加内存统计。
+
+它和本设计的根本差异:
+
+| | Kibana Stack Monitoring | 本设计 |
+|---|---|---|
+| 数据来源 | Metricbeat / Elastic Agent,或旧式 internal collection,写入监控索引 | 直接调用当前集群的 `_cluster/health`、`_nodes/stats`、`_stats` |
+| 历史 | 取决于监控索引的数据流与保留策略,可回看 App 启动前的数据 | 只保留本进程内一个短时间窗,App 启动前的数据无法补回 |
+| 告警/日志 | 有 | 没有 |
+| 依赖 | 需要先配置监控采集,通常还需要 Kibana | 只依赖当前连接,打开即用 |
+
+**采纳**:总览的层次(健康 → 吞吐曲线 → 节点/索引表)和"有问题用黄/红"的表达。
+**不采纳**:Agent/Metricbeat、监控索引、告警、日志、长期历史、节点/索引详细页——都超出本期范围。
+
+### 3.3 Argus(GPUI Kit 参考,AGPL-3.0-or-later)
+
+Argus(`Ray-lea/Argus`)是 Rust + GPUI Kit 的 Windows 任务管理器,界面与我们的技术栈一致。以下来自其 README、`src-gpui/src/frontend/layout.rs` 与 `docs/design/charts.md`(2026-12-03 读取),**没有运行其程序**。
+
+**采纳**:
+
+- 左侧导航的尺寸与行为:展开 184px,收起 48px;拖动范围 150–320px;`Ctrl+1..9` 切换页面。
+- 窄窗口时页面栏分级折叠(标签名 → 只留图标 → 控件换行),而不是把内容挤坏。
+- 页面 = 外壳导航 + 内容;选中项用元素自身的表面表示,加键盘焦点与无障碍名。
+- 深色/浅色都跟随主题 token,不写死颜色。
+
+**不采纳**:
+
+- Argus 的曲线是自研栅格化管线:`docs/design/charts.md` 描述纹理缓存、60 Hz 重绘、局部刷新、显存额度等。ES 监控默认 5 秒采样一次,不需要这套系统;用 GPUI Kit 的图表组件即可。照搬会把一个小功能变成一个图形子系统。
+- 它的 Mica、窗口材质、每页自定义 caption 等是 Windows 任务管理器的产品选择,不是本项目的必要项。
+
+**许可证**:Argus 是 **AGPL-3.0-or-later**,本仓库是 `MIT OR Apache-2.0`。这里只参考布局比例、快捷键和信息架构,**不复制代码、常量、文案或资源**。
+
+### 3.4 GPUI Kit 0.12.0 组件(读本地源码)
+
+- `gpui_component::sidebar`:提供 `Sidebar`、`SidebarCollapsible::{Icon, Offcanvas, None}`、`SidebarMenu` / `SidebarMenuItem`(`icon`、`active`、`accessibility_label`、`on_click`)、`header` / `footer`。`SidebarCollapsible::Icon` 收起后是 48px,正好是目标形态。
+- `gpui_component::chart`:`LineChart`、`AreaChart`、`BarChart`、`PieChart`、`RadarChart` 等。`LineChart` 有 `x` / `y`、`stroke`、`natural` / `linear` / `step_after`、`grid`、`y_axis`、`y_domain`、`reference_line`、`tooltip_title` / `tooltip_value`、`interactive`、`accessibility_label`。`AreaChart` / `BarChart` 同样有 tooltip、轴和网格。
+- 图表组件在本仓库**从未使用或渲染过**;空数据、单点、300 点、窄窗口和高 DPI 下的表现需要在原型里确认。
+
+## 4. 行为
+
+### 4.1 入口与顶层导航
+
+- 窗口最左侧加 48px 图标栏(固定在标题栏下方、横跨内容区高度),元素:
+
+  | 位置 | 项 | 行为 |
+  |---|---|---|
+  | 上 | Console | 切到现有编辑器/响应界面;选中态 |
+  | 上 | Monitoring | 切到本设计的页面;选中态 |
+  | 下 | History | 打开现有 History 对话框 |
+  | 下 | Settings | 打开现有 Settings 对话框 |
+
+- History / Settings 首版仍是对话框,不改成页面;rail 只负责打开它们,不显示持久选中态。这样改动最小,也不需要把两个现有界面拆成页面。
+- 快捷键:`Ctrl/Cmd+1` Console、`Ctrl/Cmd+2` Monitoring、`Ctrl/Cmd+3` History、`Ctrl/Cmd+4` Settings。键位常量沿用 `console.rs` 现有的 `cfg` 方式(macOS 用 `cmd-`,其他平台用 `ctrl-`)。
+- 每个按钮必须有 tooltip 和 `accessibility_label`;只靠图标的按钮不能没有名字。选中态用元素自身表面(填充/更粗前景),不要只靠前缘竖条。
+- **实现选择**:优先用 GPUI Kit 的 `Sidebar`(`collapsible(Icon)` + `collapsed(true)`)。如果它的内边距、背景或拖拽区与现有"岛屿"布局冲突,退回"48px 的 `v_flex` + 语义化 `Button`";不允许用可点击 `div` 拼。两种做法都先在原型里渲染对比。
+- Tab 仍然是 Console 页内部的文档切换;Data Browser 仍然是 Tab。rail 改变的是页面,不改变 Tab。
+
+### 4.2 页面布局
+
+```
+┌ rail ┬ 标题栏(连接 + 当前页眉) ─────────────────────────────┐
+│      ├ Monitoring 页头:  [采样间隔 ▾] [暂停] [刷新]  最后更新 ─┤
+│      ├ 健康带: [GREEN] 节点 3 · 分片 42/42 · 未分配 0 · 文档 1.2M│
+│      ├ 曲线网格: CPU | JVM 堆 | 磁盘 | 索引/秒 | 搜索/秒        │
+│      ├ 节点表: 名称 | 角色 | CPU | 堆 | 磁盘 | 索引/秒 | 搜索/秒 │
+│      └ 索引表: 名称 | 健康 | 文档数 | 存储 | 主/副分片            │
+└────────────────────────────────────────────────────────────────┘
+```
+
+- 页头右端显示最后一次成功采样的相对时间(如"Updated 12s ago");超过两个采样间隔没有成功数据时改成"Stale · updated …",不用红色装饰整个页面。选择相对时间而不是 `HH:MM:SS`,是为了不引入时区/时间格式化依赖,并与 History 的年龄标签保持一致(见 §10-11)。
+- 健康带的状态同时用颜色和文字;`green / yellow / red` 之外必须有 `unknown`,不能把解析失败当成 green。
+- 曲线网格宽时两列、窄时一列;每张图标题写明指标与聚合方式(例如 "CPU (max node)"、"Indexing (sum)")。
+- 节点表与索引表各自滚动;索引表带过滤框(按名称);列宽按内容,数字右对齐。
+- 窄窗口先隐藏次要列(角色、主/副分片),再允许横向滚动;不隐藏健康状态和未分配分片。
+
+### 4.3 采样与生命周期
+
+- **启动条件**:已连接 + 当前页是 Monitoring + 窗口在前台。三者任一不满足就停止采样。
+- **节奏**:
+  - 快 tick,默认 5 秒:`GET /_cluster/health` 与 `GET /_nodes/stats/os,jvm,fs,indices,thread_pool`。两者可并行;一个失败不影响另一个。
+  - 慢 tick,默认 30 秒:`GET /_stats/docs,store,indexing,search` 与 `GET /_cluster/health?level=indices&filter_path=indices`,用于索引表和集群合计。
+- 采样间隔可选 2 / 5 / 10 / 30 秒,默认 5;慢 tick = 6 个快 tick(2 秒时是 12 秒,索引表会更慢,可接受)。改动间隔或恢复采样后立即采一次。
+- 同一接口不重叠:上一次还没返回时,下一次 tick 跳过该接口,不排队。慢请求不会拖出多个在途请求。
+- 暂停/切页/窗口后台:停止计时,并丢弃在途任务(丢弃 `Task` 即取消,见 `es-client/src/lib.rs` 顶部文档)。回到前台或回到页面时立刻采一次。
+- 切换连接:清空全部样本与错误状态,重新开始;不同连接的数据不混在一条曲线里。
+- 请求失败:
+  - `403` / `401`:不是瞬态,停用该接口并显示所需权限(集群 `monitor`;索引表另需索引 `monitor`),不逐秒重试;用户可点"重试"。
+  - 超时 / 5xx / 网络错误:保留上次成功数据,标出"数据已过期",下个 tick 自动重试。
+  - 部分失败:每个面板独立显示错误;成功的面板照常更新。
+- 解析全部在后台任务里;回到 UI 线程只拷贝一个 `Sample` / `IndexRow` 快照并 `cx.notify()`。
+
+### 4.4 数据窗口与内存
+
+- 每个指标在内存里保留固定点数,建议 300 点;默认 5 秒采样即 25 分钟,曲线默认显示最近 5 分钟,可切换 1 / 5 / 15 分钟(受缓冲区上限约束)。
+- 环形缓冲(`VecDeque`),超过上限丢最旧点;不随运行时间增长。
+- 不落盘、不跨重启;不保存原始响应体;只保留最近一次成功样本、每个接口的最后错误文本和最后成功时间。
+- 索引表不进入环形缓冲,只保留最近一次慢 tick 的结果与时间。
+
+### 4.5 只读、安全与隐私
+
+- Monitoring 只构造 GET 请求;不经过危险确认,不受连接只读模式影响。
+- 不执行用户输入的任意请求,不新增写路径;代码里固定的 4 个路径必须有测试证明。
+- 不记录凭据、完整 URL 或 `Authorization`;错误原因沿用 `es_client::Error::reason()` 的处理(其 `Http` 错误已去掉 URL)。
+- 不引入遥测;监控数据不上传。
+
+### 4.6 空态与错误态
+
+| 场景 | 显示 |
+|---|---|
+| 未连接 | 与 Console 未连接态一致的连接 CTA,不轮询 |
+| 首次加载 | 骨架/加载态,不显示 0 值假装已就绪 |
+| 无权限(403/401) | 说明需要的权限与失败的接口;其他接口的数据照常显示 |
+| 部分接口失败 | 该面板显示原因与最后成功时间;其他面板正常 |
+| 集群不可达 | 与现有 `online` 状态一致的断开提示;曲线标为过期 |
+| 集群为空(无索引) | 节点/健康正常,索引表显示"没有索引" |
+
+## 5. 数据模型与解析(`es-client`,无 UI 依赖)
+
+### 5.1 类型
+
+输入是响应体 `&str`,输出是纯数据;所有可能缺失的字段用 `Option`,不把缺失当成 0。
+
+```rust
+pub enum HealthStatus { Green, Yellow, Red, Unknown }
+
+pub struct HealthSample {
+    pub status: HealthStatus,
+    pub nodes: Option<u32>,
+    pub data_nodes: Option<u32>,
+    pub active_primary_shards: Option<u32>,
+    pub active_shards: Option<u32>,
+    pub relocating_shards: Option<u32>,
+    pub initializing_shards: Option<u32>,
+    pub unassigned_shards: Option<u32>,
+    pub pending_tasks: Option<u32>,
+    pub active_shards_percent: Option<f64>,
+}
+
+pub struct NodeSample {
+    pub id: String,
+    pub name: Option<String>,
+    pub roles: Vec<String>,
+    pub cpu_percent: Option<f64>,
+    pub load_average: Option<f64>,      // 1m, 若存在
+    pub heap_percent: Option<f64>,
+    pub heap_used_bytes: Option<u64>,
+    pub heap_max_bytes: Option<u64>,
+    pub disk_total_bytes: Option<u64>,
+    pub disk_available_bytes: Option<u64>,
+    pub indexing_total: Option<u64>,    // 累计计数,用于算速率
+    pub search_total: Option<u64>,      // 累计计数
+    pub rejected_total: Option<u64>,    // 线程池 rejected 之和
+}
+
+pub struct ClusterSample {
+    pub at: SystemTime,
+    pub health: HealthSample,
+    pub nodes: Vec<NodeSample>,
+}
+
+pub struct IndexStatsRow {
+    pub name: String,
+    pub docs: Option<u64>,
+    pub store_bytes: Option<u64>,
+}
+
+pub struct IndexHealth {
+    pub status: HealthStatus,
+    pub primary_shards: Option<u32>,
+    pub replica_shards: Option<u32>,
+}
+
+pub struct IndexRow {
+    pub name: String,
+    pub health: HealthStatus,
+    pub docs: Option<u64>,
+    pub store_bytes: Option<u64>,
+    pub primary_shards: Option<u32>,
+    pub replica_shards: Option<u32>,
+}
+
+pub struct Rates {
+    pub indexing_per_sec: Option<f64>,
+    pub search_per_sec: Option<f64>,
+}
+```
+
+辅助方法:
+
+- `NodeSample::heap_used_percent()`:优先用 ES 报的百分比,缺失时用 `heap_used_in_bytes / heap_max_in_bytes`。
+- `NodeSample::disk_used_percent()`:`(total - available) / total`;total 为 0 或缺失时返回 `None`。
+- `max_cpu_percent()` / `max_heap_used_percent()` / `max_disk_used_percent()`:取所有节点里的最大值,忽略缺失与非有限值。
+
+纯函数:
+
+- `health_request()` / `nodes_request()` / `stats_request()` / `index_health_request()`,固定路径与参数,表驱动测试。
+- `parse_health(&str) -> Option<HealthSample>`
+- `parse_nodes_stats(&str) -> Vec<NodeSample>`
+- `parse_indices_stats(&str) -> Vec<IndexStatsRow>`
+- `parse_index_health(&str) -> HashMap<String, IndexHealth>`
+- `merge_indices(stats, health) -> Vec<IndexRow>`(两个慢接口各自失败时仍能显示另一边)
+- `rates(prev: &[NodeSample], cur: &[NodeSample], elapsed: Duration) -> Rates`
+
+### 5.2 计算
+
+- **百分比取最差节点,吞吐取总和**:
+  - CPU、JVM 堆、磁盘使用率画的是 `max(node)`。监控关心"有没有节点接近上限",平均值会掩盖单点压力。
+  - 索引/搜索速率画的是所有节点 `sum(delta) / 实际经过秒数`。
+- **磁盘使用率** = `(total_in_bytes - available_in_bytes) / total_in_bytes`;任一缺失就不显示该节点的磁盘百分比。
+- **速率按节点先算差再求和**:
+  - 每个节点的累计计数先做 `saturating_sub(prev)`;计数下降说明节点重启或计数器被重置,该节点的增量为 0,曲线不出现负值。
+  - 节点在两次采样之间加入/离开只影响它自己的差值,不会让集群总和跳变。
+  - 时间差用两个样本的实际墙钟差,不是名义采样间隔;暂停期间的计数增量会摊到整个空档,不会把它当成一个采样间隔的突发。
+- **健康百分比**直接读 `active_shards_percent_as_number`;缺失时用 `active_shards / (active_shards + unassigned_shards)` 估算并标注为估算。是否值得做估算待确认(§10-5)。
+- 索引表按名称合并 `_stats` 与 `_cluster/health?level=indices`;只在一边出现的索引也要显示,缺的列留空。
+
+### 5.3 解析规则
+
+- 只用到的字段才读;未知键忽略,多字段不影响,少字段不失败。
+- 数字可能是整数或浮点;接受的字段统一转成 `f64` / `u64`,类型不对就当缺失。
+- `status` 只认 `green / yellow / red`,其他字符串归为 `Unknown`。
+- `nodes` 缺失或为空:节点表显示空态,健康带照常显示。
+- 解析不得 panic;属性测试覆盖任意 JSON 值和被截断的前缀。
+- **不手写指标全表**:只维护本设计用到的路径;其余字段不解析、不展示。
+
+### 5.4 不阻塞 UI
+
+- 网络与解析都在 `cx.background_spawn` 里;UI 线程只接收已经算好的 `ClusterSample` / `Vec<IndexRow>`。
+- 大型响应(数千节点/索引)在后台解析;若实测耗时明显,再考虑 `filter_path` 或分页(§10-7)。
+
+## 6. 界面落点(`es-deck`)
+
+### 6.1 模块
+
+- 新模块 `navigation.rs`:`Page::{Console, Monitoring}`、rail 渲染、快捷键 Action、选中态。`Console` 持有当前 `Page`。
+- 新模块 `monitoring.rs`:页面状态与渲染。
+  - `Monitoring` 持有一个 `VecDeque<ClusterSample>`、最近的 `Vec<IndexRow>`、每个接口的状态(`Ok { at } / Failed { reason, at }`)、采样间隔、暂停标志、当前 `Task`。
+  - 连接建立时由 `Console` 创建/启动;断开时清空。`Client` 克隆给后台任务使用。
+- 不改 `es-dsl-core`、LSP、补全、`safety.rs`。
+- GPUI 类型只出现在 `es-deck`;`es-client` 保持无 UI。
+
+### 6.2 根布局
+
+`Console::render`(`console.rs:4381`)的根 `div` 改成:
+
+```
+title bar
+h_flex {
+    navigation rail (48px)
+    flex_1 { 现有 body: 左树 + Tab/编辑器/响应,或 Monitoring 页面 }
+}
+status bar
+```
+
+- 标题栏与状态栏仍横跨整个窗口;rail 只在内容区左侧。
+- Console 页保持现有布局;Monitoring 页不显示左树与 Tab,直接渲染页面内容。
+- 切换页面不销毁 Console 的编辑器状态,只是不渲染。
+
+### 6.3 图表
+
+- 每张图一个 `LineChart` / `AreaChart`;x 用样本的 wall clock 时间,y 用算好的值。
+- `interactive(true)` + `tooltip_title` / `tooltip_value`,悬停显示时间和值;`accessibility_label` 写明"CPU,最近 5 分钟,最高 73%"。
+- 空数据与单点:显示空态/单点,不画假曲线;`y_domain` 固定 0–100 用于百分比图,吞吐图自动量程。
+- 颜色用主题 token;错误/黄色/红色只用于健康语义,不用于普通曲线装饰。
+
+### 6.4 表格
+
+- 节点表与索引表各自用 `TableState` + 新的 `TableDelegate`(不复用 `HitsTable`)。
+- 节点表默认按名称排序;索引表默认按存储大小降序。是否提供点击排序见 §10-6。
+- 索引表过滤框只过滤已拿到的行,不发新请求(MVP);大集群下先限制显示行数或虚拟滚动。
+- 行不使用悬停才出现的操作:Monitoring 不提供任何写操作。
+
+### 6.5 无障碍与键盘
+
+- rail 按钮:tooltip + `accessibility_label` + 键盘可达;选中态有语义。
+- 图表:不只用颜色传达,标签里带指标名、窗口和当前值。
+- 表头、行、空态可被屏幕阅读器读到;健康状态用文字,不只靠颜色。
+- `Ctrl/Cmd+1..4` 不抢编辑器的按键;只在全局绑定,和现有绑定冲突时先核对(实现前按 `bind_keys` 的现有清单检查)。
+
+## 7. 架构落点
+
+依赖方向不变:`es-deck → es-client`。
+
+- **`es-client/src/monitoring.rs`**:请求构造、响应解析、速率计算。纯函数,可表驱动单测,不触网、不依赖 UI。
+- **`es-deck/src/navigation.rs`**:rail 与页面枚举。
+- **`es-deck/src/monitoring.rs`**:采样循环、页面状态与渲染。
+- **`es-deck/src/console.rs`**:只加"当前页"和 rail 的挂载点,不把监控逻辑塞进这个已经很大的文件。
+- 不新增 crate;不新增 feature;不改存储格式。
+
+## 8. 提交顺序(一个提交只做一件事)
+
+1. `es-client`:`monitoring.rs` 的请求构造、解析、速率计算 + 表驱动/属性测试(不接 UI)。**已完成 2026-12-03。**
+2. `es-deck`:rail、`Page` 枚举、快捷键、选中态 + 无头测试(先不做 Monitoring 内容)。**已完成 2026-12-03。**
+3. `es-deck`:Monitoring 页骨架,健康带 + 快 tick + 暂停/间隔。
+4. `es-deck`:曲线网格。**已完成 2026-12-03。**
+5. `es-deck`:节点表。**已完成 2026-12-03。**
+6. `es-deck`:索引表、慢 tick、部分失败降级。**已完成 2026-12-03。**
+7. 测试与文档:7.x / 8.x fixture、`it-cluster`、把实测结论回填本文与 `docs/m0-findings.md`。**已完成 2026-12-03。**
+
+## 9. 测试
+
+- **单测(表驱动)**:
+  - health JSON → `HealthSample`(完整、缺字段、未知 status、数字为字符串)。
+  - nodes JSON → `NodeSample`(缺少 os/jvm/fs、空 nodes、线程池多池、计数重置)。
+  - indices JSON + index health → `IndexRow`(只在一边出现、别名、文档数缺失)。
+  - 速率:正常增量、计数下降、节点加入/离开、零时间差、暂停后恢复。
+  - 请求构造:路径与参数固定,只有 GET。
+- **属性测试**:任意 `serde_json::Value` 与任意被截断的 JSON 前缀调用解析函数,不得 panic,不得把缺失字段当成错误。
+- **UI(无头)**:
+  - rail 三项/四项存在、点击切换、`Ctrl/Cmd+1..4`、选中态与无障碍名。
+  - Monitoring 首次加载显示加载态;成功后有健康带与图;403 显示权限说明;部分失败保留其他面板。
+  - 暂停后不再发请求(mock client 计数);切页/后台停止;切连接清空曲线。
+  - 空集群、无索引、单节点、单点曲线不崩溃。
+- **真实响应 fixture**:`crates/es-client/tests/fixtures/monitoring/{7x,8x}/` 是从 7.17.29 与
+  8.19.25 单节点集群抓取、脱敏后的四个接口响应;`monitoring_fixtures.rs` 断言页面读取的每个字段
+  都能解析、两个测试索引能合并,并用版本差异字段防止两份 fixture 变成同一版本。
+- **集群集成测试**(`it-cluster`,默认不跑):`crates/es-client/tests/it_cluster.rs` 读取
+  `ES_DECK_IT_7X_URL` / `ES_DECK_IT_8X_URL`(可选 `_USER` / `_PASS`),在 7.x 与 8.x 上各建一个
+  临时索引,断言 4 个接口返回 200 且能解析、索引行合并正确,最后删除索引。
+  `tests/it-cluster/docker-compose.yml` 提供两个安全关闭的一次性集群;README 说明启动与运行方式。
+- **规模**:`monitoring_scale.rs` 用合成的 1000 节点 / 5000 索引响应解析,报告耗时,不设硬性
+  时间断言(机器差异太大,硬断言会变成噪声)。
+- **性能**:解析在后台任务里,UI 线程只接收快照。已用 1000 节点 / 5000 索引的合成响应测得解析耗时(§13 第 7 步);监控暂不设硬指标,真实大集群仍待测。
+
+## 10. 决定记录(2026-12-03,按推荐方案确认)
+
+1. **范围与优先级**:Monitoring 纳入 v1,P1;PRD 5.11 同步。
+2. **rail 形态**:首版固定 48px,不做 Argus 式展开到 184px。
+3. **History / Settings**:首版继续用现有对话框,不改成页面。
+4. **默认节奏**:快 tick 5 秒、慢 tick 30 秒;可选 2 / 5 / 10 / 30 秒。
+5. **健康百分比**:缺失时不估算,显示"未知"。
+6. **索引表**:纳入 MVP;优先虚拟滚动,行数策略在实现时用真实大集群验证。
+7. **采样窗口**:300 点,默认显示 5 分钟,可切 1 / 15 分钟。
+8. **多集群**:只监控当前连接,不做同屏。
+9. **9.x**:先按 7.x / 8.x 实现,9.x 有样本再评估。
+10. **页面记忆**:重启后回到 Console。
+11. **最后更新时间**:页头显示相对时间(`Updated 12s ago`),不显示 `HH:MM:SS`。理由是不引入额外的时间格式化/时区依赖,且与现有 History 的年龄标签一致;时钟的本地化格式若以后需要,再统一在展示层加。
+12. **暂停时的刷新**:暂停只停自动计时;页头的 Refresh 仍会做一次单次采样,不改变暂停状态。这样用户可以在暂停时手动确认集群状态。
+
+## 11. 未验证
+
+- 已在真实 7.17.29 与 8.19.25 单节点集群上跑通四个接口和 `it-cluster` 测试;7.x 用官方 tarball 集群(`xpack.security.enabled=false`),8.x 用本机 tarball 集群(Basic auth)。未覆盖多节点、Elastic Cloud Serverless 和受限托管服务,也未验证这些服务对 `_nodes/stats` 的字段裁剪。
+- 403 行为用只授予 `it-cluster-a` 读权限的角色手工核对:四个接口都返回 403,错误体分别指向 `cluster:monitor/health`、`cluster:monitor/nodes/stats`、`indices:monitor/stats`、`cluster:monitor/health`,与界面提示的 cluster monitor / index monitor 权限一致。没有纳入自动测试。
+- 真实响应大小(单节点、2–3 个索引):8.x 为 health 419 B、nodes 9.8 KB、stats 6.4 KB、index health 1.6 KB;7.17 为 389 B、7.2 KB、3.9 KB、393 B。本机 curl 计时 3–18 ms,含首请求预热和网络,不是解析耗时。合成的大响应解析耗时见 §13。
+- Docker Compose 未实际启动:采集时本机没有可用的 Docker daemon,7.x / 8.x 都是用官方 tarball 单节点集群;`tests/it-cluster/docker-compose.yml` 与 `--wait` 的健康检查未验证。
+- 已渲染 GPUI Kit `chart::LineChart`(5 张图),无头测试覆盖空态、单点、窗口切换、宽布局与 300 点绘制;真实窗口中的窄窗口换行、高 DPI、tooltip 手感尚未人工验证。
+- 节点表已用 `DataTable` + 自定义 `TableDelegate` 无头渲染,覆盖单元格文本(含单位与缺失值)、按名称排序、每节点速率、无障碍单元格名,以及窗口变窄时隐藏 Roles 列再恢复;真实窗口中的列宽、滚动与 tooltip 未人工验证。页面改为单一纵向滚动容器(图表网格不再单独滚动),以便图表与表格共存。
+- 索引表与慢 tick 已用无头测试验证:索引端点每 6 个快 tick 请求一次,合并两边的行、按存储降序、按名称过滤、单侧慢接口失败时保留另一侧、禁止访问时显示 Retry、窄窗口隐藏两个分片列。真实窗口中的过滤输入、表格横向滚动与 tooltip 未人工验证。
+- 慢 tick 用"剩余快 tick 数"计数,而不是墙钟时间:设计本身按快 tick 定义节奏(2 秒间隔时慢 tick 12 秒),计数让无头测试能确定地推进,也不受暂停/系统时钟跳变影响。代价是改动采样间隔后,新的慢节奏从下一次 tick 开始计算。
+- 大索引表的真实规模未测:虚拟滚动已由 `DataTable` 承担,但 5000 行在真实窗口中的滚动、过滤输入与横向滚动均未人工验证。
+- rail 的 48px 收起宽度已由无头测试断言,图标选中态与按钮焦点也已验证。
+- 图表的时间轴与 tooltip 用相对时间(`-2m`、`12s ago`),与页头一致,不引入时区/日期格式化依赖;因此不显示本地 `HH:MM:SS`。这是设计取舍,不是待修项。
+- `Sidebar` 只读了 0.12.0 源码,没有做并排渲染对比;不采用它的原因是菜单项没有 focus handle / tab stop,而不是视觉结论。
+- Argus 只读了 README、`layout.rs` 与 `charts.md`,没有运行;其导航的完整行为和视觉效果未实测。
+- Kibana Stack Monitoring 只读了官方文档,没有读源码、没有安装试用;信息架构可能随版本变化。
+- `_stats` / `_nodes/stats` 在真实大集群上的响应大小与耗时仍未测量;合成响应的解析耗时只说明解析本身不是瓶颈,不包括网络、序列化和 UI 渲染。
+- **已确认 2026-12-03**:GPUI 0.3.15 的 `Window::is_window_active()` 与 `Context::observe_window_activation` 可用。Monitoring 用它们启动/停止采样;无头测试覆盖暂停与切页,窗口后台切换本身未在真实窗口验证。
+
+## 12. 实现前核对清单
+
+写对应步骤(§8)之前先核对,结论回填本节或 `docs/m0-findings.md`:
+
+| 步骤 | 要核对的 | 方式 |
+|---|---|---|
+| 1 | 4 个接口的路径、参数、权限、7.x/8.x 字段 | **已核对 2026-12-03**:spec 之外,用 7.17.29 与 8.19.25 单节点集群抓了真实响应;字段差异见 §13 第 7 步 |
+| 1 | `_stats` 指标过滤的合法值;`_nodes/stats` 的 `os,jvm,fs,indices,thread_pool` 指标名 | **已核对 2026-12-03**:两个版本都接受这组指标名,响应包含页面读取的字段 |
+| 1 | `filter_path=indices` 在 `_cluster/health?level=indices` 下的返回形状 | **已核对 2026-12-03**:7.x 与 8.x 都返回 `{"indices":{...}}`;7.x 的每索引项没有 `unassigned_primary_shards` |
+| 2 | `Sidebar` 在 48px 收起时能否只放图标、是否自带边框/内边距影响岛屿布局 | **已核对 2026-12-03**:48px 宽度符合,但菜单项是树行,无 focus/tab stop,改用 `Button`;无头测试断言 48px、焦点与切换 |
+| 2 | `Ctrl/Cmd+1..4` 是否与编辑器/系统快捷键冲突 | **已核对**:与现有 `bind_keys` 无冲突;macOS 无头测试覆盖 1..4,Windows / Linux 未实机试 |
+| 3 | 指标图标是否在默认图标包,否则登记到 `ExtraIcons` | **已核对 2026-12-03**:`Pause` / `Play` / `RefreshCw` / `TriangleAlert` / `Clock` 是默认图标,`ChartLine` 已在 `ExtraIcons`;`assets.rs` 的测试逐个检查 |
+| 3 | 图表空数据/单点/300 点、窄窗口、高 DPI | **部分核对 2026-12-03**:无头测试覆盖空态、单点不画线、300 点绘制、宽布局与窗口切换;窄窗口换行、高 DPI 要在真实窗口里看 |
+| 4 | `LineChart` 的尺寸、唯一 id、tooltip 与无障碍标签 | **已核对 2026-12-03**:读 0.12.0 源码;图表填充父容器,所以卡片给固定高度;同源多图必须显式 `id`;`accessibility_label` 走 `Role::Image` |
+| 3 | 窗口后台/隐藏的判定 API | **已核对 2026-12-03**:读 `gpui-pre-0.3.15` 源码,采用 `Window::is_window_active()` + `Context::observe_window_activation`;无头测试覆盖暂停/切页,未在真实窗口后台验证 |
+| 6 | `TableState` 的排序/列宽/虚拟滚动 API;大索引表的行数策略 | **已核对 / 部分核对 2026-12-03**:节点表与索引表都用 `TableState` + `TableDelegate` + `DataTable`;行数每帧读取,更新行不必 `refresh`,但改列集合必须 `refresh`;排序、列移动与列宽调整已关闭;索引表排序与过滤在 delegate 之外完成。真实大集群下 `DataTable` 的虚拟滚动表现仍未测量 |
+| 7 | Docker Compose 能否启动两个集群;真实 7.x/8.x 的字段、403 body | **部分核对 2026-12-03**:用官方 tarball 单节点集群跑通 `it-cluster`;字段差异与 403 action 见 §13 第 7 步。本机没有 Docker daemon,compose 未启动 |
+
+## 13. 实现状态
+
+**第 1–7 步已完成(2026-12-03)。**
+
+### 第 1 步:`es-client` 解析层
+
+已实现(`crates/es-client/src/monitoring.rs`):
+
+- 4 个只读请求构造:`/_cluster/health`、`/_nodes/stats/os,jvm,fs,indices,thread_pool`、`/_stats/docs,store,indexing,search`、`/_cluster/health?level=indices&filter_path=indices`。
+- `HealthStatus`、`HealthSample`、`NodeSample`、`ClusterSample`、`IndexStatsRow`、`IndexHealth`、`IndexRow`、`Rates`。
+- `parse_health`(非对象返回 `None`;缺 status 时是 `Unknown`)、`parse_nodes_stats`、`parse_indices_stats`(total 回退 primaries)、`parse_index_health`、`merge_indices`、`rates`。
+- `NodeSample::heap_used_percent` / `disk_used_percent`,以及 `max_cpu_percent` / `max_heap_used_percent` / `max_disk_used_percent`。
+- 表驱动测试覆盖官方 health 示例、字段缺失、字符串数字、节点排序、索引合并、计数器重置、节点增减与零时间差;`proptest` 覆盖任意文本与任意 JSON,以及被截断的前缀不 panic。
+
+### 第 2 步:`es-deck` rail 与 `Page`
+
+已实现:
+
+- `crates/es-deck/src/navigation.rs`:`Page::{Console, Monitoring}`、`ShowConsole` / `ShowMonitoring` action、48px 固定 rail、四个语义化 `Button`(Console / Monitoring / History / Settings)、tooltip、`accessibility_label`、选中态与 `Navigation` landmark。
+- `Console` 持有当前 `page`;rail 切换只改变渲染分支,不销毁编辑器、Tab 或请求状态。切页后焦点落在目标 rail 按钮上,不会继续输入隐藏的编辑器。
+- `Ctrl/Cmd+1..4` 绑定 Console / Monitoring / History / Settings;History 与 Settings 仍打开现有对话框,不产生持久页面选中态。
+- 标题栏在 Monitoring 页只显示页面 crumb,不显示作用于 REST console 的工具栏。
+- 无头测试覆盖:rail landmark 与四项名称、点击切换、页面隐藏/恢复后编辑器文本保留、焦点位置、`Ctrl/Cmd+1..4`、History / Settings 对话框、以及切页不改变 Console 页状态。
+
+**实现选择**:没有采用 `Sidebar`。其收起宽度是 48px,外观符合,但 `SidebarMenuItem` 是树行(`Role::TreeItem`),没有 focus handle、tab stop 或键盘激活;直接用它会让 rail 只能点、不能用 Tab/Enter/Space。改为 48px `v_flex` + `Button`,符合设计文档允许的回退方案。
+
+### 第 3 步:Monitoring 页骨架、健康带与快 tick
+
+已实现(`crates/es-deck/src/monitoring.rs`):
+
+- `Monitoring` Entity:持有 `Arc<Client>`、当前页/前台/暂停三个启动条件、采样间隔、在途 `Task`、两个端点的最近值与错误、以及 300 点 `VecDeque<ClusterSample>`。`Console` 持有这个 Entity;切页只显示/隐藏,不重建。
+- 快 tick:并行请求 `/_cluster/health` 与 `/_nodes/stats/...`;响应体在 `cx.background_spawn` 中解析,回到 UI 只应用已解析的值并 `notify()`。
+- 生命周期:已连接 + 当前页 + 窗口前台 + 未暂停才采样。暂停、切回 Console、窗口失活都会丢弃 `Task`(取消计时与在途请求);恢复时立即采一次。切换连接清空样本和错误。
+- 间隔:2 / 5 / 10 / 30 秒,默认 5 秒;改动后立即按新节奏重新开始。页头同时提供 Pause/Resume 和 Refresh。
+- 失败:
+  - 401/403 把该端点标为永久失败,不再逐 tick 重试;显示权限说明和 Retry。
+  - 5xx / 网络错误 / 非 JSON 响应保留上一次成功数据,显示"已过期"原因,下个 tick 自动重试。
+  - 两个端点各自失败、各自保留数据;只有两者在同一次 tick 都成功时才写入一个 `ClusterSample`。
+- 健康带:状态文字 + 语义色(`Green` / `Yellow` / `Red` / `Unknown`),外加节点数、活动分片、未分配分片、待处理任务;首帧显示 `Unknown` 和 Spinner,不显示 0 值。页头在超过两个间隔没有成功数据时显示 `Stale`。
+- 曲线与表格区域当时为占位文字;曲线网格在第 4 步替换,表格留给第 5–6 步。
+- 无头测试:
+  - 模块测试:健康带显示状态与计数、部分失败保留旧数据、403 才出现 Retry、首帧/暂停不是 Green、过期判定、页头控件可达(暂停/恢复、刷新、间隔菜单)、300 点缓冲不增长、坏 node stats body 视为失败、401/403 与 5xx 分类。
+  - `Console` 集成测试(`httpmock`):切到 Monitoring 立即请求两个端点;暂停后 20 秒内不再请求;恢复后立即请求;切回 Console 后停止;返回后立即请求;403 端点跳过后续 tick,Retry 后重新请求。测试使用 `cx.executor().allow_parking()`,因为真实 HTTP 响应从客户端的线程返回。
+
+**未在真实窗口验证**:窗口失活/恢复的观察器路径只按源码实现,无头测试覆盖的是暂停与切页;真实窗口切到后台时是否立即触发 `observe_window_activation` 尚未人工验证。
+
+### 第 4 步:曲线网格
+
+已实现(`crates/es-deck/src/monitoring.rs`):
+
+- 五张卡片,顺序固定:CPU、JVM heap、Disk 取节点最大值,Indexing、Search 取各节点增量的合计。标题直接写成 `CPU (max node)` / `Indexing (sum)`。
+- 每张卡片用 `LineChart`:`x` 是样本时间(相对当前时刻的 `-2m` / `12s ago`),`y` 是算好的值;百分比图固定 `y_domain(0,100)`,吞吐图按窗口峰值从 0 起量程(峰值为 0 时保底 1)。线条一律 `linear`,避免自然曲线在稀疏点上造出不存在的走势。
+- 交互与无障碍:显式唯一 `id`(同源多图共享默认 id 会串 hover 和缓存)、`interactive(true)`、tooltip 标题为样本年龄、值为带单位文本;`accessibility_label` 形如 `CPU (max node), last 5 minutes, latest 42%`。颜色只用主题的 `chart_1..chart_5`,黄/红保留给健康语义。
+- 窗口:默认 5 分钟,可切 1 / 5 / 15 分钟;控件是 `Last 5m` 下拉,只过滤已有缓冲,不发请求。窗口按最新样本回溯,暂停后仍显示暂停前那段数据。
+- 空态:没有样本时显示 `Waiting for the first sample.`;有样本但该指标缺失时显示 `No data in this window.`;少于两个点时显示 `Waiting for more samples.`(速率图的首个点也是单点,同样不画线);暂停时显示 `Sampling is paused.`。单点或空数据不画假曲线。
+- 布局:卡片 `flex_1 + min_w(300px)` 放在 `flex_wrap` 网格里,宽时两列、窄时一列;网格区超过可用高度时纵向滚动。无头测试用元素 bounds 断言宽窗口下 CPU 与 JVM heap 在同一行,窄窗口换行尚未人工验证。
+- 测试:模块表驱动/无头测试覆盖最热节点与吞吐合计、窗口回溯与跨窗口首点的速率、单点空态、两列图的出现与宽布局、300 点绘制、窗口切换与无障碍标签文本。
+
+### 第 5 步:节点表
+
+已实现(`crates/es-client/src/monitoring.rs`、`crates/es-deck/src/monitoring.rs`):
+
+- `es-client` 新增 `node_rates(prev, cur, elapsed)`:与 `rates` 相同的规则(只配两个样本里都有的节点、计数回退按 0 处理、用实际墙钟差),但按节点 id 返回;`rates` 改为对这些结果求和,规则只写一份。
+- 行数据来自最近一次成功的 `_nodes/stats` 响应,速率与上一个节点响应及其时间配对,因此某个 tick 的健康接口失败不影响节点表的速率。名称缺失时回退到节点 id;`heap_used_percent` / `disk_used_percent` 沿用 `es-client` 的派生规则;非有限的数值当作缺失,显示 `—` 而不是 `NaN`。行按名称排序(忽略大小写,同名字段用 id 决定顺序),避免响应对象顺序让表格跳动。
+- 表格用 `DataTable` + 自定义 `NodeTable` delegate,不复用 `HitsTable`:列为 Node / Roles / CPU / Heap / Disk / Indexing/s / Search/s,数字右对齐;Roles 用弱化前景;名称或角色可能被省略时悬停给出完整值。排序、列移动与列宽调整关闭,首版只按名称排序。
+- 无障碍:`DataTable` 以 `Nodes` 命名;每个单元格实现 `cell_label`,屏幕阅读器读到的值与画面一致;行名由各单元格标签拼接。空态按情况显示 `Waiting for node stats.` / `The cluster reported no nodes.` / `Sampling is paused.`。
+- 布局:表格视口固定 240px,由表格自己纵向/横向滚动;页面详情区只保留一个外层纵向滚动容器(表格自身的行视口除外),图表网格不再单独滚动,这样图表与表格可以同时存在。表格上方显示节点数;行数不设上限,由表格虚拟化处理。
+- 窄窗口:窗口宽度低于 960px 时隐藏 Roles 列,再窄时由表格横向滚动。宽度通过 `Context::observe_window_bounds` 观察;只在列集合真正变化时 `refresh`,避免每个 tick 重置列布局。无头测试把窗口缩到 800px 再放大,断言 7 → 6 → 7 列且隐藏的是 Roles。
+
+300 点缓冲已被图表读取;真实窗口中的 300 点性能与换行效果仍待人工确认。
+
+### 第 6 步:索引表、慢 tick 与部分失败降级
+
+已实现(`crates/es-deck/src/monitoring.rs`):
+
+- 慢 tick:采样循环里维护"剩余快 tick 数",初值为 0,所以连接、恢复采样、切换间隔或点 Refresh 后的第一次 tick 同时请求 4 个接口;慢 tick 执行后置为 5,之后每个快 tick 减一,第 6 个快 tick 再次执行慢 tick。按次数而不是墙钟计算,与设计的"慢 tick = 6 个快 tick"一致,也让无头测试可以确定地推进。任一慢接口都不与自己的上一次请求重叠:整个 tick 先等待全部请求返回,再进入下一次计时。
+- 慢接口:并行请求 `GET /_stats/docs,store,indexing,search` 与 `GET /_cluster/health?level=indices&filter_path=indices`;解析在后台任务里,响应必须带 `indices` 对象,否则算失败而不是"没有索引"。
+- 合并:两边各自的最后一次成功响应独立保存,再用 `merge_indices` 按索引名合并。一边超时/5xx/403 时,另一边的新数据照常进入表格;失败那一边提供的列显示 `—`,并在表下方标出原因与最后成功时间。慢接口的 403/401 只停用它自己,直到用户点 Retry;超时/5xx 保留旧数据,并在这个接口的下一个慢 tick(最多 30 秒后)重试,不会因为一次失败就按快 tick 反复请求。
+- 索引表:列为 Index / Health / Docs / Storage / Primary shards / Replica shards;默认按存储降序(无大小的行排最后,同大小按名称),这是设计指定的排序。文档数在 1 万以内显示精确值,更大时用 k/M/B;存储沿用左树的 `format_size`。
+- 过滤:表格上方一个 `Input`,按名称子串、忽略大小写过滤已取到的行,不发请求;行数标签在过滤时显示 "1 of 3 indices"。过滤无匹配与"集群没有索引"是两种不同的空态,暂停时另有说明。
+- 无障碍:表格以 `Indices` 命名,每个单元格的 `cell_label` 与画面一致(健康状态是文字 `Green / Yellow / Red / Unknown`,颜色只是补充),过滤框有 `Filter indices`,空态与失败行都可被读到。
+- 窄窗口:与节点表同一阈值(960px),同时隐藏 Primary shards 与 Replica shards 两列;Health 与 Docs/Storage 保留,再窄时由表格横向滚动。
+- 测试:模块测试覆盖存储排序与过滤、窄列集合、坏响应判定、慢 tick 计数(含 Retry 立即到期)、索引表单元格/排序/过滤/空态、单侧慢接口失败与 Retry;`Console` 集成测试用 `httpmock` 断言首 tick 请求 4 个接口,随后 5 个快 tick 内不再请求索引接口,第 6 个快 tick 才请求。
+
+尚未实现:真实大集群上的响应大小与耗时;两个慢接口在真实窗口中的滚动与过滤手感也未人工验证。
+
+### 第 7 步:真实集群 fixture 与 `it-cluster`
+
+已实现:
+
+- **fixture**:`crates/es-client/tests/fixtures/monitoring/{7x,8x}/` 保存四个接口的真实响应,采集自
+  7.17.29 与 8.19.25 单节点集群。提交前替换了集群名、节点 id/名字、地址与文件系统路径,并只保留
+  `it-cluster-a`、`it-cluster-b` 两个测试索引;采集命令与脱敏规则见同目录 README。
+- **fixture 测试**(`monitoring_fixtures.rs`,3 个):两个版本各解析 health / nodes / stats /
+  index health,断言页面读取的每个字段存在、两个索引合并后文档数 / 存储 / 主分片正确;第三个测试
+  检查两份 fixture 仍来自不同版本。
+- **`it-cluster`**:`crates/es-client/tests/it_cluster.rs` 由 feature `it-cluster` 启用,读
+  `ES_DECK_IT_7X_URL` / `ES_DECK_IT_8X_URL`(可选 `_USER` / `_PASS`)。对每个集群断言版本 major、
+  建索引、写一条文档、等绿色,再断言四个接口 200 且解析结果与合并行正确,最后删除索引。缺少地址时
+  直接失败,不静默跳过。`tests/it-cluster/docker-compose.yml` 与 README 提供 7.17.29 / 8.19.25 的
+  一次性集群;本机没有 Docker daemon,这一步用官方 tarball 集群验证。
+- **规模测试**:`monitoring_scale.rs` 合成 1000 节点与 5000 索引,单次解析后报告耗时,不设时间断言。
+
+实测结论(2026-12-03,本机):
+
+| 项目 | 7.17.29 | 8.19.25 |
+|---|---|---|
+| health 响应 | 389 B | 419 B |
+| nodes 响应 | 7.2 KB | 9.8 KB |
+| stats 响应 | 3.9 KB | 6.4 KB |
+| index health 响应 | 393 B | 1.6 KB |
+| `it-cluster` | 通过 | 通过 |
+
+- 两个版本都返回页面读取的全部字段;字段差异都不影响解析:8.x health 多 `unassigned_primary_shards`;
+  8.x 节点的 `indices` 计数多 `dense_vector`、`sparse_vector`、`bulk`、`mappings`;8.x `_stats` 的
+  `indexing` 多 `write_load` 与 `index_failed_due_to_version_conflict`;7.x 的 bulk 响应仍带 `_type`。
+- 403:用只授予一个索引读权限的角色请求四个接口,均返回 403,错误体给出的 action 依次是
+  `cluster:monitor/health`、`cluster:monitor/nodes/stats`、`indices:monitor/stats`、
+  `cluster:monitor/health`,与界面的 cluster monitor / index monitor 提示一致。
+- 合成大响应的解析耗时:`nodes` 405,714 B / 1000 节点、`stats` 720,594 B / 5000 索引、索引健康
+  385,013 B / 5000 索引。debug 构建 30.5 / 50.7 / 20.2 ms,合并 5.6 ms;release 构建 12.8 / 14.3 /
+  3.9 ms,合并 2.3 ms。这是单机测量,不是基准;真实大集群的响应大小、网络与 UI 渲染仍未测。
+

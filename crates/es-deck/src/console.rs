@@ -62,6 +62,8 @@ use crate::library::{Changed, Library};
 use crate::lsp_client::LspClient;
 use crate::menu_bar::MenuBar;
 use crate::menu_look;
+use crate::monitoring::Monitoring;
+use crate::navigation::{Page, RailFocus, ShowConsole, ShowMonitoring};
 use crate::paint::{self, Paint};
 use crate::palette;
 use crate::schema_source;
@@ -293,6 +295,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(NEW_CONSOLE_KEY, NewConsole, None),
         KeyBinding::new(CLOSE_TAB_KEY, CloseTab, None),
         KeyBinding::new(REOPEN_TAB_KEY, ReopenTab, None),
+        KeyBinding::new(CONSOLE_PAGE_KEY, ShowConsole, None),
+        KeyBinding::new(MONITORING_PAGE_KEY, ShowMonitoring, None),
+        KeyBinding::new(HISTORY_PAGE_KEY, ShowHistory, None),
+        KeyBinding::new(SETTINGS_PAGE_KEY, OpenSettings, None),
         KeyBinding::new(SETTINGS_KEY, OpenSettings, None),
         KeyBinding::new(PALETTE_KEY, ShowPalette, None),
         #[cfg(target_os = "macos")]
@@ -363,6 +369,28 @@ const CLOSED_TABS_KEPT: usize = 10;
 pub(crate) const SETTINGS_KEY: &str = "cmd-,";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const SETTINGS_KEY: &str = "ctrl-,";
+
+/// The rail's pages and dialogs, in rail order. These are window-wide, so they use no editor
+/// context and are checked before any text input consumes the key.
+#[cfg(target_os = "macos")]
+const CONSOLE_PAGE_KEY: &str = "cmd-1";
+#[cfg(not(target_os = "macos"))]
+const CONSOLE_PAGE_KEY: &str = "ctrl-1";
+
+#[cfg(target_os = "macos")]
+const MONITORING_PAGE_KEY: &str = "cmd-2";
+#[cfg(not(target_os = "macos"))]
+const MONITORING_PAGE_KEY: &str = "ctrl-2";
+
+#[cfg(target_os = "macos")]
+const HISTORY_PAGE_KEY: &str = "cmd-3";
+#[cfg(not(target_os = "macos"))]
+const HISTORY_PAGE_KEY: &str = "ctrl-3";
+
+#[cfg(target_os = "macos")]
+const SETTINGS_PAGE_KEY: &str = "cmd-4";
+#[cfg(not(target_os = "macos"))]
+const SETTINGS_PAGE_KEY: &str = "ctrl-4";
 
 /// Not Ctrl/Cmd+K: that starts the editor's chords (documentation, fold, unfold), and a binding
 /// that is also the first stroke of a chord would wait for a second stroke before it fired.
@@ -717,6 +745,9 @@ pub struct Console {
     summary: Option<Summary>,
     /// The connected cluster; `None` until a connection succeeds.
     http: Option<Arc<Client>>,
+    /// Incremented whenever the connection changes or is dropped. Background work and dialogs
+    /// started against a previous connection compare it before acting on the current one.
+    generation: u64,
     response: Entity<EditorState>,
     /// The side panel's text. A read-only editor rather than a text element, so the document has
     /// line numbers, folding, selection and the same colors as the Data Browser's detail panel.
@@ -747,6 +778,14 @@ pub struct Console {
     catalog: Option<Task<()>>,
     history_list: Entity<ListState<HistoryList>>,
     view: View,
+    /// The window-level page the rail shows. Tabs and the editor belong to `Console` and keep
+    /// their state while another page is shown.
+    page: Page,
+    /// The rail buttons' focus handles, so a page switch can leave focus on the page's button.
+    rail_focus: RailFocus,
+    /// The Monitoring page. It owns its clock and requests, so hiding the page stops them without
+    /// touching the console's tabs, editor or response.
+    monitoring: Entity<Monitoring>,
     /// How the editor and the response share their height.
     result_layout: ResultLayout,
     /// The editor/response split, owned here so its sizes survive the other layouts.
@@ -1085,6 +1124,7 @@ impl Console {
         .detach();
         let config_dir = connections.parent().map(PathBuf::from).unwrap_or_default();
         let panel = cx.new(|cx| ConnectPanel::new(connections, window, cx));
+        let monitoring = cx.new(|cx| Monitoring::new(window, cx));
         cx.subscribe(&panel, |this, _, done: &Connected, cx| {
             this.connected(done, cx)
         })
@@ -1115,6 +1155,7 @@ impl Console {
             panel,
             summary: None,
             http: None,
+            generation: 0,
             response,
             detail_view,
             detail_paint,
@@ -1131,6 +1172,9 @@ impl Console {
             catalog: None,
             history_list,
             view: View::Table,
+            page: Page::default(),
+            rail_focus: RailFocus::new(cx),
+            monitoring,
             result_layout: ResultLayout::Split,
             split,
             tree_split,
@@ -1275,6 +1319,12 @@ impl Console {
 
     /// Runs the request under the cursor; a request already in flight is cancelled first.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The console's commands stay bound window-wide, but a hidden page must not run a
+        // request the user cannot see. Send is the one with side effects; the rest only edit
+        // text the user has to reveal first.
+        if self.page != Page::Console {
+            return;
+        }
         // The filter box of a Data Browser shares the key context; its keys are not console keys.
         if self.browsers.contains_key(&self.active) {
             return;
@@ -1308,6 +1358,39 @@ impl Console {
         }
     }
 
+    /// Why a request confirmed in a dialog can no longer run, or `None` when it still can. The
+    /// dialog stays open across connection switches, page changes and tab changes, so the checks
+    /// `send` made must be repeated against the state the confirm button sees.
+    fn confirm_blocked(
+        &self,
+        generation: u64,
+        tab: &str,
+        req: &Request,
+    ) -> Option<(&'static str, &'static str)> {
+        if self.generation != generation {
+            return Some((
+                "Connection changed",
+                "The request was not sent. Choose the connection again.",
+            ));
+        }
+        if self.page != Page::Console {
+            return Some((
+                "Console hidden",
+                "The request was not sent. Open the Console page and send it again.",
+            ));
+        }
+        if self.active != tab {
+            return Some((
+                "Console changed",
+                "The request was not sent. Send it again from this console.",
+            ));
+        }
+        if self.readonly && es_dsl_core::is_write(&req.method, &req.path) {
+            return Some(("Readonly is on", "This request would change the cluster."));
+        }
+        None
+    }
+
     /// Asks before a destructive request runs; the request is sent only on the confirm button.
     fn confirm(
         &mut self,
@@ -1318,8 +1401,11 @@ impl Console {
     ) {
         let this = cx.entity();
         let line = format!("{} {}", req.method, req.path);
+        let generation = self.generation;
+        let tab = self.active.clone();
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
             let (this, req) = (this.clone(), req.clone());
+            let tab = tab.clone();
             alert
                 .title(danger.title.clone())
                 .description(line.clone())
@@ -1327,11 +1413,18 @@ impl Console {
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     let req = req.clone();
+                    let tab = tab.clone();
                     this.update(cx, |this, cx| {
-                        // The connection may have been dropped or switched while the dialog was open.
-                        if let Some(http) = this.http.clone() {
-                            this.dispatch(http, req, window, cx);
+                        if let Some((title, message)) = this.confirm_blocked(generation, &tab, &req)
+                        {
+                            this.fail(window, title, message, cx);
+                            return;
                         }
+                        let Some(http) = this.http.clone() else {
+                            this.fail(window, "Not connected", "Choose a connection first.", cx);
+                            return;
+                        };
+                        this.dispatch(http, req, window, cx);
                     });
                     true
                 })
@@ -1604,7 +1697,7 @@ impl Console {
             Some(hover) => {
                 let request = hover_card::request_lines(&text, hover.range.start);
                 self.hover_card.update(cx, |card, cx| {
-                    let asked_at = card.revision();
+                    let asked_at = card.begin();
                     card.show(asked_at, hover.range, request, hover.markdown.into(), cx);
                     card.expand(cx);
                 });
@@ -1863,10 +1956,15 @@ impl Console {
             return;
         };
         let meta = self.meta.clone();
+        let generation = self.generation;
         // Opened from a list click, the window is busy with that event; see `open_console`.
         cx.spawn(async move |this, cx| {
             let _ = window.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
+                    // The connection may have changed before the window was free.
+                    if this.generation != generation {
+                        return;
+                    }
                     let browser = cx.new(|cx| DataBrowser::new(target, http, meta, window, cx));
                     this.browsers.insert(key.clone(), browser);
                     this.activate_browser(key, cx);
@@ -1939,9 +2037,9 @@ impl Console {
         self.save_active(cx);
         let closed = self.tabs.remove(ix);
         let browsing = self.browsers.remove(&closed).is_some();
-        if browsing {
-            self.panes.remove(&closed);
-        }
+        // A pane holds the whole response body, which is not bounded by the shown length, and a
+        // closed tab is rebuilt empty when reopened. Keeping it would grow with every closed tab.
+        self.panes.remove(&closed);
         self.remember_closed(closed, browsing, cx);
         if closed_active {
             // The tab is gone: while it is still `active`, the next save would store the editor's
@@ -2628,10 +2726,13 @@ impl Console {
 
     /// Drops the connection: stops refreshing and cancels whatever is in flight.
     fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
         // Keep the text with the connection it was typed in while that name still exists.
         self.save_active(cx);
         (self.http, self.summary, self.meta) = (None, None, None);
-        (self.refresh, self.catalog, self.sending) = (None, None, None);
+        (self.refresh, self.catalog, self.sending, self.schema_load) = (None, None, None, None);
+        self.monitoring
+            .update(cx, |monitoring, cx| monitoring.reset(cx));
         (self.online, self.run) = (false, Run::Idle);
         // Tabs, panes and the response belong to the connection. Without one only the default tab
         // remains, so a click cannot load an empty console over the draft; the old response must
@@ -2654,7 +2755,7 @@ impl Console {
         cx.notify();
     }
 
-    fn show_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let list = self.history_list.clone();
         let console = cx.entity();
         window.open_dialog(cx, move |dialog, window, _| {
@@ -2742,6 +2843,26 @@ impl Console {
         });
     }
 
+    /// Switches the window between the rail's pages. The console is not torn down when hidden:
+    /// its tabs, editor text and in-flight request are still there when the user comes back.
+    /// Focus follows the rail button so keys cannot keep reaching the page that is no longer shown.
+    pub(crate) fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == page {
+            window.focus(self.rail_focus.page(page), cx);
+            return;
+        }
+        self.page = page;
+        // The page owns its sampling clock. Hand it the current connection on every switch (a
+        // test or a reconnect may have changed it) and tell it whether it is now visible.
+        let (page, http) = (self.page, self.http.clone());
+        self.monitoring.update(cx, |monitoring, cx| {
+            monitoring.set_client(http, cx);
+            monitoring.set_active(page == Page::Monitoring, window, cx);
+        });
+        window.focus(self.rail_focus.page(page), cx);
+        cx.notify();
+    }
+
     /// Does what a confirmed palette row stands for, by calling the same methods the menu and the
     /// keys reach.
     fn run_pick(&mut self, pick: palette::Pick, window: &mut Window, cx: &mut Context<Self>) {
@@ -2816,6 +2937,10 @@ impl Console {
                     .child(line(NEW_CONSOLE_KEY, "Open a new console in a tab"))
                     .child(line(REOPEN_TAB_KEY, "Reopen the tab closed last"))
                     .child(line(PALETTE_KEY, "Open the command palette"))
+                    .child(line(CONSOLE_PAGE_KEY, "Show the Console page"))
+                    .child(line(MONITORING_PAGE_KEY, "Show the Monitoring page"))
+                    .child(line(HISTORY_PAGE_KEY, "Open history"))
+                    .child(line(SETTINGS_PAGE_KEY, "Open settings"))
                     .child(line(
                         HOVER_KEY,
                         "Show documentation for the word at the cursor",
@@ -2830,7 +2955,7 @@ impl Console {
         });
     }
 
-    fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::settings::show(cx.weak_entity(), window, cx);
     }
 
@@ -2968,6 +3093,8 @@ impl Console {
 
     /// Restarts completion against the cluster that just answered, and keeps its metadata fresh.
     fn connected(&mut self, done: &Connected, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
         let started = LspClient::start(
             Index::clone(&self.index),
             Some(done.version),
@@ -2978,6 +3105,9 @@ impl Console {
         self.client = client.clone();
         self.cluster_version = Some(done.version);
         self.http = Some(done.client.clone());
+        self.monitoring.update(cx, |monitoring, cx| {
+            monitoring.set_client(Some(done.client.clone()), cx)
+        });
         self.online = true;
         self.refresh_history(cx);
         self.refresh_saved(cx);
@@ -2997,17 +3127,31 @@ impl Console {
         self.schema_load = Some(cx.spawn(async move |this, cx| {
             let loaded = cx.background_spawn(schema_source::load(dir, version)).await;
             let Some(index) = loaded else { return };
-            let _ = this.update(cx, |this, cx| this.use_index(index, version, fields, cx));
+            let _ = this.update(cx, |this, cx| {
+                // A connection made while the index was loading owns the completion state now.
+                if this.generation == generation {
+                    this.use_index(index, version, fields, cx);
+                }
+            });
         }));
         let (http, meta) = (done.client.clone(), done.meta.clone());
         self.meta = Some(meta.clone());
         self.refresh = Some(cx.spawn(async move |this, cx| {
             let mut tick = 0u32;
             loop {
-                // Nothing is polled while the app is in the background; the first tick back catches up.
+                // Nothing is polled while the app is in the background or the Console page is
+                // hidden; the first tick back catches up.
                 if cx.update(|cx| cx.active_window().is_none()) {
                     cx.background_executor().timer(REFRESH_EVERY).await;
                     continue;
+                }
+                match this.update(cx, |this, _| this.page == Page::Console) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        cx.background_executor().timer(REFRESH_EVERY).await;
+                        continue;
+                    }
+                    Err(_) => return,
                 }
                 // A failed refresh keeps the previous data; the next tick retries.
                 let reached = meta.refresh(&http).await.is_ok();
@@ -3270,6 +3414,10 @@ fn install(state: &mut EditorState, client: &Arc<LspClient>, card: &Entity<Hover
 impl Console {
     fn render_titlebar(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
+        // The toolbar acts on the REST console (tree, save, history, readonly). Monitoring will
+        // get its own page header; until then the command group would act on a page it cannot see.
+        let toolbar =
+            (self.page == Page::Console).then(|| self.render_toolbar(cx).into_any_element());
         // The title bar is window chrome, not an island: it uses the same ground as the gutters
         // so the top edge and the panels below read as one window.
         TitleBar::new()
@@ -3292,7 +3440,7 @@ impl Console {
                 .child(crumbs)
             })
             .child(div().flex_1())
-            .child(self.render_toolbar(cx))
+            .when_some(toolbar, |this, toolbar| this.child(toolbar))
     }
 
     /// Where the window is: the active tab's target or request — or, while the user is picking a
@@ -3317,7 +3465,19 @@ impl Console {
         // The steps of the path, outermost first; separators go between them below so the path
         // never starts or ends on one.
         let mut steps: Vec<AnyElement> = Vec::new();
-        if let Some(crumb) = tree {
+        if self.page == Page::Monitoring {
+            // The page owns the body below the title bar, so its crumb replaces the console's
+            // request path instead of extending it.
+            steps.push(
+                context_crumb(
+                    "crumb-page",
+                    Page::Monitoring.icon(),
+                    Page::Monitoring.title().into(),
+                    muted,
+                )
+                .into_any_element(),
+            );
+        } else if let Some(crumb) = tree {
             steps.push(
                 context_crumb(
                     "crumb-folder",
@@ -3925,6 +4085,21 @@ impl Console {
                 .child(chip)
                 .into_any_element(),
         )
+    }
+
+    /// The Monitoring page. Without a connection it offers the same connections the console's
+    /// disconnected state does; with one, the page's own view owns the sampling and rendering.
+    fn render_monitoring(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> AnyElement {
+        if self.http.is_none() {
+            return div()
+                .size_full()
+                .overflow_hidden()
+                .rounded(cx.theme().radius_lg)
+                .bg(surfaces.panel)
+                .child(self.render_disconnected(cx))
+                .into_any_element();
+        }
+        self.monitoring.clone().into_any_element()
     }
 
     /// Without a connection the editor is not shown at all: a live-looking console over a cluster
@@ -4569,11 +4744,31 @@ impl Render for Console {
             }))
             .on_action(cx.listener(|this, _: &CancelRequest, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &OpenDocs, _, cx| this.open_docs(cx)))
-            .on_action(cx.listener(|this, _: &NextTab, _, cx| this.cycle_tab(1, cx)))
-            .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.cycle_tab(-1, cx)))
-            .on_action(cx.listener(|this, _: &NewConsole, _, cx| this.new_console(cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.close_active_tab(cx)))
-            .on_action(cx.listener(|this, _: &ReopenTab, _, cx| this.reopen_closed_tab(cx)))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                if this.page == Page::Console {
+                    this.cycle_tab(1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PreviousTab, _, cx| {
+                if this.page == Page::Console {
+                    this.cycle_tab(-1, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewConsole, _, cx| {
+                if this.page == Page::Console {
+                    this.new_console(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
+                if this.page == Page::Console {
+                    this.close_active_tab(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReopenTab, _, cx| {
+                if this.page == Page::Console {
+                    this.reopen_closed_tab(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleTree, _, cx| {
                 this.sidebar_open = !this.sidebar_open;
                 cx.notify();
@@ -4581,6 +4776,16 @@ impl Render for Console {
             .on_action(cx.listener(|this, _: &ToggleReadonly, _, cx| this.toggle_readonly(cx)))
             .on_action(
                 cx.listener(|this, _: &ShowHistory, window, cx| this.show_history(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowConsole, window, cx| {
+                    this.show_page(Page::Console, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowMonitoring, window, cx| {
+                    this.show_page(Page::Monitoring, window, cx)
+                }),
             )
             .on_action(
                 cx.listener(|this, _: &ShowPalette, window, cx| this.show_palette(window, cx)),
@@ -4595,13 +4800,27 @@ impl Render for Console {
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .child(self.render_titlebar(surfaces, cx))
             .child(
-                // The tree keeps its width: a drag on another handle never takes space from it. Panels clip their content and the editors do not wrap, so a narrower panel
-                // hides text instead of reflowing it.
+                // The rail is window-level navigation; it stays put when the page below changes.
                 div()
                     .flex_1()
                     .min_h_0()
-                    .p_2()
-                    .child(if self.http.is_some() {
+                    .flex()
+                    .child(crate::navigation::rail(
+                        self.page,
+                        &self.rail_focus,
+                        surfaces,
+                        cx,
+                    ))
+                    .child(
+                        // The tree keeps its width: a drag on another handle never takes space from it. Panels clip their content and the editors do not wrap, so a narrower panel
+                        // hides text instead of reflowing it.
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .p_2()
+                            .child(if self.page == Page::Monitoring {
+                                self.render_monitoring(surfaces, cx)
+                            } else if self.http.is_some() {
                         split
                             .child(
                                 // The tabs belong to the editor and the response together, so they
@@ -4793,6 +5012,7 @@ impl Render for Console {
                             .child(self.render_disconnected(cx))
                             .into_any_element()
                     }),
+                    ),
             )
             .child(self.render_status(surfaces, cx))
     }
@@ -4835,6 +5055,7 @@ mod tests {
     use gpui_kit::TestAppContext;
     use gpui_kit::component::ThemeMode;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use httpmock::prelude::*;
 
     /// Real editor, real provider, real server: typing a key prefix opens the menu and Enter inserts the key.
     #[gpui_kit::test]
@@ -6690,12 +6911,15 @@ mod tests {
     }
 
     /// Which of the window's menus is open (File, Request, View, Help are 0 to 3).
+    #[cfg(not(target_os = "macos"))]
     fn open_menu(cx: &mut TestAppContext, console: &Entity<Console>) -> Option<usize> {
         cx.update(|cx| console.read(cx).menu_bar.read(cx).open_index())
     }
 
+    // macOS uses the system menu bar, so the window bar and its tests exist only elsewhere.
     /// The window's own menu bar behaves like a menu bar: a press opens a menu, pointing at another
     /// moves the open one along, Right and Left step through them, and Escape closes it.
+    #[cfg(not(target_os = "macos"))]
     #[gpui_kit::test]
     fn the_menu_bar_opens_on_press_follows_the_pointer_and_steps_with_the_arrows(
         cx: &mut TestAppContext,
@@ -6733,6 +6957,7 @@ mod tests {
     }
 
     /// Pointing at a closed bar opens nothing: hover only moves a menu that is already open.
+    #[cfg(not(target_os = "macos"))]
     #[gpui_kit::test]
     fn hovering_the_closed_menu_bar_opens_nothing(cx: &mut TestAppContext) {
         let (window, console) = console_window(cx);
@@ -6747,6 +6972,7 @@ mod tests {
 
     /// A trigger is a tab stop: Enter on the focused one opens its menu, so the bar works without
     /// a pointer, as the kit's buttons did.
+    #[cfg(not(target_os = "macos"))]
     #[gpui_kit::test]
     fn a_focused_menu_opens_from_the_keyboard(cx: &mut TestAppContext) {
         let (window, console) = console_window(cx);
@@ -8395,5 +8621,562 @@ mod tests {
             assert_eq!(state.value(), SAMPLES[0].1);
             assert_eq!(state.cursor(), SAMPLES[0].1.len());
         });
+    }
+
+    /// The rail is a named navigation landmark whose buttons switch the page, keep focus on the
+    /// button that was pressed, and leave the console's editor alive while it is hidden.
+    #[gpui_kit::test]
+    fn the_rail_switches_pages_without_tearing_the_console_down(cx: &mut TestAppContext) {
+        // Switching to Monitoring starts a real request against the test connection, whose
+        // completion arrives from the HTTP client's thread.
+        cx.executor().allow_parking();
+        let (window, console) = console_window(cx);
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| state.set_value("GET /_search", window, cx));
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("navigation-rail").role(),
+                Some(Role::Navigation),
+                "the rail is a navigation landmark"
+            );
+            let rail_width = window.find("navigation-rail").bounds().size.width.as_f32();
+            assert!(
+                (rail_width - 48.0).abs() < 1.0,
+                "the rail is one icon column wide, got {rail_width}"
+            );
+            for label in ["Console", "Monitoring", "History", "Settings"] {
+                assert!(
+                    window.try_find_by_label(label).is_some(),
+                    "the rail names {label}"
+                );
+            }
+            assert_ne!(
+                window.find("rail-console").focused(),
+                Some(true),
+                "the editor, not the rail, starts with focus"
+            );
+
+            window.click("rail-monitoring", cx);
+            window.render_frame(cx);
+            assert_eq!(console.read(cx).page, Page::Monitoring);
+            assert!(
+                window.try_find("monitoring-page").is_some(),
+                "the page is shown"
+            );
+            assert!(
+                window.try_find("editor-card").is_none(),
+                "the console is hidden, not torn down"
+            );
+            assert!(
+                window.try_find("toggle-tree").is_none(),
+                "the console toolbar leaves with its page"
+            );
+            assert_eq!(window.find("rail-monitoring").focused(), Some(true));
+            assert_eq!(window.find("crumb-page").label(), Some("Monitoring"));
+
+            window.click("rail-console", cx);
+            window.render_frame(cx);
+            assert_eq!(console.read(cx).page, Page::Console);
+            assert!(window.try_find("monitoring-page").is_none());
+            assert!(window.try_find("editor-card").is_some());
+            assert!(window.try_find("toggle-tree").is_some());
+            assert_eq!(window.find("rail-console").focused(), Some(true));
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| editor.read(cx).value().to_string()),
+            "GET /_search",
+            "the editor keeps its text while another page is shown"
+        );
+    }
+
+    /// Ctrl/Cmd+1..4 reach the same pages and dialogs as the rail.
+    #[gpui_kit::test]
+    fn the_rail_keys_switch_pages_and_open_the_dialogs(cx: &mut TestAppContext) {
+        // The Monitoring shortcut starts its sampling requests, which complete on another thread.
+        cx.executor().allow_parking();
+        let (window, console) = console_window(cx);
+        cx.update(bind_keys);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            let focus = console.read(cx).rail_focus.page(Page::Console).clone();
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(window, MONITORING_PAGE_KEY);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(console.read(cx).page, Page::Monitoring);
+            assert_eq!(window.find("rail-monitoring").focused(), Some(true));
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(window, CONSOLE_PAGE_KEY);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(console.read(cx).page, Page::Console);
+            assert_eq!(window.find("rail-console").focused(), Some(true));
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(window, HISTORY_PAGE_KEY);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Clear history").is_some(),
+                "the history shortcut opens the dialog"
+            );
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window, SETTINGS_PAGE_KEY);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Theme: Follow system").is_some(),
+                "the settings shortcut opens the dialog"
+            );
+        })
+        .unwrap();
+    }
+
+    /// History and Settings stay dialogs: the rail opens them and shows no persistent page state.
+    #[gpui_kit::test]
+    fn the_rail_opens_history_and_settings_as_dialogs(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("esdeck-rail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (window, console) = console_window_at(cx, dir.join("connections.json"));
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.click("rail-history", cx);
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Clear history").is_some());
+            assert_eq!(
+                console.read(cx).page,
+                Page::Console,
+                "opening history does not change the page"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            window.click("rail-settings", cx);
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Theme: Follow system").is_some());
+            assert_eq!(console.read(cx).page, Page::Console);
+        })
+        .unwrap();
+    }
+
+    /// The Monitoring page samples only while it is visible and running. Pausing cancels the
+    /// timer and the in-flight task; leaving the page does the same; coming back samples at once.
+    #[gpui_kit::test]
+    fn monitoring_samples_only_while_visible_and_running(cx: &mut TestAppContext) {
+        // The HTTP client completes on its own thread, and this test deliberately waits for it.
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let health = server.mock(|when, then| {
+            // The index health endpoint shares this path; the fast tick has no `level` parameter.
+            when.method(GET)
+                .path("/_cluster/health")
+                .query_param_missing("level");
+            then.status(200).body(
+                r#"{"status":"green","number_of_nodes":1,"number_of_data_nodes":1,
+                    "active_primary_shards":1,"active_shards":1,"unassigned_shards":0,
+                    "number_of_pending_tasks":0,"active_shards_percent_as_number":100.0}"#,
+            );
+        });
+        let nodes = server.mock(|when, then| {
+            when.method(GET)
+                .path("/_nodes/stats/os,jvm,fs,indices,thread_pool");
+            then.status(200)
+                .body(r#"{"nodes":{"n1":{"name":"node-1","roles":["data"]}}}"#);
+        });
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        let (window, console) = console_window(cx);
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.click("rail-monitoring", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        wait_for(cx, || health.calls() >= 1 && nodes.calls() >= 1);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("monitoring-health-status").label(),
+                Some("Green"),
+                "the first sample reaches the band"
+            );
+            assert_eq!(
+                window.find("monitoring-updated").label(),
+                Some("Updated just now")
+            );
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("monitoring-pause", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .find("monitoring-updated")
+                    .label()
+                    .unwrap_or_default()
+                    .starts_with("Paused"),
+                "pausing leaves the last sample visible and stops the clock"
+            );
+        })
+        .unwrap();
+        let paused = (health.calls(), nodes.calls());
+        cx.executor().advance_clock(Duration::from_secs(20));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            (health.calls(), nodes.calls()),
+            paused,
+            "a paused page sends nothing"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("monitoring-pause", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        wait_for(cx, || health.calls() > paused.0);
+        let resumed = (health.calls(), nodes.calls());
+        assert!(resumed.1 > paused.1, "resuming samples both endpoints");
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("rail-console", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(20));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            (health.calls(), nodes.calls()),
+            resumed,
+            "a hidden page sends nothing"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("rail-monitoring", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        wait_for(cx, || health.calls() > resumed.0);
+        assert!(nodes.calls() > resumed.1);
+    }
+
+    /// A forbidden endpoint is not retried every tick, while the other endpoint keeps working.
+    /// Retry is the explicit way back and requests it once more.
+    #[gpui_kit::test]
+    fn a_forbidden_monitoring_endpoint_waits_for_retry(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let health = server.mock(|when, then| {
+            // The index health endpoint shares this path; the fast tick has no `level` parameter.
+            when.method(GET)
+                .path("/_cluster/health")
+                .query_param_missing("level");
+            then.status(403).body(r#"{"error":"no cluster monitor"}"#);
+        });
+        let nodes = server.mock(|when, then| {
+            when.method(GET)
+                .path("/_nodes/stats/os,jvm,fs,indices,thread_pool");
+            then.status(200)
+                .body(r#"{"nodes":{"n1":{"name":"node-1","roles":["data"]}}}"#);
+        });
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        let (window, console) = console_window(cx);
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.click("rail-monitoring", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        wait_for(cx, || health.calls() >= 1 && nodes.calls() >= 1);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let issue = window
+                .find("monitoring-issues")
+                .label()
+                .unwrap_or_default()
+                .to_string();
+            assert!(issue.contains("cluster monitor privilege"), "{issue}");
+            assert!(window.try_find("monitoring-retry").is_some());
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(Duration::from_secs(6));
+        wait_for(cx, || nodes.calls() >= 2);
+        assert_eq!(
+            health.calls(),
+            1,
+            "a forbidden endpoint is not polled on every tick"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.click("monitoring-retry", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        wait_for(cx, || health.calls() >= 2);
+    }
+
+    /// The index endpoints are polled on their own slower rhythm: the first tick fetches them
+    /// with the fast endpoints, then they wait six fast ticks.
+    #[gpui_kit::test]
+    fn monitoring_polls_indices_on_the_slow_tick(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let health = server.mock(|when, then| {
+            // The index health endpoint shares this path; the fast tick has no `level` parameter.
+            when.method(GET)
+                .path("/_cluster/health")
+                .query_param_missing("level");
+            then.status(200).body(
+                r#"{"status":"green","number_of_nodes":1,"number_of_data_nodes":1,
+                    "active_primary_shards":1,"active_shards":1,"unassigned_shards":0,
+                    "number_of_pending_tasks":0,"active_shards_percent_as_number":100.0}"#,
+            );
+        });
+        let nodes = server.mock(|when, then| {
+            when.method(GET)
+                .path("/_nodes/stats/os,jvm,fs,indices,thread_pool");
+            then.status(200)
+                .body(r#"{"nodes":{"n1":{"name":"node-1","roles":["data"]}}}"#);
+        });
+        let stats = server.mock(|when, then| {
+            when.method(GET).path("/_stats/docs,store,indexing,search");
+            then.status(200).body(
+                r#"{"indices":{"logs":{"total":{"docs":{"count":10},
+                    "store":{"size_in_bytes":2048}}}}}"#,
+            );
+        });
+        let index_health = server.mock(|when, then| {
+            when.method(GET)
+                .path("/_cluster/health")
+                .query_param("level", "indices")
+                .query_param("filter_path", "indices");
+            then.status(200).body(
+                r#"{"indices":{"logs":{"status":"green","number_of_shards":1,"number_of_replicas":0}}}"#,
+            );
+        });
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        let (window, console) = console_window(cx);
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.click("rail-monitoring", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        wait_for(cx, || {
+            health.calls() >= 1
+                && nodes.calls() >= 1
+                && stats.calls() >= 1
+                && index_health.calls() >= 1
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("monitoring-indices-count").label(),
+                Some("1 index")
+            );
+            assert!(
+                window.try_find_by_label("Indices").is_some(),
+                "the index table is on screen"
+            );
+        })
+        .unwrap();
+
+        let first = (stats.calls(), index_health.calls());
+        let fast_before = nodes.calls();
+        // The next slow tick is the sixth fast tick, so step the clock one fast interval at a time
+        // and let each tick complete before moving on.
+        for tick in 1..=6 {
+            cx.executor().advance_clock(Duration::from_secs(5));
+            wait_for(cx, || nodes.calls() >= fast_before + tick);
+            if tick < 6 {
+                assert_eq!(
+                    (stats.calls(), index_health.calls()),
+                    first,
+                    "the slow endpoints wait for their own tick"
+                );
+            }
+        }
+        wait_for(cx, || {
+            stats.calls() > first.0 && index_health.calls() > first.1
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_confirmed_request_is_rechecked_against_the_current_state(cx: &mut TestAppContext) {
+        let (_window, console) = console_window(cx);
+        let write = Request {
+            method: "DELETE".into(),
+            path: "/i".into(),
+            body: None,
+        };
+        let read = Request {
+            method: "GET".into(),
+            path: "/_search".into(),
+            body: None,
+        };
+        console.update(cx, |this, cx| {
+            this.active = "a".into();
+            let generation = this.generation;
+            assert!(this.confirm_blocked(generation, "a", &read).is_none());
+            assert!(
+                this.confirm_blocked(generation.wrapping_sub(1), "a", &read)
+                    .is_some()
+            );
+            assert!(this.confirm_blocked(generation, "b", &read).is_some());
+
+            this.readonly = true;
+            assert!(this.confirm_blocked(generation, "a", &write).is_some());
+            assert!(this.confirm_blocked(generation, "a", &read).is_none());
+
+            this.page = Page::Monitoring;
+            assert!(this.confirm_blocked(generation, "a", &read).is_some());
+            this.page = Page::Console;
+
+            let before = this.generation;
+            this.disconnect(cx);
+            assert_eq!(
+                this.generation,
+                before.wrapping_add(1),
+                "a dropped connection invalidates an open dialog"
+            );
+            assert!(this.confirm_blocked(generation, "a", &read).is_some());
+        });
+    }
+
+    /// The console's metadata loop is only useful while the Console page is visible; it must not
+    /// keep asking the cluster for the tree behind the Monitoring page.
+    #[gpui_kit::test]
+    fn a_hidden_console_page_stops_its_metadata_polling(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let cat = server.mock(|when, then| {
+            when.method(GET).path("/_cat/indices");
+            then.status(200).body("[]");
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/_alias");
+            then.status(200).body("{}");
+        });
+        let client = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        let done = Connected {
+            client,
+            version: [8, 19, 0],
+            meta: es_client::ClusterMeta::default(),
+            name: "polling".into(),
+            identity: es_client::Identity::default(),
+        };
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| console.update(cx, |this, cx| this.connected(&done, cx)));
+        cx.update(|cx| {
+            assert!(
+                console.read(cx).refresh.is_some(),
+                "the metadata loop started"
+            )
+        });
+        wait_for(cx, || cat.calls() >= 1);
+
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.click("rail-monitoring", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let seen = cat.calls();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            cat.calls(),
+            seen,
+            "the hidden Console page does not poll the cluster tree"
+        );
+    }
+
+    /// A closed console tab must not leave its response behind: `Pane` holds the whole body, and
+    /// the tab count is unbounded over a long session.
+    #[gpui_kit::test]
+    fn closing_a_console_tab_drops_its_response_pane(cx: &mut TestAppContext) {
+        let (_window, console) = three_tabs(cx, "Default");
+        console.update(cx, |this, _| {
+            this.panes.insert(
+                "logs".into(),
+                Pane {
+                    run: Run::Idle,
+                    hits: None,
+                    parsed: None,
+                    hidden: HashSet::new(),
+                    sort: None,
+                    detail: None,
+                    tree: None,
+                    full_body: Some("x".repeat(1024)),
+                    view: View::Json,
+                    shown: String::new(),
+                },
+            );
+        });
+        console.update(cx, |this, cx| {
+            let ix = this.tabs.iter().position(|t| t == "logs").unwrap();
+            this.close_tab(ix, cx);
+        });
+        console.read_with(cx, |this, _| {
+            assert!(
+                !this.panes.contains_key("logs"),
+                "the closed tab's response is gone"
+            );
+        });
+    }
+
+    /// Runs the test app until `done` holds, allowing a real HTTP response to arrive from the
+    /// client's runtime.
+    fn wait_for(cx: &mut TestAppContext, mut done: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the monitoring request did not arrive");
     }
 }

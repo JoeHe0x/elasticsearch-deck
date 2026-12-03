@@ -12,6 +12,7 @@ icon_assets!(
         Boxes,
         Braces,
         Brackets,
+        ChartLine,
         CircleDot,
         CircleQuestionMark,
         CircleSmall,
@@ -134,6 +135,15 @@ mod tests {
             // The Connect button in the connections dialog; without it the primary action renders
             // as a label with a blank gap.
             IconName::Plug,
+            // The navigation rail's four buttons and the Monitoring page's controls.
+            IconName::SquareTerminal,
+            IconName::ChartLine,
+            IconName::Clock,
+            IconName::Settings,
+            IconName::Pause,
+            IconName::Play,
+            IconName::RefreshCw,
+            IconName::TriangleAlert,
         ] {
             let path = name.path();
             assert!(

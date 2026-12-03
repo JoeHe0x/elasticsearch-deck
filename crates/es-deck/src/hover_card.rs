@@ -108,7 +108,10 @@ impl HoverCard {
     }
 
     /// The revision to hand back to [`Self::show`] with the answer to a question asked now.
-    pub fn revision(&self) -> u64 {
+    /// Every question gets a new one: an answer asked for before a later question must not
+    /// replace the card that later answer opens.
+    pub fn begin(&mut self) -> u64 {
+        self.revision += 1;
         self.revision
     }
 
@@ -495,6 +498,34 @@ fn markdown_view(markdown: SharedString, mode: usize) -> TextView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each question gets its own revision, so an answer for an earlier token cannot replace the
+    /// card a later question opened.
+    #[gpui_kit::test]
+    fn only_the_latest_question_can_open_the_card(cx: &mut gpui_kit::TestAppContext) {
+        let card = cx.new(|_| HoverCard::new(PathBuf::new()));
+        let (first, second) = cx.update(|cx| {
+            card.update(cx, |card, _| {
+                let first = card.begin();
+                let second = card.begin();
+                (first, second)
+            })
+        });
+        card.update(cx, |card, cx| {
+            card.show(first, 0..1, Vec::new(), "first".into(), cx);
+            assert!(!card.is_open(), "the older answer is dropped");
+            card.show(second, 0..2, Vec::new(), "second".into(), cx);
+            assert!(card.is_open());
+            assert!(card.covers(1), "the latest answer owns the card");
+        });
+
+        let stale = card.update(cx, |card, _| card.begin());
+        card.update(cx, |card, cx| card.close(cx));
+        card.update(cx, |card, cx| {
+            card.show(stale, 0..2, Vec::new(), "stale".into(), cx);
+            assert!(!card.is_open(), "a closed card stays closed");
+        });
+    }
 
     fn token(left: f32, right: f32, top: f32) -> Row {
         Row {

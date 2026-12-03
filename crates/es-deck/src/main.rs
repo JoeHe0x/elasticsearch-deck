@@ -18,6 +18,8 @@ mod library;
 mod lsp_client;
 mod menu_bar;
 mod menu_look;
+mod monitoring;
+mod navigation;
 mod paint;
 mod palette;
 mod schema_source;
