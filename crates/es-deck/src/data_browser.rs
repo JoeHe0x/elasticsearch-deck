@@ -795,7 +795,16 @@ mod tests {
                 })
             })
             .unwrap();
-        settle(cx);
+        // A refused connection to a closed local port can take a couple of seconds to be reported
+        // on Windows, so wait for the request to finish rather than for a fixed time.
+        cx.executor().allow_parking();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline
+            && cx.update(|cx| matches!(browser.read(cx).state, State::Loading))
+        {
+            std::thread::sleep(Duration::from_millis(25));
+            cx.run_until_parked();
+        }
         cx.update(|cx| match &browser.read(cx).state {
             State::Failed(m) => {
                 assert!(m.starts_with(&format!("Could not reach {url}: ")), "{m}");
