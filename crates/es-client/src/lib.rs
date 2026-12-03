@@ -42,6 +42,9 @@ pub enum Error {
     Response(String),
     #[error("request cancelled")]
     Cancelled,
+    /// The background task panicked. The payload is not carried: it may contain request data.
+    #[error("the background task panicked")]
+    Panicked,
     /// The OS credential store refused a read or write. The session can still go ahead when the
     /// secret is typed in, so callers may keep this apart from the other failures.
     #[error("the system keychain could not be accessed: {0}")]
@@ -185,9 +188,11 @@ impl<T> Future for Task<T> {
     type Output = Result<T>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0)
-            .poll(cx)
-            .map(|r| r.map_err(|_| Error::Cancelled)?)
+        Pin::new(&mut self.0).poll(cx).map(|joined| match joined {
+            Ok(result) => result,
+            Err(e) if e.is_cancelled() => Err(Error::Cancelled),
+            Err(_) => Err(Error::Panicked),
+        })
     }
 }
 
@@ -560,6 +565,18 @@ mod tests {
         let task = c.send(slow());
         task.abort();
         assert!(matches!(task.await, Err(Error::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn a_panicked_task_is_not_reported_as_cancelled() {
+        let handle = tokio::spawn(async {
+            if std::hint::black_box(true) {
+                panic!("boom");
+            }
+            Ok(())
+        });
+        let task: Task<()> = Task(handle);
+        assert!(matches!(task.await, Err(Error::Panicked)));
     }
 
     #[tokio::test]
