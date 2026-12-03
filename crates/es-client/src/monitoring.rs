@@ -60,8 +60,16 @@ pub struct NodeSample {
     /// values.
     pub indexing_total: Option<u64>,
     pub search_total: Option<u64>,
+    /// Cumulative time spent indexing and answering search requests. Together with the counters
+    /// above they give the average latency of the operations in one sampling interval.
+    pub indexing_time_millis: Option<u64>,
+    pub search_time_millis: Option<u64>,
     /// The sum of `rejected` over all thread pools, when the response has a `thread_pool` object.
     pub rejected_total: Option<u64>,
+    /// Total GC time and count over every collector. Collector names differ between JVMs and ES
+    /// versions, so the parser sums the object instead of naming collectors.
+    pub gc_time_millis: Option<u64>,
+    pub gc_count: Option<u64>,
 }
 
 impl NodeSample {
@@ -101,6 +109,25 @@ pub struct IndexStatsRow {
     pub name: String,
     pub docs: Option<u64>,
     pub store_bytes: Option<u64>,
+    /// Cumulative counters, kept so a later slow sample can compute the index's own throughput.
+    pub indexing_total: Option<u64>,
+    pub search_total: Option<u64>,
+}
+
+/// One `_stats` response: the per-index rows plus the cluster-wide totals under `_all`. The totals
+/// cost no extra request and fill the health band's documents and storage figures.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatsSample {
+    pub rows: Vec<IndexStatsRow>,
+    pub total_docs: Option<u64>,
+    pub total_store_bytes: Option<u64>,
+}
+
+/// Per-index throughput computed from two slow samples.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct IndexRate {
+    pub indexing_per_sec: Option<f64>,
+    pub search_per_sec: Option<f64>,
 }
 
 /// The per-index part of `GET /_cluster/health?level=indices`.
@@ -112,8 +139,9 @@ pub struct IndexHealth {
 }
 
 /// One row of the index table, merged from the slow `_stats` and per-index health responses.
-/// An index that appears in only one response still gets a row.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// An index that appears in only one response still gets a row. Throughput is filled by the UI
+/// from [`index_rates`], because it needs the previous slow sample.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct IndexRow {
     pub name: String,
     pub health: HealthStatus,
@@ -121,13 +149,22 @@ pub struct IndexRow {
     pub store_bytes: Option<u64>,
     pub primary_shards: Option<u32>,
     pub replica_shards: Option<u32>,
+    pub indexing_per_sec: Option<f64>,
+    pub search_per_sec: Option<f64>,
 }
 
-/// Cluster-wide indexing and search rates from two node samples.
+/// Cluster-wide rates and pressure ratios from two node samples.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rates {
     pub indexing_per_sec: Option<f64>,
     pub search_per_sec: Option<f64>,
+    /// Average time per operation over the interval, in milliseconds. Undefined when no operation
+    /// ran in the interval, so it is left empty rather than reported as zero.
+    pub indexing_latency_ms: Option<f64>,
+    pub search_latency_ms: Option<f64>,
+    /// The share of wall-clock time spent in garbage collection, in percent.
+    pub gc_percent: Option<f64>,
+    pub rejected_per_sec: Option<f64>,
 }
 
 /// `GET /_cluster/health`.
@@ -205,6 +242,23 @@ fn node_sample(id: &str, node: &Value) -> NodeSample {
                 .filter_map(|pool| as_u64(pool.get("rejected")))
                 .sum()
         });
+    let collectors = node
+        .get("jvm")
+        .and_then(|jvm| jvm.get("gc"))
+        .and_then(|gc| gc.get("collectors"))
+        .and_then(Value::as_object);
+    let gc_time_millis = collectors.map(|collectors| {
+        collectors
+            .values()
+            .filter_map(|collector| as_u64(collector.get("collection_time_in_millis")))
+            .sum()
+    });
+    let gc_count = collectors.map(|collectors| {
+        collectors
+            .values()
+            .filter_map(|collector| as_u64(collector.get("collection_count")))
+            .sum()
+    });
     NodeSample {
         id: id.to_owned(),
         name: node.get("name").and_then(Value::as_str).map(str::to_owned),
@@ -228,16 +282,27 @@ fn node_sample(id: &str, node: &Value) -> NodeSample {
         disk_available_bytes: path_u64(node, &["fs", "total", "available_in_bytes"]),
         indexing_total: path_u64(node, &["indices", "indexing", "index_total"]),
         search_total: path_u64(node, &["indices", "search", "query_total"]),
+        indexing_time_millis: path_u64(node, &["indices", "indexing", "index_time_in_millis"]),
+        search_time_millis: path_u64(node, &["indices", "search", "query_time_in_millis"]),
         rejected_total,
+        gc_time_millis,
+        gc_count,
     }
 }
 
 /// Reads the `indices` object of `GET /_stats`, sorted by name. Counters are read from `total`
 /// when present and fall back to `primaries`; a missing or non-object `indices` key yields no rows.
 pub fn parse_indices_stats(body: &str) -> Vec<IndexStatsRow> {
+    parse_stats(body).rows
+}
+
+/// Reads a whole `_stats` response: the per-index rows and the `_all` totals. The cluster totals
+/// are taken from `_all.total` (replicas included) so they agree with the rows, which also prefer
+/// `total`.
+pub fn parse_stats(body: &str) -> StatsSample {
     let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let Some(indices) = value.get("indices").and_then(Value::as_object) else {
-        return Vec::new();
+        return StatsSample::default();
     };
     let mut rows: Vec<IndexStatsRow> = indices
         .iter()
@@ -245,10 +310,23 @@ pub fn parse_indices_stats(body: &str) -> Vec<IndexStatsRow> {
             name: name.clone(),
             docs: index_metric(index, &["docs", "count"]).and_then(number_u64),
             store_bytes: index_metric(index, &["store", "size_in_bytes"]).and_then(number_u64),
+            indexing_total: index_metric(index, &["indexing", "index_total"]).and_then(number_u64),
+            search_total: index_metric(index, &["search", "query_total"]).and_then(number_u64),
         })
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
-    rows
+    let all = value.get("_all").and_then(|all| all.get("total"));
+    StatsSample {
+        rows,
+        total_docs: all
+            .and_then(|all| all.get("docs"))
+            .and_then(|docs| docs.get("count"))
+            .and_then(number_u64),
+        total_store_bytes: all
+            .and_then(|all| all.get("store"))
+            .and_then(|store| store.get("size_in_bytes"))
+            .and_then(number_u64),
+    }
 }
 
 /// `_stats` reports both aggregations; prefer the one that includes replicas.
@@ -324,30 +402,54 @@ pub fn merge_indices(
     rows.into_values().collect()
 }
 
-/// Turns the counters of two node samples into per-second rates. Nodes present in only one sample
-/// are ignored, and a counter that went backwards (a node restarted, or its stats were reset) is
-/// treated as no change instead of a negative rate. The elapsed time is the wall-clock difference
-/// between the samples, so a paused page does not invent traffic when it resumes.
+/// Turns the counters of two node samples into cluster-wide rates and pressure ratios. Nodes
+/// present in only one sample are ignored, and a counter that went backwards (a node restarted, or
+/// its stats were reset) is treated as no change instead of a negative rate. The elapsed time is
+/// the wall-clock difference between the samples, so a paused page does not invent traffic when it
+/// resumes.
+///
+/// Latency is weighted by operation count: the interval's total time is divided by its total
+/// count, not averaged per node, so a busy node's latency is not diluted by idle ones.
 pub fn rates(prev: &[NodeSample], cur: &[NodeSample], elapsed: Duration) -> Rates {
-    let mut indexing: Option<f64> = None;
-    let mut search: Option<f64> = None;
-    for rate in node_rates(prev, cur, elapsed).into_values() {
-        if let Some(value) = rate.indexing_per_sec {
-            indexing = Some(indexing.unwrap_or(0.0) + value);
-        }
-        if let Some(value) = rate.search_per_sec {
-            search = Some(search.unwrap_or(0.0) + value);
-        }
+    let seconds = elapsed.as_secs_f64();
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Rates::default();
+    }
+    let before: HashMap<&str, &NodeSample> = prev.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut indexing = Counter::default();
+    let mut search = Counter::default();
+    let mut gc_time = None;
+    let mut rejected = None;
+    for node in cur {
+        let Some(previous) = before.get(node.id.as_str()) else {
+            continue;
+        };
+        indexing.add(node.indexing_total, previous.indexing_total);
+        indexing.add_time(node.indexing_time_millis, previous.indexing_time_millis);
+        search.add(node.search_total, previous.search_total);
+        search.add_time(node.search_time_millis, previous.search_time_millis);
+        add_total(
+            &mut gc_time,
+            delta(node.gc_time_millis, previous.gc_time_millis),
+        );
+        add_total(
+            &mut rejected,
+            delta(node.rejected_total, previous.rejected_total),
+        );
     }
     Rates {
-        indexing_per_sec: indexing,
-        search_per_sec: search,
+        indexing_per_sec: indexing.per_second(seconds),
+        search_per_sec: search.per_second(seconds),
+        indexing_latency_ms: indexing.latency_ms(),
+        search_latency_ms: search.latency_ms(),
+        gc_percent: gc_percent(gc_time, elapsed),
+        rejected_per_sec: per_second(rejected, seconds),
     }
 }
 
 /// The same rate calculation as [`rates`], kept per node id. A node table shows one row per node,
-/// so the cluster total alone cannot fill its throughput columns. Nodes whose ids do not appear in
-/// both samples have no rate: a node that just joined has no counter history yet.
+/// so the cluster total alone cannot fill its throughput and pressure columns. Nodes whose ids do
+/// not appear in both samples have no rate: a node that just joined has no counter history yet.
 pub fn node_rates(
     prev: &[NodeSample],
     cur: &[NodeSample],
@@ -361,18 +463,123 @@ pub fn node_rates(
     cur.iter()
         .filter_map(|node| {
             let previous = before.get(node.id.as_str())?;
-            let rate = |now: Option<u64>, then: Option<u64>| {
-                Some(now?.saturating_sub(then?) as f64 / seconds)
-            };
+            let indexing = delta(node.indexing_total, previous.indexing_total);
+            let search = delta(node.search_total, previous.search_total);
             Some((
                 node.id.clone(),
                 Rates {
-                    indexing_per_sec: rate(node.indexing_total, previous.indexing_total),
-                    search_per_sec: rate(node.search_total, previous.search_total),
+                    indexing_per_sec: per_second(indexing, seconds),
+                    search_per_sec: per_second(search, seconds),
+                    indexing_latency_ms: latency(
+                        delta(node.indexing_time_millis, previous.indexing_time_millis),
+                        indexing,
+                    ),
+                    search_latency_ms: latency(
+                        delta(node.search_time_millis, previous.search_time_millis),
+                        search,
+                    ),
+                    gc_percent: gc_percent(
+                        delta(node.gc_time_millis, previous.gc_time_millis),
+                        elapsed,
+                    ),
+                    rejected_per_sec: per_second(
+                        delta(node.rejected_total, previous.rejected_total),
+                        seconds,
+                    ),
                 },
             ))
         })
         .collect()
+}
+
+/// Per-index throughput between two slow samples. Indices present in only one sample have no
+/// rate; the same counter-reset and zero-elapsed rules as [`rates`] apply.
+pub fn index_rates(
+    prev: &[IndexStatsRow],
+    cur: &[IndexStatsRow],
+    elapsed: Duration,
+) -> HashMap<String, IndexRate> {
+    let seconds = elapsed.as_secs_f64();
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return HashMap::new();
+    }
+    let before: HashMap<&str, &IndexStatsRow> = prev.iter().map(|n| (n.name.as_str(), n)).collect();
+    cur.iter()
+        .filter_map(|index| {
+            let previous = before.get(index.name.as_str())?;
+            Some((
+                index.name.clone(),
+                IndexRate {
+                    indexing_per_sec: per_second(
+                        delta(index.indexing_total, previous.indexing_total),
+                        seconds,
+                    ),
+                    search_per_sec: per_second(
+                        delta(index.search_total, previous.search_total),
+                        seconds,
+                    ),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// One counter pair's deltas over an interval: enough to compute both a rate and an average
+/// latency that weights each operation equally.
+#[derive(Default)]
+struct Counter {
+    count: Option<u64>,
+    time: Option<u64>,
+}
+
+impl Counter {
+    fn add(&mut self, now: Option<u64>, then: Option<u64>) {
+        add_total(&mut self.count, delta(now, then));
+    }
+
+    fn add_time(&mut self, now: Option<u64>, then: Option<u64>) {
+        add_total(&mut self.time, delta(now, then));
+    }
+
+    fn per_second(&self, seconds: f64) -> Option<f64> {
+        per_second(self.count, seconds)
+    }
+
+    fn latency_ms(&self) -> Option<f64> {
+        latency(self.time, self.count)
+    }
+}
+
+fn add_total(total: &mut Option<u64>, value: Option<u64>) {
+    if let Some(value) = value {
+        *total = Some(total.unwrap_or(0).saturating_add(value));
+    }
+}
+
+fn delta(now: Option<u64>, then: Option<u64>) -> Option<u64> {
+    Some(now?.saturating_sub(then?))
+}
+
+fn per_second(count: Option<u64>, seconds: f64) -> Option<f64> {
+    Some(count? as f64 / seconds)
+}
+
+/// Average time per operation. An interval with no operation has no meaningful average, so it
+/// stays empty; a zero would draw a latency drop that did not happen.
+fn latency(time_millis: Option<u64>, count: Option<u64>) -> Option<f64> {
+    let count = count?;
+    if count == 0 {
+        return None;
+    }
+    Some(time_millis? as f64 / count as f64)
+}
+
+fn gc_percent(time_millis: Option<u64>, elapsed: Duration) -> Option<f64> {
+    let elapsed_millis = elapsed.as_secs_f64() * 1000.0;
+    if !elapsed_millis.is_finite() || elapsed_millis <= 0.0 {
+        return None;
+    }
+    Some(time_millis? as f64 / elapsed_millis * 100.0)
 }
 
 /// The highest CPU percentage among nodes, ignoring missing and non-finite values. Overview charts
@@ -486,18 +693,25 @@ mod tests {
                 "name": "node-1",
                 "roles": ["data", "ingest"],
                 "os": { "cpu": { "percent": 42, "load_average": { "1m": 1.5 } } },
-                "jvm": { "mem": {
-                    "heap_used_percent": 55,
-                    "heap_used_in_bytes": 100,
-                    "heap_max_in_bytes": 200
-                } },
+                "jvm": {
+                    "mem": {
+                        "heap_used_percent": 55,
+                        "heap_used_in_bytes": 100,
+                        "heap_max_in_bytes": 200
+                    },
+                    "gc": { "collectors": {
+                        "young": { "collection_count": 3, "collection_time_in_millis": 40 },
+                        "old": { "collection_count": 1, "collection_time_in_millis": 10 },
+                        "G1 Concurrent GC": { "collection_count": 2, "collection_time_in_millis": 5 }
+                    } }
+                },
                 "fs": { "total": {
                     "total_in_bytes": 1000,
                     "available_in_bytes": 250
                 } },
                 "indices": {
-                    "indexing": { "index_total": 100 },
-                    "search": { "query_total": 50 }
+                    "indexing": { "index_total": 100, "index_time_in_millis": 250 },
+                    "search": { "query_total": 50, "query_time_in_millis": 100 }
                 },
                 "thread_pool": {
                     "write": { "rejected": 2 },
@@ -509,6 +723,10 @@ mod tests {
     }"#;
 
     const INDICES: &str = r#"{
+        "_all": { "total": {
+            "docs": { "count": 15 },
+            "store": { "size_in_bytes": 150 }
+        } },
         "indices": {
             "b": { "primaries": {
                 "docs": { "count": 5 },
@@ -617,7 +835,15 @@ mod tests {
         assert_eq!(first.disk_used_percent(), Some(75.0));
         assert_eq!(first.indexing_total, Some(100));
         assert_eq!(first.search_total, Some(50));
+        assert_eq!(first.indexing_time_millis, Some(250));
+        assert_eq!(first.search_time_millis, Some(100));
         assert_eq!(first.rejected_total, Some(5));
+        assert_eq!(
+            first.gc_time_millis,
+            Some(55),
+            "every collector counts, whatever the JVM names them"
+        );
+        assert_eq!(first.gc_count, Some(6));
 
         let second = &nodes[1];
         assert_eq!(second.id, "n2");
@@ -626,6 +852,8 @@ mod tests {
         assert_eq!(second.heap_used_percent(), None);
         assert_eq!(second.disk_used_percent(), None);
         assert_eq!(second.rejected_total, None);
+        assert_eq!(second.gc_time_millis, None);
+        assert_eq!(second.gc_count, None);
     }
 
     #[test]
@@ -669,9 +897,26 @@ mod tests {
         assert_eq!(rows[0].name, "a");
         assert_eq!(rows[0].docs, Some(10));
         assert_eq!(rows[0].store_bytes, Some(100));
+        assert_eq!(rows[0].indexing_total, Some(7));
+        assert_eq!(rows[0].search_total, Some(3));
         assert_eq!(rows[1].name, "b");
         assert_eq!(rows[1].docs, Some(5));
         assert_eq!(rows[1].store_bytes, Some(50));
+        assert_eq!(rows[1].indexing_total, None);
+    }
+
+    #[test]
+    fn parses_the_cluster_totals_beside_the_rows() {
+        let stats = parse_stats(INDICES);
+        assert_eq!(stats.rows.len(), 2);
+        assert_eq!(stats.total_docs, Some(15));
+        assert_eq!(stats.total_store_bytes, Some(150));
+
+        let without_all = parse_stats(r#"{"indices":{}}"#);
+        assert!(without_all.rows.is_empty());
+        assert_eq!(without_all.total_docs, None);
+        assert_eq!(without_all.total_store_bytes, None);
+        assert_eq!(parse_stats("not json"), StatsSample::default());
     }
 
     #[test]
@@ -763,6 +1008,144 @@ mod tests {
         assert_eq!(rates.search_per_sec, Some(7.5));
     }
 
+    /// Latency is the interval's total time over its total operation count. Averaging the nodes'
+    /// own averages would let a busy but fast node hide behind an idle one.
+    #[test]
+    fn latency_is_weighted_by_operation_count() {
+        let before = [
+            NodeSample {
+                id: "a".into(),
+                indexing_total: Some(0),
+                indexing_time_millis: Some(0),
+                search_total: Some(0),
+                search_time_millis: Some(0),
+                ..NodeSample::default()
+            },
+            NodeSample {
+                id: "b".into(),
+                indexing_total: Some(0),
+                indexing_time_millis: Some(0),
+                search_total: Some(0),
+                search_time_millis: Some(0),
+                ..NodeSample::default()
+            },
+        ];
+        let after = [
+            NodeSample {
+                id: "a".into(),
+                // 10 operations, 100 ms: 10 ms each.
+                indexing_total: Some(10),
+                indexing_time_millis: Some(100),
+                // 10 searches, 100 ms.
+                search_total: Some(10),
+                search_time_millis: Some(100),
+                ..NodeSample::default()
+            },
+            NodeSample {
+                id: "b".into(),
+                // 90 operations, 90 ms: 1 ms each.
+                indexing_total: Some(90),
+                indexing_time_millis: Some(90),
+                // 90 searches, 90 ms.
+                search_total: Some(90),
+                search_time_millis: Some(90),
+                ..NodeSample::default()
+            },
+        ];
+        let rates = rates(&before, &after, Duration::from_secs(5));
+        assert_eq!(rates.indexing_latency_ms, Some(1.9));
+        assert_eq!(rates.search_latency_ms, Some(1.9));
+        assert_eq!(rates.indexing_per_sec, Some(20.0));
+
+        let per_node = node_rates(&before, &after, Duration::from_secs(5));
+        assert_eq!(per_node["a"].indexing_latency_ms, Some(10.0));
+        assert_eq!(per_node["b"].indexing_latency_ms, Some(1.0));
+    }
+
+    /// No operation in the interval has no average latency; zero would draw a dip that did not
+    /// happen.
+    #[test]
+    fn latency_is_absent_when_nothing_ran() {
+        let before = [NodeSample {
+            id: "a".into(),
+            indexing_total: Some(10),
+            indexing_time_millis: Some(100),
+            ..NodeSample::default()
+        }];
+        let after = [NodeSample {
+            id: "a".into(),
+            indexing_total: Some(10),
+            indexing_time_millis: Some(100),
+            ..NodeSample::default()
+        }];
+        let rates = rates(&before, &after, Duration::from_secs(5));
+        assert_eq!(rates.indexing_per_sec, Some(0.0));
+        assert_eq!(rates.indexing_latency_ms, None);
+    }
+
+    #[test]
+    fn gc_and_rejections_are_ratios_over_the_interval() {
+        let before = [NodeSample {
+            id: "a".into(),
+            gc_time_millis: Some(100),
+            gc_count: Some(1),
+            rejected_total: Some(10),
+            ..NodeSample::default()
+        }];
+        let after = [NodeSample {
+            id: "a".into(),
+            gc_time_millis: Some(600),
+            gc_count: Some(4),
+            rejected_total: Some(30),
+            ..NodeSample::default()
+        }];
+        let rates = rates(&before, &after, Duration::from_secs(5));
+        assert_eq!(rates.gc_percent, Some(10.0), "500 ms of GC in 5000 ms");
+        assert_eq!(rates.rejected_per_sec, Some(4.0));
+
+        let per_node = node_rates(&before, &after, Duration::from_secs(5));
+        assert_eq!(per_node["a"].gc_percent, Some(10.0));
+        assert_eq!(per_node["a"].rejected_per_sec, Some(4.0));
+    }
+
+    #[test]
+    fn index_rates_compare_two_slow_samples() {
+        let stats = parse_stats(INDICES);
+        let later = StatsSample {
+            rows: vec![
+                IndexStatsRow {
+                    name: "a".into(),
+                    indexing_total: Some(17),
+                    search_total: Some(13),
+                    ..IndexStatsRow::default()
+                },
+                IndexStatsRow {
+                    name: "b".into(),
+                    indexing_total: Some(15),
+                    search_total: Some(5),
+                    ..IndexStatsRow::default()
+                },
+                IndexStatsRow {
+                    name: "new".into(),
+                    indexing_total: Some(100),
+                    search_total: Some(100),
+                    ..IndexStatsRow::default()
+                },
+            ],
+            ..StatsSample::default()
+        };
+        let rates = index_rates(&stats.rows, &later.rows, Duration::from_secs(5));
+        assert_eq!(rates["a"].indexing_per_sec, Some(2.0));
+        assert_eq!(rates["a"].search_per_sec, Some(2.0));
+        assert_eq!(
+            rates["b"].indexing_per_sec, None,
+            "b had no indexing counter in the first sample"
+        );
+        assert_eq!(rates["b"].search_per_sec, None);
+        assert!(!rates.contains_key("new"), "a new index has no history");
+        assert!(index_rates(&stats.rows, &later.rows, Duration::ZERO).is_empty());
+    }
+
     #[test]
     fn node_rates_keep_each_nodes_deltas() {
         let before = [
@@ -850,6 +1233,7 @@ mod tests {
                 let _ = parse_health(&text);
                 let _ = parse_nodes_stats(&text);
                 let _ = parse_indices_stats(&text);
+                let _ = parse_stats(&text);
                 let _ = parse_index_health(&text);
                 for end in 0..=text.len() {
                     if text.is_char_boundary(end) {
@@ -857,6 +1241,7 @@ mod tests {
                         let _ = parse_health(prefix);
                         let _ = parse_nodes_stats(prefix);
                         let _ = parse_indices_stats(prefix);
+                        let _ = parse_stats(prefix);
                         let _ = parse_index_health(prefix);
                     }
                 }
@@ -868,6 +1253,7 @@ mod tests {
                 let _ = parse_health(&text);
                 let _ = parse_nodes_stats(&text);
                 let _ = parse_indices_stats(&text);
+                let _ = parse_stats(&text);
                 let _ = parse_index_health(&text);
             }
         }
