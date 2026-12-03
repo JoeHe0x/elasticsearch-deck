@@ -750,6 +750,7 @@ Argus 的指标带是一个圆角容器里的 5 张等宽卡片,卡片由纸面�
 - `es-deck`:节点表与索引表支持行选择、双击、Details 按钮;新增节点详情、索引详情、线程池列表与分片表;分片按需并行加载,带在途/失败/过期守卫;切换连接与停止采样时清理新状态。
 - 测试:es-client 监控 25 项通过;es-deck 监控相关 34 项通过(含 Console 慢 tick 的 mock 路径更新,以及双击下钻、按需分片请求、分片表节点名与空态)。
 - 真实窗口核对(2026-12-04,本机 8.19.25):Dashboard 指标带、节点表、索引表正常绘制;选中节点打开详情,资源/JVM/线程池/IO 数值来自真实响应;索引详情按需请求分片,表格显示 `0 / Primary / Started / hefeideMacBook-Air.local / 102 / 28.2KB`;详情内滚动可用。核对时修复了线程池表头 `Completed` 换行和详情标题/副标题溢出。
+- 门禁:`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过;`ES_SPEC_SCHEMA=<8.19 schema> cargo test --workspace` 全部通过(含 `completion_cases` 与 `diagnostic_cases`)。`monitoring_samples_only_while_visible_and_running` 在并发满负载的整仓测试中出现过一次超时,单独重跑与随后整仓重跑均通过。
 
 未验证:
 
