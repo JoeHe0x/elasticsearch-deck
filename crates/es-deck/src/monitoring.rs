@@ -13,10 +13,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use es_client::monitoring::{
-    ClusterSample, HealthSample, HealthStatus, IndexHealth, IndexRate, IndexRow, NodeSample,
-    StatsSample, health_request, index_health_request, index_rates, max_cpu_percent,
-    max_disk_used_percent, max_heap_used_percent, merge_indices, node_rates, nodes_request,
-    parse_health, parse_index_health, parse_nodes_stats, parse_stats, rates, stats_request,
+    ClusterSample, HealthSample, HealthStatus, IndexHealth, IndexRate, IndexRow, NodeSample, Rates,
+    ShardRow, ShardState, StatsSample, health_request, index_health_request, index_rates,
+    max_cpu_percent, max_disk_used_percent, max_heap_used_percent, merge_indices, merge_shards,
+    node_rates, nodes_request, parse_health, parse_index_health, parse_nodes_stats,
+    parse_shard_health, parse_shard_stats, parse_stats, rates, shard_health_request,
+    shard_stats_request, stats_request,
 };
 use es_client::{Client, Request, Response};
 use gpui_kit::assets::IconName;
@@ -26,15 +28,15 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Side, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Side, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, App, AppContext as _, AsyncApp, Context, Entity, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
-    linear_color_stop, linear_gradient, px,
+    linear_color_stop, linear_gradient, px, rems,
 };
 
 use crate::surface::Surfaces;
@@ -703,6 +705,212 @@ impl TableDelegate for IndexTable {
     }
 }
 
+/// Which row a detail page was opened for. The id or name is kept rather than the row itself, so
+/// the page keeps showing the current sample instead of the values it had when it opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Detail {
+    Node(String),
+    Index(String),
+}
+
+impl NodeTable {
+    fn row(&self, row_ix: usize) -> Option<&NodeRow> {
+        self.rows.get(row_ix)
+    }
+}
+
+impl IndexTable {
+    fn row(&self, row_ix: usize) -> Option<&IndexRow> {
+        self.rows.get(row_ix)
+    }
+}
+
+/// The index detail's shard table. One row is one shard copy; unassigned copies have no node,
+/// documents or store size.
+struct ShardTable {
+    rows: Vec<ShardRow>,
+    empty: SharedString,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShardColumn {
+    Shard,
+    Kind,
+    State,
+    Node,
+    Docs,
+    Store,
+}
+
+impl ShardColumn {
+    const ALL: [Self; 6] = [
+        Self::Shard,
+        Self::Kind,
+        Self::State,
+        Self::Node,
+        Self::Docs,
+        Self::Store,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Shard => "shard",
+            Self::Kind => "kind",
+            Self::State => "state",
+            Self::Node => "node",
+            Self::Docs => "docs",
+            Self::Store => "store",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Shard => "Shard",
+            Self::Kind => "Copy",
+            Self::State => "State",
+            Self::Node => "Node",
+            Self::Docs => "Docs",
+            Self::Store => "Storage",
+        }
+    }
+
+    fn width(self) -> Pixels {
+        match self {
+            Self::Shard => px(64.),
+            Self::Kind => px(80.),
+            Self::State => px(100.),
+            Self::Node => px(180.),
+            Self::Docs | Self::Store => px(96.),
+        }
+    }
+
+    fn is_numeric(self) -> bool {
+        matches!(self, Self::Shard | Self::Docs | Self::Store)
+    }
+
+    fn text(self, row: &ShardRow) -> SharedString {
+        match self {
+            Self::Shard => row.shard.to_string().into(),
+            Self::Kind => {
+                if row.primary {
+                    "Primary".into()
+                } else {
+                    "Replica".into()
+                }
+            }
+            Self::State => shard_state_text(row.state).into(),
+            Self::Node => row.node.clone().unwrap_or_else(|| "—".to_string()).into(),
+            Self::Docs => count_text(row.docs),
+            Self::Store => row
+                .store_bytes
+                .map(crate::targets::format_size)
+                .unwrap_or_else(|| "—".to_string())
+                .into(),
+        }
+    }
+}
+
+impl ShardTable {
+    fn new(empty: SharedString) -> Self {
+        Self {
+            rows: Vec::new(),
+            empty,
+        }
+    }
+
+    fn set_rows(&mut self, rows: Vec<ShardRow>, empty: SharedString) {
+        self.rows = rows;
+        self.empty = empty;
+    }
+}
+
+impl TableDelegate for ShardTable {
+    fn columns_count(&self, _: &App) -> usize {
+        ShardColumn::ALL.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        let column = ShardColumn::ALL[col_ix];
+        let base = Column::new(column.key(), column.title())
+            .width(column.width())
+            .resizable(false)
+            .movable(false);
+        if column.is_numeric() {
+            base.text_right()
+        } else {
+            base
+        }
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let column = ShardColumn::ALL[col_ix];
+        let row = &self.rows[row_ix];
+        let text = column.text(row);
+        let color = (column == ShardColumn::State).then(|| match row.state {
+            ShardState::Unassigned => cx.theme().danger,
+            ShardState::Initializing | ShardState::Relocating => cx.theme().warning,
+            ShardState::Started | ShardState::Unknown => cx.theme().muted_foreground,
+        });
+        div()
+            .id(("shard-cell", row_ix * 8 + col_ix))
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .when_some(color, |cell, color| cell.text_color(color))
+            .child(text)
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        let row = self.rows.get(row_ix)?;
+        Some(ShardColumn::ALL.get(col_ix)?.text(row))
+    }
+
+    fn cell_text(&self, row_ix: usize, col_ix: usize, cx: &App) -> String {
+        self.cell_label(row_ix, col_ix, cx)
+            .map(|text| text.to_string())
+            .unwrap_or_default()
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .id("monitoring-shards-empty")
+            .aria_label(self.empty.clone())
+            .test_support()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(cx.theme().muted_foreground)
+            .child(self.empty.clone())
+    }
+}
+
+fn shard_state_text(state: ShardState) -> &'static str {
+    match state {
+        ShardState::Started => "Started",
+        ShardState::Initializing => "Initializing",
+        ShardState::Relocating => "Relocating",
+        ShardState::Unassigned => "Unassigned",
+        ShardState::Unknown => "Unknown",
+    }
+}
+
 fn health_text(status: HealthStatus) -> &'static str {
     match status {
         HealthStatus::Green => "Green",
@@ -731,6 +939,124 @@ fn count_text(count: Option<u64>) -> SharedString {
         1_000_000..=999_999_999 => format!("{:.1}M", count as f64 / 1_000_000.0).into(),
         _ => format!("{:.1}B", count as f64 / 1_000_000_000.0).into(),
     }
+}
+
+/// One labelled value on a detail page. The label sits above the value so long numbers do not
+/// squeeze a fixed label column, and the wrapping grid keeps several facts on one row when there
+/// is width for them.
+fn fact(label: &'static str, value: SharedString, muted: Hsla) -> gpui_kit::AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w(rems(9.))
+        .child(div().text_xs().text_color(muted).child(label))
+        .child(div().text_sm().child(value))
+        .into_any_element()
+}
+
+fn bytes_text(value: Option<u64>) -> SharedString {
+    value
+        .map(crate::targets::format_size)
+        .unwrap_or_else(|| "—".to_string())
+        .into()
+}
+
+fn heap_text(node: &NodeSample) -> SharedString {
+    let percent = percent_text(node.heap_used_percent());
+    let used = bytes_text(node.heap_used_bytes);
+    let max = bytes_text(node.heap_max_bytes);
+    format!("{percent} · {used} / {max}").into()
+}
+
+fn disk_text(node: &NodeSample) -> SharedString {
+    let percent = percent_text(node.disk_used_percent());
+    let used = match (node.disk_total_bytes, node.disk_available_bytes) {
+        (Some(total), Some(available)) => Some(total.saturating_sub(available)),
+        _ => None,
+    };
+    format!(
+        "{percent} · {} / {}",
+        bytes_text(used),
+        bytes_text(node.disk_total_bytes)
+    )
+    .into()
+}
+
+/// A cumulative millisecond duration in the largest unit that stays readable. GC and merge times
+/// are lifetime totals, so seconds and minutes are common.
+fn duration_text(value: Option<u64>) -> SharedString {
+    let Some(ms) = value else {
+        return "—".into();
+    };
+    match ms {
+        0..=999 => format!("{ms} ms").into(),
+        1_000..=59_999 => format!("{:.1} s", ms as f64 / 1_000.0).into(),
+        60_000..=3_599_999 => format!("{:.1} min", ms as f64 / 60_000.0).into(),
+        _ => format!("{:.1} h", ms as f64 / 3_600_000.0).into(),
+    }
+}
+
+/// An interval latency in milliseconds. One decimal below 10 ms, whole milliseconds above it;
+/// more digits than that are noise from a five-second sample.
+fn millis_text(value: Option<f64>) -> SharedString {
+    match value.filter(|value| value.is_finite()) {
+        Some(value) if value < 10.0 => format!("{value:.1} ms").into(),
+        Some(value) => format!("{value:.0} ms").into(),
+        None => "—".into(),
+    }
+}
+
+fn merge_text(total: Option<u64>, time_millis: Option<u64>) -> SharedString {
+    match (total, time_millis) {
+        (Some(total), Some(time)) => format!(
+            "{} · {}",
+            count_text(Some(total)),
+            duration_text(Some(time))
+        )
+        .into(),
+        (Some(total), None) => count_text(Some(total)),
+        (None, Some(time)) => duration_text(Some(time)),
+        (None, None) => "—".into(),
+    }
+}
+
+fn io_rate_text(ops: Option<f64>, kilobytes: Option<f64>) -> SharedString {
+    match (ops, kilobytes) {
+        (Some(ops), Some(kilobytes)) => format!("{ops:.1} op/s · {kilobytes:.1} KB/s").into(),
+        (Some(ops), None) => format!("{ops:.1} op/s").into(),
+        (None, Some(kilobytes)) => format!("{kilobytes:.1} KB/s").into(),
+        (None, None) => "—".into(),
+    }
+}
+
+fn thread_pool_row(
+    name: SharedString,
+    active: SharedString,
+    queue: SharedString,
+    rejected: SharedString,
+    completed: SharedString,
+    color: Hsla,
+) -> gpui_kit::AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .text_color(color)
+        .child(
+            div()
+                .w(rems(9.))
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(name),
+        )
+        .child(div().w(rems(4.)).text_right().child(active))
+        .child(div().w(rems(4.)).text_right().child(queue))
+        .child(div().w(rems(4.)).text_right().child(rejected))
+        .child(div().w(rems(4.)).text_right().child(completed))
+        .into_any_element()
 }
 
 /// Orders the index table by storage, largest first, as the design specifies. An index whose size
@@ -874,6 +1200,21 @@ pub struct Monitoring {
     /// The index table's rows and the filter that narrows them.
     index_table: Entity<TableState<IndexTable>>,
     index_filter: Entity<InputState>,
+    /// The open detail page, if any. Selecting a row does not leave the overview; opening it does.
+    detail: Option<Detail>,
+    /// The selected row's stable id, kept across ticks so a re-sorted table does not retarget the
+    /// Details button. The table's own selection index is only a view coordinate.
+    selected_node: Option<String>,
+    selected_index: Option<String>,
+    /// Per-node rates from the last two node samples, used by the node detail page.
+    node_rates: HashMap<String, Rates>,
+    /// The index detail's shard request. It is independent of the polling loop and only runs while
+    /// an index detail is open.
+    shards: Endpoint<Vec<ShardRow>>,
+    shards_for: Option<String>,
+    shards_in_flight: bool,
+    shard_task: Option<gpui_kit::Task<()>>,
+    shard_table: Entity<TableState<ShardTable>>,
 }
 
 impl Monitoring {
@@ -886,7 +1227,7 @@ impl Monitoring {
                 window,
                 cx,
             )
-            .row_selectable(false)
+            .row_selectable(true)
             .col_selectable(false)
             .sortable(false)
             .col_movable(false)
@@ -907,6 +1248,18 @@ impl Monitoring {
         let index_table = cx.new(|cx| {
             TableState::new(
                 IndexTable::new(compact, "Waiting for index stats.".into()),
+                window,
+                cx,
+            )
+            .row_selectable(true)
+            .col_selectable(false)
+            .sortable(false)
+            .col_movable(false)
+            .col_resizable(false)
+        });
+        let shard_table = cx.new(|cx| {
+            TableState::new(
+                ShardTable::new("Open an index to see its shards.".into()),
                 window,
                 cx,
             )
@@ -933,9 +1286,18 @@ impl Monitoring {
             samples: VecDeque::new(),
             index_rates: HashMap::new(),
             index_rows: Vec::new(),
-            node_table,
-            index_table,
+            node_table: node_table.clone(),
+            index_table: index_table.clone(),
             index_filter,
+            detail: None,
+            selected_node: None,
+            selected_index: None,
+            node_rates: HashMap::new(),
+            shards: Endpoint::default(),
+            shards_for: None,
+            shards_in_flight: false,
+            shard_task: None,
+            shard_table,
         };
         // The window is the authority on foreground/background; the page cannot sample while it
         // is inactive, and comes back with one immediate tick when it returns.
@@ -957,6 +1319,54 @@ impl Monitoring {
         cx.observe_window_bounds(window, |this, window, cx| {
             this.set_compact(is_compact(window.viewport_size().width), cx);
         })
+        .detach();
+        // A click selects a row; a double click opens its detail page. The header's Details
+        // button covers the keyboard path without making arrow-key navigation switch pages.
+        cx.subscribe_in(
+            &node_table,
+            window,
+            |this, table, event: &TableEvent, _window, cx| match event {
+                TableEvent::SelectRow(ix) => {
+                    this.selected_node =
+                        table.read(cx).delegate().row(*ix).map(|row| row.id.clone());
+                    cx.notify();
+                }
+                TableEvent::DoubleClickedRow(ix) => {
+                    if let Some(id) = table.read(cx).delegate().row(*ix).map(|row| row.id.clone()) {
+                        this.selected_node = Some(id.clone());
+                        this.open_node(id, cx);
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &index_table,
+            window,
+            |this, table, event: &TableEvent, _window, cx| match event {
+                TableEvent::SelectRow(ix) => {
+                    this.selected_index = table
+                        .read(cx)
+                        .delegate()
+                        .row(*ix)
+                        .map(|row| row.name.clone());
+                    cx.notify();
+                }
+                TableEvent::DoubleClickedRow(ix) => {
+                    if let Some(name) = table
+                        .read(cx)
+                        .delegate()
+                        .row(*ix)
+                        .map(|row| row.name.clone())
+                    {
+                        this.selected_index = Some(name.clone());
+                        this.open_index(name, cx);
+                    }
+                }
+                _ => {}
+            },
+        )
         .detach();
         this
     }
@@ -984,6 +1394,14 @@ impl Monitoring {
         self.samples.clear();
         self.index_rates.clear();
         self.index_rows.clear();
+        self.detail = None;
+        self.selected_node = None;
+        self.selected_index = None;
+        self.node_rates.clear();
+        self.shards = Endpoint::default();
+        self.shards_for = None;
+        self.shards_in_flight = false;
+        self.shard_task = None;
         let empty = self.node_empty_message();
         self.node_table.update(cx, |state, cx| {
             state.delegate_mut().set_rows(Vec::new(), empty);
@@ -1023,6 +1441,10 @@ impl Monitoring {
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.task = None;
         self.in_flight = false;
+        // The shard table is an on-demand request beside the polling loop; a hidden page has no
+        // reason to keep it in flight. Its last rows stay, so returning shows them again.
+        self.shard_task = None;
+        self.shards_in_flight = false;
         cx.notify();
     }
 
@@ -1169,6 +1591,12 @@ impl Monitoring {
             _ => Default::default(),
         };
         let rows = node_rows(nodes, &per_node);
+        self.node_rates = per_node;
+        if let Some(id) = &self.selected_node
+            && !nodes.iter().any(|node| node.id == *id)
+        {
+            self.selected_node = None;
+        }
         self.node_table.update(cx, |state, cx| {
             state.delegate_mut().set_rows(rows, empty);
             cx.notify();
@@ -1190,9 +1618,16 @@ impl Monitoring {
             if let Some(rate) = self.index_rates.get(&row.name) {
                 row.indexing_per_sec = rate.indexing_per_sec;
                 row.search_per_sec = rate.search_per_sec;
+                row.indexing_latency_ms = rate.indexing_latency_ms;
+                row.search_latency_ms = rate.search_latency_ms;
             }
         }
         sort_indices(&mut rows);
+        if let Some(name) = &self.selected_index
+            && !rows.iter().any(|row| row.name == *name)
+        {
+            self.selected_index = None;
+        }
         self.index_rows = rows;
         self.refresh_index_rows(cx);
     }
@@ -1205,6 +1640,153 @@ impl Monitoring {
         let empty = self.index_empty_message(&query);
         self.index_table.update(cx, |state, cx| {
             state.delegate_mut().set_rows(rows, empty);
+            cx.notify();
+        });
+    }
+
+    /// Opens a node's detail page. The page keeps the node id rather than its row, so the next
+    /// sample updates the values in place.
+    fn open_node(&mut self, id: String, cx: &mut Context<Self>) {
+        self.detail = Some(Detail::Node(id));
+        cx.notify();
+    }
+
+    /// Opens an index's detail page and loads its shard table. Shards are not part of the polling
+    /// loop: they are fetched only while this page is open and can be refreshed by hand.
+    fn open_index(&mut self, name: String, cx: &mut Context<Self>) {
+        self.detail = Some(Detail::Index(name.clone()));
+        self.load_shards(name, cx);
+        cx.notify();
+    }
+
+    fn close_detail(&mut self, cx: &mut Context<Self>) {
+        self.detail = None;
+        self.shards = Endpoint::default();
+        self.shards_for = None;
+        self.shards_in_flight = false;
+        self.shard_task = None;
+        cx.notify();
+    }
+
+    /// Fetches one index's shard health and shard stats in parallel. The health response supplies
+    /// unassigned copies (which have no stats) and the stats response supplies their nodes,
+    /// documents and store sizes. Either side alone still produces a table.
+    fn load_shards(&mut self, index: String, cx: &mut Context<Self>) {
+        self.shard_task = None;
+        self.shards = Endpoint::default();
+        self.shards_for = Some(index.clone());
+        self.shards_in_flight = true;
+        let Some(http) = self.http.clone() else {
+            self.shards_in_flight = false;
+            self.shards.error = Some(FetchFailure::Transient("not connected".into()));
+            self.sync_shard_rows(cx);
+            cx.notify();
+            return;
+        };
+        self.shard_task = Some(cx.spawn(async move |this, cx| {
+            let (health, stats) = futures::join!(
+                http.send(shard_health_request(&index)),
+                http.send(shard_stats_request(&index)),
+            );
+            let health = classify(health, "the cluster monitor privilege");
+            let stats = classify(stats, "the index monitor privilege");
+            let (health, stats) = cx
+                .background_spawn(async move {
+                    (
+                        health.map(|body| parse_shard_health(&body)),
+                        stats.map(|body| parse_shard_stats(&body)),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.shards_for.as_deref() != Some(index.as_str()) {
+                    return;
+                }
+                this.shards_in_flight = false;
+                let at = SystemTime::now();
+                match (health, stats) {
+                    (Err(health), Err(stats)) => this.shards.apply(
+                        Err(FetchFailure::Transient(
+                            format!("{}; {}", health.reason(), stats.reason()).into(),
+                        )),
+                        at,
+                    ),
+                    (health, stats) => {
+                        let mut issues = Vec::new();
+                        let health = match health {
+                            Ok(mut map) => map.remove(&index).unwrap_or_default(),
+                            Err(error) => {
+                                issues.push(error.reason());
+                                Default::default()
+                            }
+                        };
+                        let stats = match stats {
+                            Ok(rows) => rows
+                                .into_iter()
+                                .filter(|row| row.index == index)
+                                .collect::<Vec<_>>(),
+                            Err(error) => {
+                                issues.push(error.reason());
+                                Vec::new()
+                            }
+                        };
+                        let rows = merge_shards(&index, stats, health);
+                        this.shards.apply(Ok(rows), at);
+                        if !issues.is_empty() {
+                            this.shards.error =
+                                Some(FetchFailure::Transient(issues.join("; ").into()));
+                        }
+                    }
+                }
+                this.sync_shard_rows(cx);
+                cx.notify();
+            });
+        }));
+        self.sync_shard_rows(cx);
+        cx.notify();
+    }
+
+    /// Copies the shard rows into the table, resolving node ids to the names the rest of the page
+    /// uses. The empty text distinguishes a pending load from an index with no shards.
+    fn sync_shard_rows(&mut self, cx: &mut Context<Self>) {
+        let empty = if self.shards_in_flight {
+            "Loading shards…"
+        } else if self.shards.error.is_some() && self.shards.data.is_none() {
+            "Shard data is unavailable."
+        } else {
+            "No shards reported for this index."
+        };
+        let names: HashMap<String, String> = self
+            .nodes
+            .data
+            .as_ref()
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .map(|node| {
+                        (
+                            node.id.clone(),
+                            node.name.clone().unwrap_or_else(|| node.id.clone()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rows = self
+            .shards
+            .data
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut row| {
+                if let Some(node) = &row.node {
+                    row.node = Some(names.get(node).cloned().unwrap_or_else(|| node.clone()));
+                }
+                row
+            })
+            .collect();
+        self.shard_table.update(cx, |state, cx| {
+            state.delegate_mut().set_rows(rows, empty.into());
             cx.notify();
         });
     }
@@ -1728,6 +2310,519 @@ impl Monitoring {
             )
     }
 
+    /// A detail page's back button and heading. Sampling controls remain in the page header, so a
+    /// detail page never hides whether the page is paused or how old its data is.
+    fn render_detail_header(
+        &self,
+        title: SharedString,
+        subtitle: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .id("monitoring-detail-header")
+            .test_support()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("monitoring-detail-back")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ChevronLeft)
+                    .label("Overview")
+                    .tooltip("Back to the Dashboard")
+                    .accessibility_label("Back to the Dashboard")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(subtitle),
+                    ),
+            )
+    }
+
+    fn render_detail_panel(
+        &self,
+        title: &'static str,
+        facts: Vec<gpui_kit::AnyElement>,
+        surfaces: Surfaces,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(theme.radius_lg)
+            .bg(surfaces.panel)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(div().flex().flex_wrap().gap_3().children(facts))
+    }
+
+    fn render_node_detail(
+        &self,
+        id: &str,
+        surfaces: Surfaces,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let Some(node) = self
+            .nodes
+            .data
+            .as_ref()
+            .and_then(|nodes| nodes.iter().find(|node| node.id == id))
+        else {
+            return div()
+                .id("monitoring-node-detail")
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.render_detail_header(
+                    id.to_owned().into(),
+                    "Node is no longer reported".into(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("This node is no longer in the node stats response."),
+                );
+        };
+        let rates = self.node_rates.get(id);
+        let title: SharedString = node.name.clone().unwrap_or_else(|| id.to_owned()).into();
+        let subtitle: SharedString = if node.roles.is_empty() {
+            format!("Node {id}").into()
+        } else {
+            format!("{} · {id}", node.roles.join(", ")).into()
+        };
+        let resources = vec![
+            fact("CPU", percent_text(node.cpu_percent), muted),
+            fact("Load 1m", load_text(node.load_average), muted),
+            fact("Load 5m", load_text(node.load_average_5m), muted),
+            fact("Load 15m", load_text(node.load_average_15m), muted),
+            fact("Heap", heap_text(node), muted),
+            fact("Disk", disk_text(node), muted),
+        ];
+        let jvm = vec![
+            fact("Heap used", bytes_text(node.heap_used_bytes), muted),
+            fact("Heap max", bytes_text(node.heap_max_bytes), muted),
+            fact("GC time", duration_text(node.gc_time_millis), muted),
+            fact("GC count", count_text(node.gc_count), muted),
+            fact(
+                "Young time",
+                duration_text(node.gc_young_time_millis),
+                muted,
+            ),
+            fact("Young count", count_text(node.gc_young_count), muted),
+            fact("Old time", duration_text(node.gc_old_time_millis), muted),
+            fact("Old count", count_text(node.gc_old_count), muted),
+            fact(
+                "GC share",
+                percent_text(rates.and_then(|rates| finite(rates.gc_percent))),
+                muted,
+            ),
+            fact(
+                "Young share",
+                percent_text(rates.and_then(|rates| finite(rates.gc_young_percent))),
+                muted,
+            ),
+            fact(
+                "Old share",
+                percent_text(rates.and_then(|rates| finite(rates.gc_old_percent))),
+                muted,
+            ),
+        ];
+        let indexing = vec![
+            fact(
+                "Indexing/s",
+                rate_text(rates.and_then(|rates| finite(rates.indexing_per_sec))),
+                muted,
+            ),
+            fact(
+                "Search/s",
+                rate_text(rates.and_then(|rates| finite(rates.search_per_sec))),
+                muted,
+            ),
+            fact(
+                "Index latency",
+                millis_text(rates.and_then(|rates| finite(rates.indexing_latency_ms))),
+                muted,
+            ),
+            fact(
+                "Search latency",
+                millis_text(rates.and_then(|rates| finite(rates.search_latency_ms))),
+                muted,
+            ),
+            fact(
+                "Rejected/s",
+                rate_text(rates.and_then(|rates| finite(rates.rejected_per_sec))),
+                muted,
+            ),
+            fact("Docs", count_text(node.docs_count), muted),
+            fact("Storage", bytes_text(node.store_bytes), muted),
+            fact("Segments", count_text(node.segments_count), muted),
+            fact(
+                "Merges",
+                merge_text(node.merges_total, node.merges_time_millis),
+                muted,
+            ),
+            fact(
+                "Refresh",
+                merge_text(node.refresh_total, node.refresh_time_millis),
+                muted,
+            ),
+            fact(
+                "Flush",
+                merge_text(node.flush_total, node.flush_time_millis),
+                muted,
+            ),
+        ];
+        let io = vec![
+            fact(
+                "Read",
+                io_rate_text(
+                    rates.and_then(|rates| finite(rates.io_read_ops_per_sec)),
+                    rates.and_then(|rates| finite(rates.io_read_kilobytes_per_sec)),
+                ),
+                muted,
+            ),
+            fact(
+                "Write",
+                io_rate_text(
+                    rates.and_then(|rates| finite(rates.io_write_ops_per_sec)),
+                    rates.and_then(|rates| finite(rates.io_write_kilobytes_per_sec)),
+                ),
+                muted,
+            ),
+            fact("Read ops total", count_text(node.io_read_operations), muted),
+            fact(
+                "Write ops total",
+                count_text(node.io_write_operations),
+                muted,
+            ),
+        ];
+        div()
+            .id("monitoring-node-detail")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.render_detail_header(title, subtitle, cx))
+            .child(
+                div()
+                    .id("monitoring-node-detail-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(self.render_detail_panel("Resources", resources, surfaces, cx))
+                            .child(self.render_detail_panel("JVM & GC", jvm, surfaces, cx))
+                            .child(self.render_detail_panel(
+                                "Indexing & search",
+                                indexing,
+                                surfaces,
+                                cx,
+                            ))
+                            .child(self.render_detail_panel("Disk I/O", io, surfaces, cx))
+                            .child(self.render_thread_pools(node, surfaces, cx)),
+                    ),
+            )
+    }
+
+    fn render_thread_pools(
+        &self,
+        node: &NodeSample,
+        surfaces: Surfaces,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let header = thread_pool_row(
+            "Pool".into(),
+            "Active".into(),
+            "Queue".into(),
+            "Rejected".into(),
+            "Completed".into(),
+            theme.foreground,
+        );
+        let rows: Vec<gpui_kit::AnyElement> = if node.thread_pools.is_empty() {
+            vec![
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("No thread pool stats.")
+                    .into_any_element(),
+            ]
+        } else {
+            node.thread_pools
+                .iter()
+                .map(|(name, pool)| {
+                    thread_pool_row(
+                        name.clone().into(),
+                        count_text(pool.active),
+                        count_text(pool.queue),
+                        count_text(pool.rejected),
+                        count_text(pool.completed),
+                        muted,
+                    )
+                })
+                .collect()
+        };
+        div()
+            .id("monitoring-thread-pools")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(theme.radius_lg)
+            .bg(surfaces.panel)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Thread pools"),
+            )
+            .child(header)
+            .child(
+                div()
+                    .id("monitoring-thread-pools-scroll")
+                    .max_h(px(240.))
+                    .overflow_y_scrollbar()
+                    .child(div().flex().flex_col().gap_1().children(rows)),
+            )
+    }
+
+    fn render_index_detail(
+        &self,
+        name: &str,
+        surfaces: Surfaces,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let Some(row) = self.index_rows.iter().find(|row| row.name == name) else {
+            return div()
+                .id("monitoring-index-detail")
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.render_detail_header(
+                    name.to_owned().into(),
+                    "Waiting for index stats".into(),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("The index stats have not arrived yet."),
+                );
+        };
+        let shards = match (row.primary_shards, row.replica_shards) {
+            (Some(primary), Some(replica)) => format!("{primary} primary · {replica} replica"),
+            (Some(primary), None) => format!("{primary} primary"),
+            _ => "Shard count unknown".to_string(),
+        };
+        let title: SharedString = row.name.clone().into();
+        let subtitle: SharedString = shards.into();
+        let facts = vec![
+            fact("Health", health_text(row.health).into(), muted),
+            fact("Docs", count_text(row.docs), muted),
+            fact("Storage", bytes_text(row.store_bytes), muted),
+            fact("Active shards", shard_text(row.active_shards), muted),
+            fact("Unassigned", shard_text(row.unassigned_shards), muted),
+            fact(
+                "Unassigned primary",
+                shard_text(row.unassigned_primary_shards),
+                muted,
+            ),
+            fact("Relocating", shard_text(row.relocating_shards), muted),
+            fact("Initializing", shard_text(row.initializing_shards), muted),
+            fact("Indexing/s", rate_text(row.indexing_per_sec), muted),
+            fact("Search/s", rate_text(row.search_per_sec), muted),
+            fact("Index latency", millis_text(row.indexing_latency_ms), muted),
+            fact("Search latency", millis_text(row.search_latency_ms), muted),
+            fact("Segments", count_text(row.segments_count), muted),
+            fact(
+                "Merges",
+                merge_text(row.merges_total, row.merges_time_millis),
+                muted,
+            ),
+            fact(
+                "Refresh",
+                merge_text(row.refresh_total, row.refresh_time_millis),
+                muted,
+            ),
+            fact(
+                "Flush",
+                merge_text(row.flush_total, row.flush_time_millis),
+                muted,
+            ),
+        ];
+        div()
+            .id("monitoring-index-detail")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.render_detail_header(title, subtitle, cx))
+            .child(
+                div()
+                    .id("monitoring-index-detail-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(self.render_detail_panel("Index", facts, surfaces, cx))
+                            .child(self.render_shards(name, surfaces, cx)),
+                    ),
+            )
+    }
+
+    fn render_shards(
+        &self,
+        name: &str,
+        surfaces: Surfaces,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let now = SystemTime::now();
+        let issue = issue("Shard data", &self.shards);
+        let loading = self.shards_in_flight && self.shards.data.is_none();
+        let index = name.to_owned();
+        div()
+            .id("monitoring-shards")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(theme.radius_lg)
+            .bg(surfaces.panel)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Shards"),
+                    )
+                    .child(div().flex_1())
+                    .when_some(issue, |row, issue| {
+                        row.child(
+                            div()
+                                .id("monitoring-shards-status")
+                                .aria_label(issue.clone())
+                                .test_support()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(issue),
+                        )
+                    })
+                    .child(
+                        Button::new("monitoring-shards-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Reload shards")
+                            .accessibility_label("Reload shards")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_shards(index.clone(), cx)
+                            })),
+                    ),
+            )
+            .when(loading, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(Spinner::new().xsmall().color(muted))
+                        .child("Loading shards…"),
+                )
+            })
+            .when(!loading, |card| {
+                card.child(
+                    div()
+                        .id("monitoring-shards-table")
+                        .test_support()
+                        .h(px(260.))
+                        .child(
+                            DataTable::new(&self.shard_table)
+                                .small()
+                                .header_row_height(px(28.))
+                                .stripe(true)
+                                .accessibility_label(format!("Shards for {name}"))
+                                .scrollbar_visible(true, true),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(match self.shards.last_success {
+                        Some(at) => format!("Updated {}", age_text(at, now)),
+                        None => "Not loaded yet".to_string(),
+                    }),
+            )
+    }
+
     /// The node table: one row per node in the newest node stats response, sorted by name. The
     /// table scrolls its own rows so a large cluster does not make the page unbounded.
     fn render_node_table(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1763,6 +2858,21 @@ impl Monitoring {
                             .child("Nodes"),
                     )
                     .child(div().flex_1())
+                    .child({
+                        let selected = self.selected_node.clone();
+                        Button::new("monitoring-node-details")
+                            .ghost()
+                            .xsmall()
+                            .label("Details")
+                            .tooltip("Open the selected node")
+                            .accessibility_label("Open the selected node")
+                            .disabled(selected.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(id) = selected.clone() {
+                                    this.open_node(id, cx);
+                                }
+                            }))
+                    })
                     .when_some(summary, |row, summary| {
                         row.child(
                             div()
@@ -1833,6 +2943,21 @@ impl Monitoring {
                             .child("Indices"),
                     )
                     .child(div().flex_1())
+                    .child({
+                        let selected = self.selected_index.clone();
+                        Button::new("monitoring-index-details")
+                            .ghost()
+                            .xsmall()
+                            .label("Details")
+                            .tooltip("Open the selected index")
+                            .accessibility_label("Open the selected index")
+                            .disabled(selected.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(name) = selected.clone() {
+                                    this.open_index(name, cx);
+                                }
+                            }))
+                    })
                     .child(
                         div()
                             .id("monitoring-indices-count")
@@ -2311,6 +3436,19 @@ impl Render for Monitoring {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let surfaces = Surfaces::new(theme);
+        let body = match &self.detail {
+            None => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.render_health(surfaces, cx))
+                .child(self.render_details(surfaces, cx))
+                .into_any_element(),
+            Some(Detail::Node(id)) => self.render_node_detail(id, surfaces, cx).into_any_element(),
+            Some(Detail::Index(name)) => self
+                .render_index_detail(name, surfaces, cx)
+                .into_any_element(),
+        };
         div()
             .size_full()
             .id("monitoring-page")
@@ -2319,8 +3457,7 @@ impl Render for Monitoring {
             .flex_col()
             .gap_2()
             .child(self.render_header(cx))
-            .child(self.render_health(surfaces, cx))
-            .child(self.render_details(surfaces, cx))
+            .child(body)
     }
 }
 
@@ -2750,6 +3887,7 @@ mod tests {
     use es_client::monitoring::IndexStatsRow;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, size};
+    use httpmock::prelude::*;
 
     fn sample() -> HealthSample {
         HealthSample {
@@ -3795,6 +4933,7 @@ mod tests {
                         status: HealthStatus::Yellow,
                         primary_shards: Some(3),
                         replica_shards: Some(1),
+                        ..IndexHealth::default()
                     },
                 );
                 health.insert(
@@ -3803,6 +4942,7 @@ mod tests {
                         status: HealthStatus::Green,
                         primary_shards: Some(1),
                         replica_shards: Some(0),
+                        ..IndexHealth::default()
                     },
                 );
                 health.insert(
@@ -3811,6 +4951,7 @@ mod tests {
                         status: HealthStatus::Red,
                         primary_shards: None,
                         replica_shards: None,
+                        ..IndexHealth::default()
                     },
                 );
                 page.index_health.apply(Ok(health), now);
@@ -3924,6 +5065,7 @@ mod tests {
                     IndexRate {
                         indexing_per_sec: Some(4.0),
                         search_per_sec: Some(2.0),
+                        ..IndexRate::default()
                     },
                 );
                 page.sync_indices(cx);
@@ -3971,6 +5113,7 @@ mod tests {
                         status: HealthStatus::Red,
                         primary_shards: Some(1),
                         replica_shards: Some(1),
+                        ..IndexHealth::default()
                     },
                 );
                 page.index_health.apply(Ok(health), now);
@@ -4069,5 +5212,195 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    /// Every state the shard APIs can report has a stable label; none fall through to an empty
+    /// cell, which would look like a layout bug rather than a state.
+    #[test]
+    fn every_shard_state_has_a_label() {
+        assert_eq!(shard_state_text(ShardState::Started), "Started");
+        assert_eq!(shard_state_text(ShardState::Initializing), "Initializing");
+        assert_eq!(shard_state_text(ShardState::Relocating), "Relocating");
+        assert_eq!(shard_state_text(ShardState::Unassigned), "Unassigned");
+        assert_eq!(shard_state_text(ShardState::Unknown), "Unknown");
+    }
+
+    /// Selecting a row only arms the Details button; a double click opens the detail. Going back
+    /// returns to the overview without dropping the samples the page already has.
+    #[gpui_kit::test]
+    fn a_double_click_opens_a_node_detail_and_back_keeps_the_samples(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            let now = SystemTime::now();
+            page.update(cx, |page, cx| {
+                page.nodes.apply(Ok(vec![named("n1", "Alpha")]), now);
+                page.sync_nodes(Some(&[]), None, now, cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // Effects raised inside a window update are flushed when it returns, so the events are
+        // sent from the test context where the subscription has already been delivered.
+        page.update(cx, |page, cx| {
+            page.node_table
+                .update(cx, |_, cx| cx.emit(TableEvent::SelectRow(0)));
+        });
+        page.read_with(cx, |page, _| {
+            assert_eq!(page.selected_node.as_deref(), Some("n1"));
+            assert_eq!(page.detail, None, "selection alone stays on the overview");
+        });
+
+        page.update(cx, |page, cx| {
+            page.node_table
+                .update(cx, |_, cx| cx.emit(TableEvent::DoubleClickedRow(0)));
+        });
+        page.read_with(cx, |page, _| {
+            assert_eq!(page.detail, Some(Detail::Node("n1".into())));
+            assert_eq!(
+                page.nodes.data.as_ref().map(Vec::len),
+                Some(1),
+                "opening the detail does not discard the samples"
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("monitoring-node-detail").is_some());
+            assert!(
+                window.try_find("monitoring-nodes-table").is_none(),
+                "the detail replaces the overview body"
+            );
+
+            window.click("monitoring-detail-back", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("monitoring-node-detail").is_none());
+            assert!(window.try_find("monitoring-nodes-table").is_some());
+        })
+        .unwrap();
+        page.read_with(cx, |page, _| assert_eq!(page.detail, None));
+    }
+
+    /// Shards are fetched only when an index detail opens, and node ids are resolved to the names
+    /// the rest of the page uses. Closing the detail throws the rows away.
+    #[gpui_kit::test]
+    fn opening_an_index_fetches_shards_on_demand(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let health = server.mock(|when, then| {
+            when.method(GET)
+                .path("/_cluster/health/logs")
+                .query_param("level", "shards")
+                .query_param("filter_path", "indices");
+            then.status(200).body(
+                r#"{"indices":{"logs":{"shards":{"0":[{"primary_active":true,
+                    "active_shards":1,"unassigned_shards":0}]}}}}"#,
+            );
+        });
+        let stats = server.mock(|when, then| {
+            when.method(GET)
+                .path("/logs/_stats")
+                .query_param("level", "shards");
+            then.status(200).body(
+                r#"{"indices":{"logs":{"shards":{"0":[{"routing":{"node":"n1","primary":true,
+                    "state":"STARTED"},"docs":{"count":10},
+                    "store":{"size_in_bytes":2048}}]}}}}"#,
+            );
+        });
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+
+        let (window, page) = page(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            let now = SystemTime::now();
+            page.update(cx, |page, cx| {
+                page.http = Some(http);
+                page.nodes.apply(Ok(vec![named("n1", "Alpha")]), now);
+                page.sync_nodes(Some(&[]), None, now, cx);
+                page.index_rows = vec![IndexRow {
+                    name: "logs".into(),
+                    ..IndexRow::default()
+                }];
+                page.refresh_index_rows(cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        assert_eq!(health.calls(), 0, "shards are not part of the polling loop");
+        assert_eq!(stats.calls(), 0);
+
+        page.update(cx, |page, cx| page.open_index("logs".into(), cx));
+        wait_for(cx, |_| health.calls() == 1 && stats.calls() == 1);
+        wait_for(cx, |cx| {
+            page.read_with(cx, |page, cx| {
+                page.shard_table.read(cx).delegate().rows_count(cx) == 1
+            })
+        });
+        page.read_with(cx, |page, cx| {
+            assert_eq!(page.detail, Some(Detail::Index("logs".into())));
+            assert!(!page.shards_in_flight);
+            assert_eq!(page.shards_for.as_deref(), Some("logs"));
+            let delegate = page.shard_table.read(cx).delegate();
+            assert_eq!(delegate.cell_label(0, 0, cx).as_deref(), Some("0"));
+            assert_eq!(delegate.cell_label(0, 1, cx).as_deref(), Some("Primary"));
+            assert_eq!(delegate.cell_label(0, 2, cx).as_deref(), Some("Started"));
+            assert_eq!(
+                delegate.cell_label(0, 3, cx).as_deref(),
+                Some("Alpha"),
+                "the shard table shows the node name, not its id"
+            );
+        });
+
+        page.update(cx, |page, cx| page.close_detail(cx));
+        page.read_with(cx, |page, _| {
+            assert_eq!(page.detail, None);
+            assert_eq!(page.shards_for, None);
+            assert!(page.shards.data.is_none());
+        });
+    }
+
+    /// The shard table's empty text distinguishes a load in progress from an index that really has
+    /// no shards; both would otherwise look like an empty table.
+    #[gpui_kit::test]
+    fn shard_empty_text_distinguishes_loading_from_no_rows(cx: &mut TestAppContext) {
+        let (_window, page) = page(cx);
+        page.update(cx, |page, cx| {
+            page.shards_in_flight = true;
+            page.sync_shard_rows(cx);
+            assert_eq!(
+                page.shard_table.read(cx).delegate().empty.as_ref(),
+                "Loading shards…"
+            );
+
+            page.shards_in_flight = false;
+            page.shards.error = Some(FetchFailure::Transient("boom".into()));
+            page.sync_shard_rows(cx);
+            assert_eq!(
+                page.shard_table.read(cx).delegate().empty.as_ref(),
+                "Shard data is unavailable."
+            );
+
+            page.shards.error = None;
+            page.sync_shard_rows(cx);
+            assert_eq!(
+                page.shard_table.read(cx).delegate().empty.as_ref(),
+                "No shards reported for this index."
+            );
+        });
+    }
+
+    /// Runs the test app until `done` holds, allowing a real HTTP response to arrive.
+    fn wait_for(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the shard request did not arrive");
     }
 }

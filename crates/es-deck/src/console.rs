@@ -4813,9 +4813,14 @@ impl Render for Console {
                     .child(
                         // The tree keeps its width: a drag on another handle never takes space from it. Panels clip their content and the editors do not wrap, so a narrower panel
                         // hides text instead of reflowing it.
+                        // The page takes what the rail leaves. Without `min_w_0`, a flex item's
+                        // automatic minimum width is its content's min-content width: a wide
+                        // table would push this container past the window instead of scrolling
+                        // inside it, which also put the table's scrollbars off-screen.
                         div()
                             .flex_1()
                             .min_h_0()
+                            .min_w_0()
                             .p_2()
                             .child(if self.page == Page::Monitoring {
                                 self.render_monitoring(surfaces, cx)
@@ -8525,6 +8530,65 @@ mod tests {
         cx.update(|cx| assert_eq!(console.read(cx).detail, None));
     }
 
+    /// A result wider than the window must scroll inside the window. The page's flex item used
+    /// to take its content's min-content width, which pushed the table past the window: its
+    /// horizontal bar had no range and both bars were painted off-screen.
+    #[gpui_kit::test]
+    fn a_wide_result_scrolls_inside_the_window(cx: &mut TestAppContext) {
+        use gpui_kit::component::scroll::ScrollbarHandle as _;
+        use gpui_kit::{px, size};
+
+        let mut source = String::new();
+        for i in 0..12 {
+            if i > 0 {
+                source.push(',');
+            }
+            source.push_str(&format!("\"field_{i}\":\"{}\"", "x".repeat(45)));
+        }
+        let hits = format!(
+            r#"{{"hits":{{"total":{{"value":1,"relation":"eq"}},"hits":[{{"_index":"logs","_id":"1","_source":{{{source}}}}}]}}}}"#
+        );
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.resize(size(px(700.), px(500.)));
+            console.update(cx, |this, cx| {
+                this.run = Run::Done {
+                    status: 200,
+                    took: Duration::from_millis(1),
+                    bytes: hits.len(),
+                    cut: false,
+                    found: None,
+                };
+                this.parsed = es_client::parse_hits(&hits);
+                this.rebuild_hits(window, cx);
+                this.view = View::Table;
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            let table = console.hits.as_ref().expect("a table for the hits").read(cx);
+            let horizontal = &table.horizontal_scroll_handle;
+            let viewport = horizontal.bounds().size.width;
+            let content = horizontal.content_size().width;
+            assert!(
+                viewport > px(0.),
+                "the table must be laid out before judging its viewport"
+            );
+            assert!(
+                content > viewport,
+                "the row is wider than its viewport: content {content:?}, viewport {viewport:?}"
+            );
+            assert!(
+                viewport <= px(700.),
+                "the table's scroll viewport must fit the window, got {viewport:?}"
+            );
+        });
+    }
+
     /// The detail editor is one shared view, so a pane that comes back must write its open
     /// document into it again instead of leaving the previous console's document showing.
     #[gpui_kit::test]
@@ -8969,7 +9033,8 @@ mod tests {
                 .body(r#"{"nodes":{"n1":{"name":"node-1","roles":["data"]}}}"#);
         });
         let stats = server.mock(|when, then| {
-            when.method(GET).path("/_stats/docs,store,indexing,search");
+            when.method(GET)
+                .path("/_stats/docs,store,indexing,search,merge,refresh,flush,segments");
             then.status(200).body(
                 r#"{"indices":{"logs":{"total":{"docs":{"count":10},
                     "store":{"size_in_bytes":2048}}}}}"#,

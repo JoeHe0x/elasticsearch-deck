@@ -1,6 +1,8 @@
-# Monitoring 与顶层导航设计
+# Dashboard 与顶层导航设计
 
-日期:2026-12-03(真实窗口验证补充于 2026-12-04;Dashboard 扩充与 Argus 式指标带见 §15)。状态:**范围与优先级已按推荐方案确认;`es-client` 解析、rail/`Page`、Monitoring 页骨架、快 tick、曲线网格、节点表、索引表与慢 tick、7.x / 8.x 真实响应 fixture 与 `it-cluster` 测试已实现;真实窗口交互已验证(见 §14);指标带、延迟曲线与新增指标已实现并通过无头测试,真实窗口观感待复核(§15.6);真实大集群仍未测试。**
+> 命名:界面与本文档使用 **Dashboard**;代码里的模块名、`Page::Monitoring`、`ShowMonitoring` action 与 PRD 5.11 的条目仍沿用 Monitoring(见 §4.1)。
+
+日期:2026-12-03(真实窗口验证补充于 2026-12-04;Dashboard 扩充与 Argus 式指标带见 §15)。状态:**范围与优先级已按推荐方案确认;`es-client` 解析、rail/`Page`、Dashboard 页骨架、快 tick、曲线网格、节点表、索引表与慢 tick、7.x / 8.x 真实响应 fixture 与 `it-cluster` 测试已实现;真实窗口交互已验证(见 §14);指标带、延迟曲线与新增指标已实现并通过无头测试,真实窗口观感待复核(§15.6);真实大集群仍未测试。**
 依据:Elasticsearch 官方 `elasticsearch-specification`(逐文件核对,见 §3.1)、Elastic 官方 Stack Monitoring 文档(2026-12-03 读取)、Argus 仓库 README 与 `src-gpui/src/frontend/layout.rs` / `docs/design/charts.md`、本仓库 `es-client` / `es-deck` 现有代码、GPUI Kit `=0.12.0` 本地源码。凡标【未验证】的条目没有对照真实集群或实际渲染确认。
 
 ## 1. 目标与非目标
@@ -8,7 +10,7 @@
 目标:
 
 - 在应用里提供一个**只读的集群实时总览**:打开就能看到健康状态、节点压力、索引与搜索吞吐,以及节点/索引两张表。
-- 入口是新的左侧 48px 图标栏(`Monitoring`),与 Console / History / Settings 并列;不改变现有 Tab 与左树的职责。
+- 入口是新的左侧 48px 图标栏(`Dashboard`),与 Console / History / Settings 并列;不改变现有 Tab 与左树的职责。
 - 采样和解析全部离开 UI 线程;页面不可见或窗口在后台时停止采样。
 - 失败可解释:某个接口 403、超时或 5xx 时,其他面板继续工作,并标出失败原因和数据的最后时间。
 
@@ -131,10 +133,10 @@ Argus(`Ray-lea/Argus`)是 Rust + GPUI Kit 的 Windows 任务管理器,界面与�
   | 下 | History | 打开现有 History 对话框 |
   | 下 | Settings | 打开现有 Settings 对话框 |
 
-- rail 的显示文案是 Dashboard,内部模块、Action 与 PRD 仍称 Monitoring;改名只影响界面文案,不改功能范围。
+- 界面与本文档统一称 Dashboard;代码里的模块名、`Page::Monitoring`、`ShowMonitoring` 与 PRD 5.11 条目仍称 Monitoring。改名只影响展示文案,不改功能范围。
 
 - History / Settings 首版仍是对话框,不改成页面;rail 只负责打开它们,不显示持久选中态。这样改动最小,也不需要把两个现有界面拆成页面。
-- 快捷键:`Ctrl/Cmd+1` Console、`Ctrl/Cmd+2` Monitoring、`Ctrl/Cmd+3` History、`Ctrl/Cmd+4` Settings。键位常量沿用 `console.rs` 现有的 `cfg` 方式(macOS 用 `cmd-`,其他平台用 `ctrl-`)。
+- 快捷键:`Ctrl/Cmd+1` Console、`Ctrl/Cmd+2` Dashboard、`Ctrl/Cmd+3` History、`Ctrl/Cmd+4` Settings。键位常量沿用 `console.rs` 现有的 `cfg` 方式(macOS 用 `cmd-`,其他平台用 `ctrl-`)。
 - 每个按钮必须有 tooltip 和 `accessibility_label`;只靠图标的按钮不能没有名字。选中态用元素自身表面(填充/更粗前景),不要只靠前缘竖条。
 - **实现选择**:优先用 GPUI Kit 的 `Sidebar`(`collapsible(Icon)` + `collapsed(true)`)。如果它的内边距、背景或拖拽区与现有"岛屿"布局冲突,退回"48px 的 `v_flex` + 语义化 `Button`";不允许用可点击 `div` 拼。两种做法都先在原型里渲染对比。
 - Tab 仍然是 Console 页内部的文档切换;Data Browser 仍然是 Tab。rail 改变的是页面,不改变 Tab。
@@ -164,10 +166,10 @@ Argus(`Ray-lea/Argus`)是 Rust + GPUI Kit 的 Windows 任务管理器,界面与�
 
 ### 4.3 采样与生命周期
 
-- **启动条件**:已连接 + 当前页是 Monitoring + 窗口在前台。三者任一不满足就停止采样。
+- **启动条件**:已连接 + 当前页是 Dashboard + 窗口在前台。三者任一不满足就停止采样。
 - **节奏**:
   - 快 tick,默认 5 秒:`GET /_cluster/health` 与 `GET /_nodes/stats/os,jvm,fs,indices,thread_pool`。两者可并行;一个失败不影响另一个。
-  - 慢 tick,默认 30 秒:`GET /_stats/docs,store,indexing,search` 与 `GET /_cluster/health?level=indices&filter_path=indices`,用于索引表和集群合计。
+  - 慢 tick,默认 30 秒:`GET /_stats/docs,store,indexing,search,merge,refresh,flush,segments` 与 `GET /_cluster/health?level=indices&filter_path=indices`,用于索引表和集群合计。
 - 采样间隔可选 2 / 5 / 10 / 30 秒,默认 5;慢 tick = 6 个快 tick(2 秒时是 12 秒,索引表会更慢,可接受)。改动间隔或恢复采样后立即采一次。
 - 同一接口不重叠:上一次还没返回时,下一次 tick 跳过该接口,不排队。慢请求不会拖出多个在途请求。
 - 暂停/切页/窗口后台:停止计时,并丢弃在途任务(丢弃 `Task` 即取消,见 `es-client/src/lib.rs` 顶部文档)。回到前台或回到页面时立刻采一次。
@@ -187,7 +189,7 @@ Argus(`Ray-lea/Argus`)是 Rust + GPUI Kit 的 Windows 任务管理器,界面与�
 
 ### 4.5 只读、安全与隐私
 
-- Monitoring 只构造 GET 请求;不经过危险确认,不受连接只读模式影响。
+- Dashboard 只构造 GET 请求;不经过危险确认,不受连接只读模式影响。
 - 不执行用户输入的任意请求,不新增写路径;代码里固定的 4 个路径必须有测试证明。
 - 不记录凭据、完整 URL 或 `Authorization`;错误原因沿用 `es_client::Error::reason()` 的处理(其 `Http` 错误已去掉 URL)。
 - 不引入遥测;监控数据不上传。
@@ -336,13 +338,13 @@ pub struct Rates {
 title bar
 h_flex {
     navigation rail (48px)
-    flex_1 { 现有 body: 左树 + Tab/编辑器/响应,或 Monitoring 页面 }
+    flex_1 { 现有 body: 左树 + Tab/编辑器/响应,或 Dashboard 页面 }
 }
 status bar
 ```
 
 - 标题栏与状态栏仍横跨整个窗口;rail 只在内容区左侧。
-- Console 页保持现有布局;Monitoring 页不显示左树与 Tab,直接渲染页面内容。
+- Console 页保持现有布局;Dashboard 页不显示左树与 Tab,直接渲染页面内容。
 - 切换页面不销毁 Console 的编辑器状态,只是不渲染。
 
 ### 6.3 图表
@@ -357,7 +359,7 @@ status bar
 - 节点表与索引表各自用 `TableState` + 新的 `TableDelegate`(不复用 `HitsTable`)。
 - 节点表默认按名称排序;索引表默认按存储大小降序。是否提供点击排序见 §10-6。
 - 索引表过滤框只过滤已拿到的行,不发新请求(MVP);大集群下先限制显示行数或虚拟滚动。
-- 行不使用悬停才出现的操作:Monitoring 不提供任何写操作。
+- 行不使用悬停才出现的操作:Dashboard 不提供任何写操作。
 
 ### 6.5 无障碍与键盘
 
@@ -379,8 +381,8 @@ status bar
 ## 8. 提交顺序(一个提交只做一件事)
 
 1. `es-client`:`monitoring.rs` 的请求构造、解析、速率计算 + 表驱动/属性测试(不接 UI)。**已完成 2026-12-03。**
-2. `es-deck`:rail、`Page` 枚举、快捷键、选中态 + 无头测试(先不做 Monitoring 内容)。**已完成 2026-12-03。**
-3. `es-deck`:Monitoring 页骨架,健康带 + 快 tick + 暂停/间隔。
+2. `es-deck`:rail、`Page` 枚举、快捷键、选中态 + 无头测试(先不做 Dashboard 内容)。**已完成 2026-12-03。**
+3. `es-deck`:Dashboard 页骨架,健康带 + 快 tick + 暂停/间隔。
 4. `es-deck`:曲线网格。**已完成 2026-12-03。**
 5. `es-deck`:节点表。**已完成 2026-12-03。**
 6. `es-deck`:索引表、慢 tick、部分失败降级。**已完成 2026-12-03。**
@@ -397,7 +399,7 @@ status bar
 - **属性测试**:任意 `serde_json::Value` 与任意被截断的 JSON 前缀调用解析函数,不得 panic,不得把缺失字段当成错误。
 - **UI(无头)**:
   - rail 三项/四项存在、点击切换、`Ctrl/Cmd+1..4`、选中态与无障碍名。
-  - Monitoring 首次加载显示加载态;成功后有健康带与图;403 显示权限说明;部分失败保留其他面板。
+  - Dashboard 首次加载显示加载态;成功后有健康带与图;403 显示权限说明;部分失败保留其他面板。
   - 暂停后不再发请求(mock client 计数);切页/后台停止;切连接清空曲线。
   - 空集群、无索引、单节点、单点曲线不崩溃。
 - **真实响应 fixture**:`crates/es-client/tests/fixtures/monitoring/{7x,8x}/` 是从 7.17.29 与
@@ -413,7 +415,7 @@ status bar
 
 ## 10. 决定记录(2026-12-03,按推荐方案确认)
 
-1. **范围与优先级**:Monitoring 纳入 v1,P1;PRD 5.11 同步。
+1. **范围与优先级**:Dashboard(PRD 5.11 称 Monitoring)纳入 v1,P1;PRD 5.11 同步。
 2. **rail 形态**:首版固定 48px,不做 Argus 式展开到 184px。
 3. **History / Settings**:首版继续用现有对话框,不改成页面。
 4. **默认节奏**:快 tick 5 秒、慢 tick 30 秒;可选 2 / 5 / 10 / 30 秒。
@@ -443,7 +445,7 @@ status bar
 - Argus 只读了 README、`layout.rs` 与 `charts.md`,没有运行;其导航的完整行为和视觉效果未实测。
 - Kibana Stack Monitoring 只读了官方文档,没有读源码、没有安装试用;信息架构可能随版本变化。
 - `_stats` / `_nodes/stats` 在真实大集群上的响应大小与耗时仍未测量;合成响应的解析耗时只说明解析本身不是瓶颈,不包括网络、序列化和 UI 渲染。
-- **已确认 2026-12-03**:GPUI 0.3.15 的 `Window::is_window_active()` 与 `Context::observe_window_activation` 可用。Monitoring 用它们启动/停止采样;无头测试覆盖暂停与切页,窗口后台切换本身未在真实窗口验证。
+- **已确认 2026-12-03**:GPUI 0.3.15 的 `Window::is_window_active()` 与 `Context::observe_window_activation` 可用。Dashboard 用它们启动/停止采样;无头测试覆盖暂停与切页,真实窗口的失焦停止与恢复采样已在 2026-12-04 验证(§14)。
 
 ## 12. 实现前核对清单
 
@@ -471,7 +473,7 @@ status bar
 
 已实现(`crates/es-client/src/monitoring.rs`):
 
-- 4 个只读请求构造:`/_cluster/health`、`/_nodes/stats/os,jvm,fs,indices,thread_pool`、`/_stats/docs,store,indexing,search`、`/_cluster/health?level=indices&filter_path=indices`。
+- 4 个轮询只读请求构造:`/_cluster/health`、`/_nodes/stats/os,jvm,fs,indices,thread_pool`、`/_stats/docs,store,indexing,search,merge,refresh,flush,segments`、`/_cluster/health?level=indices&filter_path=indices`;另有 2 个按需请求见 §16。
 - `HealthStatus`、`HealthSample`、`NodeSample`、`ClusterSample`、`IndexStatsRow`、`IndexHealth`、`IndexRow`、`Rates`。
 - `parse_health`(非对象返回 `None`;缺 status 时是 `Unknown`)、`parse_nodes_stats`、`parse_indices_stats`(total 回退 primaries)、`parse_index_health`、`merge_indices`、`rates`。
 - `NodeSample::heap_used_percent` / `disk_used_percent`,以及 `max_cpu_percent` / `max_heap_used_percent` / `max_disk_used_percent`。
@@ -481,15 +483,15 @@ status bar
 
 已实现:
 
-- `crates/es-deck/src/navigation.rs`:`Page::{Console, Monitoring}`、`ShowConsole` / `ShowMonitoring` action、48px 固定 rail、四个语义化 `Button`(Console / Monitoring / History / Settings)、tooltip、`accessibility_label`、选中态与 `Navigation` landmark。
+- `crates/es-deck/src/navigation.rs`:`Page::{Console, Monitoring}`、`ShowConsole` / `ShowMonitoring` action、48px 固定 rail、四个语义化 `Button`(Console / Dashboard / History / Settings)、tooltip、`accessibility_label`、选中态与 `Navigation` landmark。
 - `Console` 持有当前 `page`;rail 切换只改变渲染分支,不销毁编辑器、Tab 或请求状态。切页后焦点落在目标 rail 按钮上,不会继续输入隐藏的编辑器。
-- `Ctrl/Cmd+1..4` 绑定 Console / Monitoring / History / Settings;History 与 Settings 仍打开现有对话框,不产生持久页面选中态。
-- 标题栏在 Monitoring 页只显示页面 crumb,不显示作用于 REST console 的工具栏。
+- `Ctrl/Cmd+1..4` 绑定 Console / Dashboard / History / Settings;History 与 Settings 仍打开现有对话框,不产生持久页面选中态。
+- 标题栏在 Dashboard 页只显示页面 crumb,不显示作用于 REST console 的工具栏。
 - 无头测试覆盖:rail landmark 与四项名称、点击切换、页面隐藏/恢复后编辑器文本保留、焦点位置、`Ctrl/Cmd+1..4`、History / Settings 对话框、以及切页不改变 Console 页状态。
 
 **实现选择**:没有采用 `Sidebar`。其收起宽度是 48px,外观符合,但 `SidebarMenuItem` 是树行(`Role::TreeItem`),没有 focus handle、tab stop 或键盘激活;直接用它会让 rail 只能点、不能用 Tab/Enter/Space。改为 48px `v_flex` + `Button`,符合设计文档允许的回退方案。
 
-### 第 3 步:Monitoring 页骨架、健康带与快 tick
+### 第 3 步:Dashboard 页骨架、健康带与快 tick
 
 已实现(`crates/es-deck/src/monitoring.rs`):
 
@@ -505,9 +507,9 @@ status bar
 - 曲线与表格区域当时为占位文字;曲线网格在第 4 步替换,表格留给第 5–6 步。
 - 无头测试:
   - 模块测试:健康带显示状态与计数、部分失败保留旧数据、403 才出现 Retry、首帧/暂停不是 Green、过期判定、页头控件可达(暂停/恢复、刷新、间隔菜单)、300 点缓冲不增长、坏 node stats body 视为失败、401/403 与 5xx 分类。
-  - `Console` 集成测试(`httpmock`):切到 Monitoring 立即请求两个端点;暂停后 20 秒内不再请求;恢复后立即请求;切回 Console 后停止;返回后立即请求;403 端点跳过后续 tick,Retry 后重新请求。测试使用 `cx.executor().allow_parking()`,因为真实 HTTP 响应从客户端的线程返回。
+  - `Console` 集成测试(`httpmock`):切到 Dashboard 立即请求两个端点;暂停后 20 秒内不再请求;恢复后立即请求;切回 Console 后停止;返回后立即请求;403 端点跳过后续 tick,Retry 后重新请求。测试使用 `cx.executor().allow_parking()`,因为真实 HTTP 响应从客户端的线程返回。
 
-**未在真实窗口验证**:窗口失活/恢复的观察器路径只按源码实现,无头测试覆盖的是暂停与切页;真实窗口切到后台时是否立即触发 `observe_window_activation` 尚未人工验证。
+**窗口失活路径已在真实窗口验证(2026-12-04,§14)**:窗口未激活的 10 秒内没有发出请求,重新激活后立即采样。无头测试另行覆盖暂停与切页。
 
 ### 第 4 步:曲线网格
 
@@ -539,7 +541,7 @@ status bar
 已实现(`crates/es-deck/src/monitoring.rs`):
 
 - 慢 tick:采样循环里维护"剩余快 tick 数",初值为 0,所以连接、恢复采样、切换间隔或点 Refresh 后的第一次 tick 同时请求 4 个接口;慢 tick 执行后置为 5,之后每个快 tick 减一,第 6 个快 tick 再次执行慢 tick。按次数而不是墙钟计算,与设计的"慢 tick = 6 个快 tick"一致,也让无头测试可以确定地推进。任一慢接口都不与自己的上一次请求重叠:整个 tick 先等待全部请求返回,再进入下一次计时。
-- 慢接口:并行请求 `GET /_stats/docs,store,indexing,search` 与 `GET /_cluster/health?level=indices&filter_path=indices`;解析在后台任务里,响应必须带 `indices` 对象,否则算失败而不是"没有索引"。
+- 慢接口:并行请求 `GET /_stats/docs,store,indexing,search,merge,refresh,flush,segments` 与 `GET /_cluster/health?level=indices&filter_path=indices`;解析在后台任务里,响应必须带 `indices` 对象,否则算失败而不是"没有索引"。
 - 合并:两边各自的最后一次成功响应独立保存,再用 `merge_indices` 按索引名合并。一边超时/5xx/403 时,另一边的新数据照常进入表格;失败那一边提供的列显示 `—`,并在表下方标出原因与最后成功时间。慢接口的 403/401 只停用它自己,直到用户点 Retry;超时/5xx 保留旧数据,并在这个接口的下一个慢 tick(最多 30 秒后)重试,不会因为一次失败就按快 tick 反复请求。
 - 索引表:列为 Index / Health / Docs / Storage / Primary shards / Replica shards;默认按存储降序(无大小的行排最后,同大小按名称),这是设计指定的排序。文档数在 1 万以内显示精确值,更大时用 k/M/B;存储沿用左树的 `format_size`。
 - 过滤:表格上方一个 `Input`,按名称子串、忽略大小写过滤已取到的行,不发请求;行数标签在过滤时显示 "1 of 3 indices"。过滤无匹配与"集群没有索引"是两种不同的空态,暂停时另有说明。
@@ -605,7 +607,7 @@ status bar
 
 - 确认框和只读通知在窗口失焦时会冻结在入场动画中途(截图中出现半透明、位置偏移或被窗口边缘裁切);窗口重新激活后显示正常。这是失焦不重绘的表现,不是请求逻辑问题。
 - 有一次 Escape 没有关闭确认框,当时窗口正处于上述失焦冻结状态;窗口稳定后点 Cancel 可正常关闭。Escape 关闭确认框仍待在焦点稳定时复核。
-- Monitoring 的滚动位置不随切页保留(数据、过滤与采样设置保留);属于体验差异,未改动。
+- Dashboard 的滚动位置不随切页保留(数据、过滤与采样设置保留);属于体验差异,未改动。
 - 自动化每次操作后会把焦点还给原应用,因此没有做"窗口持续前台时连续采样"的长时间观测;已确认的是失焦停止、回到前台立即采样。
 - 验证中途页头一度显示 10s 与 Last 15m,并非本次操作所设(期间没有点这两个菜单);原因未定位,后续复核。
 - 窄窗口换行与高 DPI 缩放下的图表、表格手感仍未人工验证。
@@ -643,7 +645,7 @@ Argus 的指标带是一个圆角容器里的 5 张等宽卡片,卡片由纸面�
 
 说明:
 
-- 不新增接口。`_nodes/stats/os,jvm,fs,indices,thread_pool` 与 `_stats/docs,store,indexing,search` 已经返回上述全部字段。
+- 不新增轮询接口。`_nodes/stats/os,jvm,fs,indices,thread_pool` 与 `_stats/docs,store,indexing,search,merge,refresh,flush,segments` 已经返回上述全部字段。
 - 不使用 `_cluster/stats`:索引数、分片数已有来源,文档/存储可从同一次 `_stats` 的 `_all` 取得,没必要为合计多发一个重请求。
 - 延迟按集群加权:先分别累加所有节点的耗时增量与次数增量,再相除;不平均各节点的百分比,否则一个空闲节点会稀释热点节点的延迟。
 - 增量为 0 时延迟没有定义(没有操作),留空而不是记 0;GC% 与 Rejected/s 同样需要两次采样,首次采样显示 `—`。
@@ -663,7 +665,7 @@ Argus 的指标带是一个圆角容器里的 5 张等宽卡片,卡片由纸面�
 4. **节点表**:增加 Load(1m)、GC%(两次采样之间)、Rejected/s;窄窗口仍按 960px 阈值收起次要列(新增列里 Load 保留,GC / Rejected / Roles 收起)。
 5. **索引表**:增加 Search/s 与 Indexing/s(慢 tick 的 `_stats` 增量),让热点索引可以直接看出来;窄窗口收起速率与分片列。
 
-范围判断:这些都是同一页面内的只读指标,没有新增下钻页、告警、长期存储或写操作,仍符合 PRD 5.11 的非目标。PRD 5.11 的 MO 条款本身不需要放宽;若产品认为"指标带 + 延迟曲线"应写进 PRD 能力清单,再单独更新 PRD 文本。
+范围判断:这些都是同一页面内的只读指标,没有新增下钻页、告警、长期存储或写操作,仍是 v1 PRD 5.11 的范围。2026-12-04 用户确认把 5.11 原非目标(下钻、分片、本地历史、应用内告警)升为 v2 目标,见 §16。
 
 ### 15.5 未验证
 
@@ -683,3 +685,74 @@ Argus 的指标带是一个圆角容器里的 5 张等宽卡片,卡片由纸面�
 
 - 真实窗口/真实集群的观感未验证:准备截屏时 macOS 处于锁屏状态,Orca 拒绝读取窗口。无头测试确认了五张卡片在默认窗口各占至少 100px、高度 190px、同一行,面积图有真实尺寸;但渐变填充、分割线、深浅色对比与窄窗口下的字号截断需要人工看一眼。
 - 7.x fixture 已核对:节点样本含 `jvm.gc`(`young` / `old`)与 `index_time_in_millis`,`_stats` 含 `_all` 合计;回归用例通过。查询耗时 fixture 为 0,延迟留空的分支由单元测试覆盖。
+
+## 16. v2 范围扩充:下钻、分片、本地历史与应用内告警(2026-12-04)
+
+起因:用户指出 PRD §1.4 里标为 v1 非目标的条目现在是下一版的目标,并通过选择确认了方向。范围分为三批,本批实现前两项;§16.6 记录选择与理由。
+
+### 16.1 指标深化(本批已实现)
+
+在 §15 的基础上补全**同一批轮询响应**里已有、但此前未解析的字段,不新增轮询请求:
+
+- 节点:`os.cpu.load_average.5m/15m`、`jvm.gc.collectors.*` 拆成 young/old、`thread_pool.*` 的 active/queue/completed/threads、`fs.io_stats` 的读写操作与字节、节点级 `indices.docs/store/segments/merges/refresh/flush`。
+- 索引:`indexing.index_time_in_millis`、`search.query_time_in_millis`、`merges`、`refresh`、`flush`、`segments.count`。
+- 速率:`Rates` 增加 GC young/old 时间占比、IO 读/写 ops/s 与 KB/s;索引速率增加加权索引/搜索延迟。
+- `_stats` 请求扩展为 `docs,store,indexing,search,merge,refresh,flush,segments`;响应大小仍只随索引数增长,与原先同一数量级。
+
+### 16.2 节点下钻(本批已实现)
+
+- 节点表行可选中(单选)并支持双击;表头有 Details 按钮,未选中时禁用。双击等价于打开详情。
+- 详情是 Dashboard 页内的一个分支,不是新页面、不做路由跳转;采样继续运行,详情读取当前最新样本,返回按钮回到总览。
+- 内容:负载 1/5/15 分钟、CPU、堆 used/max、磁盘 used/total、GC young/old 时间占比、IO 读写速率与累计、线程池逐行(active/queue/rejected/completed/threads)、节点级文档/存储/段与 merge/refresh/flush。
+- 缺失字段显示 `—`,不把缺失当成 0;节点从新样本里消失时关闭详情回到总览。
+- 无障碍:详情区域有标题与 `accessibility_label`;行选择与按钮都可用键盘访问。
+
+### 16.3 索引下钻与分片表(本批已实现)
+
+- 索引表同样支持行选择、双击与 Details 按钮。
+- 详情显示索引健康(状态、主/副分片、未分配与初始化/重分配计数)、文档与存储、索引/搜索速率与延迟、merge/refresh/flush/段数。
+- 分片按需加载,只在打开索引详情时请求,不进入轮询:
+  - `GET /_cluster/health/{index}?level=shards&filter_path=indices`:分片路由状态、主/副、节点、未分配计数。
+  - `GET /{index}/_stats?level=shards`:每个分片的文档与存储。
+  - 两个请求并行;任一个失败仍展示另一个的结果,并标出失败原因;刷新按钮可重试。
+  - 索引名作为路径段做百分号编码(除 `-._~` 外全部编码),防止 `+`、`/`、空格破坏路径。
+  - 结果带索引名守卫:切换索引或关闭详情后,迟到的响应被丢弃。
+- 表格列:Shard、Kind(primary/replica)、State(started/initializing/relocating/unassigned)、Node、Docs、Store;未分配分片没有节点与文档数,按 ES 返回的 unassigned 计数合成为空值行。
+- 排序:先按分片号,再按主/副,再按节点名,保证同一索引两次加载顺序稳定。
+
+### 16.4 本地历史(P2,待实现)
+
+- 用户选择:**本地 SQLite 或 JSONL**。优先 SQLite(单文件、可按时间窗查询、便于保留期清理);若引入 SQLite 依赖的体积/维护成本不可接受,退回 JSONL 追加文件。
+- 只存数值样本与时间戳(集群标识用本地生成的连接 ID,不存 URL、用户名、凭据),不存原始响应体。
+- 存储位置在应用数据目录,进入配置文件的内容只有"是否启用/保留期",不含数据本身。
+- 历史页可查跨重启曲线;默认保留期建议 7 天,可关闭;提供清除按钮。关闭后不写任何文件。
+- 不构成遥测:文件只在本机,不上传。
+
+### 16.5 应用内告警(P2,待实现)
+
+- 用户选择:**仅应用内**。不做邮件、Slack、PagerDuty、Webhook 等外部渠道,不引入网络发送。
+- 规则建议(阈值可调,默认关闭或保守):健康状态变红、未分配分片 > 0、节点从样本中消失、JVM 堆 > 90%、磁盘 > 90%、Rejected/s > 0。
+- 触发后写入应用内通知列表并显示角标;同一规则在冷却期内不重复刷屏;规则与静音状态保存在本地配置。
+- 不读取或写入集群;告警不会触发任何请求。
+
+### 16.6 决定记录(2026-12-04)
+
+- 第一批范围:**指标深化 + 节点/索引下钻 + 分片表**。理由:全部复用只读接口与现有采样,能在不引入新存储和后台服务的前提下显著提高 Dashboard 的信息密度。
+- 历史存储:**本地 SQLite/JSONL**。理由:满足跨重启查看;本地文件不涉及上传;SQLite 比自研 JSONL 索引更容易做保留期与查询,但依赖体积需要评估。
+- 告警:**仅应用内**。理由:符合"不引入遥测、默认不外发"的约束;外部通知渠道涉及凭据与网络副作用,不在本版。
+- 仍然不做:对集群的写操作、分片重分配/恢复操作、自定义拖拽面板、读取 Metricbeat 监控索引、日志查看。
+
+### 16.7 实现状态(2026-12-04,第一批)
+
+已实现:
+
+- `es-client`:扩展 `NodeSample`、`IndexStatsRow`、`IndexRate`、`IndexHealth`、`IndexRow`、`Rates`;新增 `ThreadPoolStats`、`ShardRow`、`ShardState`、`ShardHealth`;新增 `shard_health_request` / `shard_stats_request` 与对应解析、合并、排序;路径段百分号编码;分片解析加入 proptest。
+- `es-deck`:节点表与索引表支持行选择、双击、Details 按钮;新增节点详情、索引详情、线程池列表与分片表;分片按需并行加载,带在途/失败/过期守卫;切换连接与停止采样时清理新状态。
+- 测试:es-client 监控 25 项通过;es-deck 监控相关 33 项通过(含 Console 慢 tick 的 mock 路径更新,以及双击下钻、按需分片请求、分片表节点名与空态)。
+
+未验证:
+
+- 分片接口在真实大集群上的响应大小与耗时;本批只用 fixture 与无头渲染验证。
+- 7.x 的分片 `_stats?level=shards` 字段形状;解析按"缺了就不显示"处理,未用真实 7.x 响应核对。
+- 节点/索引详情的真实窗口观感、窄窗口布局与键盘焦点顺序。
+- 本地历史与应用内告警尚未实现。
