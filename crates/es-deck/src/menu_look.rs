@@ -9,9 +9,12 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::{AssetSource as _, SharedString};
+use gpui_kit::SharedString;
+#[cfg(target_os = "windows")]
+use gpui_kit::AssetSource as _;
 
 use crate::appearance::{TEXT_DARK, TEXT_LIGHT};
+#[cfg(target_os = "windows")]
 use crate::assets::AppAssets;
 
 /// How a binding string such as `ctrl-k ctrl-0` reads in a menu: `Ctrl+K Ctrl+0`.
