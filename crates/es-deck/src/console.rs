@@ -34,6 +34,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{ColumnSort, TableEvent, TableState};
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::toolbar::Toolbar;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
@@ -47,7 +48,7 @@ use gpui_kit::{
     Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
     KeyDownEvent, Keystroke, Menu, MenuItem, MouseButton, MouseDownEvent, OwnedMenu,
     ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledText, Task, TestSupportExt as _, Window, actions, div, rems,
+    Styled as _, Task, TestSupportExt as _, Window, actions, div, rems,
 };
 
 use crate::appearance::{self, Pref};
@@ -3468,37 +3469,59 @@ fn context_crumb(
         .test_support()
 }
 
-/// A request line in the console's own colors: the same tokens and weights the editor paints, so
-/// the crumb names the request the way the request itself is shown. The accessible name stays the
-/// whole line.
+/// A request line split at its first space: the verb and the target. The verb is only a badge
+/// when it is a method the crumb knows; otherwise the whole line is the target.
+fn request_parts(line: &str) -> (&str, &str) {
+    let line = line.trim_start();
+    match line.split_once(char::is_whitespace) {
+        Some((method, target)) if paint::is_method(method) => (method, target.trim_start()),
+        // A method alone, while the target is still being typed, is still the method.
+        None if paint::is_method(line) => (line, ""),
+        _ => ("", line),
+    }
+}
+
+/// A request in the title bar: the method as a badge in Postman's colors, the target as a
+/// link-styled path. The accessible name stays the whole line.
 fn request_crumb(
     id: &'static str,
     line: SharedString,
     dark: bool,
+    link: Hsla,
     muted: Hsla,
 ) -> impl IntoElement {
-    let highlights = es_dsl_core::tokens(line.as_ref())
-        .into_iter()
-        .map(|(range, token)| (range, paint::style(token, dark)))
-        .collect::<Vec<_>>();
-    div()
+    let (method, target) = request_parts(line.as_ref());
+    let (method, target) = (method.to_owned(), target.to_owned());
+    let mut crumb = div()
         .id(id)
-        .aria_label(line.clone())
+        .aria_label(line)
         .flex()
         .items_center()
-        .gap_1()
+        .gap_1p5()
         .min_w_0()
         .max_w(rems(20.))
         .px_1()
         .text_sm()
-        .text_color(muted)
-        .child(Icon::new(IconName::Braces).size_4().flex_none())
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .child(StyledText::new(line).with_highlights(highlights)),
-        )
+        .text_color(muted);
+    if let Some(color) = paint::method_color(&method, dark) {
+        crumb = crumb.child(
+            Tag::custom(color.opacity(0.12), color, color.opacity(0.35))
+                .flex_none()
+                .child(SharedString::from(method)),
+        );
+    }
+    crumb
+        .when(!target.is_empty(), |this| {
+            this.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(link)
+                    .text_decoration_1()
+                    .text_decoration_color(link.opacity(0.5))
+                    .child(SharedString::from(target)),
+            )
+        })
         .test_support()
 }
 
@@ -3562,6 +3585,7 @@ impl Console {
     /// [`Self::render_connection_switcher`]. `None` when there is nothing to name.
     fn render_crumbs(&self, cx: &mut Context<Self>) -> Option<Div> {
         let muted = cx.theme().muted_foreground;
+        let link = cx.theme().link;
         let dark = cx.theme().is_dark();
         let separator = || {
             Icon::new(IconName::ChevronRight)
@@ -3624,7 +3648,8 @@ impl Console {
                 TitleContext::Request(line) => {
                     steps.push(consoles_crumb(muted).into_any_element());
                     steps.push(
-                        request_crumb("crumb-request", line.into(), dark, muted).into_any_element(),
+                        request_crumb("crumb-request", line.into(), dark, link, muted)
+                            .into_any_element(),
                     );
                 }
                 // No request under the caret: the path falls back to the console's name instead
@@ -6828,6 +6853,32 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// The crumb badges only the verbs it knows; anything else stays one path, so a half-typed or
+    /// malformed line never grows a fake method badge.
+    #[test]
+    fn a_request_crumb_badges_only_a_known_method() {
+        assert_eq!(
+            request_parts("GET _cluster/health"),
+            ("GET", "_cluster/health")
+        );
+        assert_eq!(
+            request_parts("  DELETE \t no-such-index-xyz"),
+            ("DELETE", "no-such-index-xyz")
+        );
+        assert_eq!(
+            request_parts("GET"),
+            ("GET", ""),
+            "the target is still typing"
+        );
+        assert_eq!(request_parts("grep foo"), ("", "grep foo"));
+        assert_eq!(request_parts(""), ("", ""));
+        assert!(paint::method_color("POST", false).is_some());
+        assert!(
+            paint::method_color("post", false).is_none(),
+            "methods are upper case"
+        );
     }
 
     /// The request's commands are docked above the outline of the request under the caret, with

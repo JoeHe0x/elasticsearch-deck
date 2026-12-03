@@ -56,8 +56,38 @@ const DARK_VIOLET: u32 = 0xB9A1EC;
 const DARK_GREEN: u32 = 0x57BF9C;
 const DARK_BLUE: u32 = 0x7DAAEE;
 
-/// The editor's style for `token`. Shared with surfaces that show a request line outside the
-/// editor — the title bar's crumb — so both read the same instead of one flat string.
+/// Postman's colors for the request verbs, used everywhere a method is shown: the editor's request
+/// lines, the title bar's crumb and the history list. The light values are Postman's; Postman
+/// publishes no dark palette, so the dark values keep each hue and lift its lightness to stay
+/// readable on a near-black ground. `None` for text that is not an upper-case method.
+pub fn method_color(method: &str, dark: bool) -> Option<Hsla> {
+    method_hex(method, dark).map(|hex| rgb(hex).into())
+}
+
+/// [`method_color`] as `0xRRGGBB`, so the palette can be checked without a window.
+fn method_hex(method: &str, dark: bool) -> Option<u32> {
+    let (light, dark_value) = match method {
+        "GET" => (0x0CBB52, 0x35D07F),
+        "POST" => (0xB07800, 0xE0A93A),
+        "PUT" => (0x0265D2, 0x4C9BF5),
+        "PATCH" => (0x7C3FBF, 0xB183E8),
+        "DELETE" => (0xD92D20, 0xF26D62),
+        // Postman does not color HEAD and OPTIONS; teal and grey are the common approximations.
+        "HEAD" => (0x0E7C86, 0x3FB6C0),
+        "OPTIONS" | "TRACE" | "CONNECT" => (0x6B7280, 0x9CA3AF),
+        _ => return None,
+    };
+    Some(if dark { dark_value } else { light })
+}
+
+/// Whether `method` is one the request display colors, so a crumb only badges real verbs.
+pub fn is_method(method: &str) -> bool {
+    method_color(method, false).is_some()
+}
+
+/// The editor's style for `token`: its palette color, plus the weight each class leads with.
+/// Method spans are recolored by [`method_color`] in [`Paint::refresh`]; the color here is only
+/// their fallback.
 pub fn style(token: Token, dark: bool) -> HighlightStyle {
     HighlightStyle {
         color: Some(color(token, dark)),
@@ -115,7 +145,18 @@ impl Paint {
                     Ok(i) if token == Token::Key && custom[i].0.end == range.end => custom[i].1,
                     _ => token,
                 };
-                TextDecoration::new(range, style(token, dark))
+                let mut text_style = style(token, dark);
+                // The method is the one span whose color depends on the word, not only its class:
+                // the crumb and the history list color each verb from the same Postman palette, so
+                // the request line reads as the same request. The engine accepts lower case.
+                if token == Token::Method
+                    && let Some(color) = text
+                        .get(range.clone())
+                        .and_then(|method| method_color(&method.to_ascii_uppercase(), dark))
+                {
+                    text_style.color = Some(color);
+                }
+                TextDecoration::new(range, text_style)
             })
             .collect();
         self.colors.set(colors, cx);
@@ -164,7 +205,8 @@ mod tests {
     use super::*;
 
     /// Every role stays readable (AA, 4.5:1) in both modes. Softening the dark palette, or taking
-    /// the light one as published, must not make any role unreadable.
+    /// the light one as published, must not make any role unreadable. Method spans are colored
+    /// per verb instead; this covers their fallback.
     #[test]
     fn every_syntax_color_stays_readable_in_both_modes() {
         let tokens = [
@@ -189,5 +231,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The verbs use Postman's published light palette, so the editor, the crumb and the history
+    /// list cannot drift apart. Postman's light GET, POST and DELETE are below AA on white — that
+    /// is Postman's trade-off, kept as published. The invented dark values must still read.
+    #[test]
+    fn method_colors_are_postmans_and_read_in_dark_mode() {
+        let published = [
+            ("GET", 0x0CBB52),
+            ("POST", 0xB07800),
+            ("PUT", 0x0265D2),
+            ("PATCH", 0x7C3FBF),
+            ("DELETE", 0xD92D20),
+        ];
+        for (method, hex) in published {
+            assert_eq!(
+                method_hex(method, false),
+                Some(hex),
+                "{method} left Postman's palette"
+            );
+        }
+        for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] {
+            let ratio = contrast(method_hex(method, true).unwrap(), DARK_LIGHTEST_GROUND);
+            assert!(ratio >= 4.5, "{method} is {ratio:.2}:1 in dark mode");
+        }
+        assert_eq!(method_hex("post", false), None, "methods are upper case");
+        assert_eq!(method_hex("BREW", false), None);
     }
 }

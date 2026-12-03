@@ -4,7 +4,6 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use es_client::history::Entry;
-use es_dsl_core::Token;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -101,9 +100,11 @@ impl ListDelegate for HistoryList {
         let theme = cx.theme();
         let (muted, radius) = (theme.muted_foreground, theme.radius);
         let mono = theme.mono_font_family.clone();
-        // The same accent the editor gives a method, so a row reads as the request it reopens.
-        let method_color = paint::color(Token::Method, theme.is_dark());
         let e = self.shown.get(ix.row)?;
+        // The same Postman method colors the title-bar crumb uses, so a row reads as the request
+        // it reopens.
+        let method_color =
+            paint::method_color(&e.method, theme.is_dark()).unwrap_or(theme.muted_foreground);
         let key = format!("{}{}{}{:?}", e.at, e.method, e.path, e.body);
         let (method, path) = (e.method.clone(), e.path.clone());
         let age = age_label(e.at, now_secs());
