@@ -356,6 +356,35 @@ Re-checked in the 0.10.0 sources, because the rest of this document was written 
 Not verified: nothing was rendered, so visual changes the kit made in 0.10.0 are not known to us; no changelog ships in the
 published crate, and only the APIs this project uses were inspected. The upgrade commit is separate, as CLAUDE.md requires.
 
+## GPUI Kit 0.12.0: doc re-check
+
+The workspace is pinned at `gpui-kit = "=0.12.0"` (commits "Upgrade gpui-kit from 0.10.0 to 0.11.0" and "... from 0.11.0 to
+0.12.0"). On 2026-12-03 the version mentions in `CLAUDE.md`, `docs/PRD.md`, `docs/data-browser.md` and `docs/ui-patterns.md`
+were moved from 0.10 to 0.12, after re-reading the API claims they make in the `gpui-component` / `gpui-base` 0.12.0 sources
+(the 0.10.0 sources were compared with `diff` where noted). Sections above that say "checked against 0.9.1" or "0.10.0" are
+history and were left as written.
+
+Re-checked in 0.12.0:
+
+- `Breadcrumb` / `BreadcrumbItem`: still a plain text `label: SharedString` with `on_click` and `disabled`; no icon or custom
+  child. The only change from 0.10.0 is an accessibility `disabled` flag. So the `ui-patterns.md` conclusion (build the crumb
+  row in `es-deck`) stands.
+- `command::{Command, CommandState, CommandGroup, CommandItem}`: `on_confirm(IndexPath, ..)` and `on_cancel` are unchanged,
+  and the `on_cancel` doc still says a hosting Dialog does the dismissal. New in 0.12.0: `Command` implements `Sizable` for
+  the search field.
+- `TableDelegate::perform_sort(col_ix, sort: ColumnSort, ..)`, `load_more` and `ColumnSort` are still in
+  `gpui-component/src/table`. `context_menu(row_ix, menu, ..)` still gets only the row index. The first 400 lines of
+  `table/delegate.rs` are identical to 0.10.0.
+- `progress::Progress` exists (`value`, `color`, `loading`, `accessibility_label`); it was not used or rendered here.
+- `CompletionProvider` is still in `gpui-base` `input/editor/lsp/completions.rs`. `CompletionMenu` is now declared `pub struct`
+  in `completion_menu.rs`, but its module chain (`input::popovers`) is still `pub(crate)`, so it is still not reachable from
+  outside the crate. `completion_menu.rs` does not mention `kind`, so row icons are still not drawn by the kit.
+
+Not verified: no build, test run or rendering was done for this re-check, so the claim that the app compiles and passes on
+0.12.0 rests on the upgrade commits, not on this note. Only the APIs named above were read; the rest of the kit's 0.11 and
+0.12 changes (including the `gpui-fast` rasterizer behind the icon findings below) were not reviewed, and the visual
+conclusions in the typography section were taken on 0.12.
+
 ## Installer packaging (survey, no code yet)
 
 Today the app ships only as a bare `cargo build --release` binary. Survey order per CLAUDE.md: repo -> GPUI Kit -> standard tooling -> third-party -> hand-written. The repo and GPUI Kit have no packaging support; the options below are third-party cargo subcommands (checked via crates.io and GitHub READMEs on 2026-11-19).

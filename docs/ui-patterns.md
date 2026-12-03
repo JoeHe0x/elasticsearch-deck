@@ -1,6 +1,6 @@
 # 界面设计优化建议
 
-日期:2026-11-19。以下是对本项目界面的优化建议;涉及的 GPUI Kit API 已按 `gpui-kit = "=0.10.0"` 的源码复核。
+日期:2026-11-19。以下是对本项目界面的优化建议;涉及的 GPUI Kit API 已按 `gpui-kit = "=0.12.0"` 的源码复核(2026-12-03 从 0.10.0 重新核对)。
 
 范围:与 PRD 已有条目(5.8 界面与体验、5.5 资源浏览、5.4 响应查看、5.9 多 Tab)对得上的才列入建议;不纳入本期的相邻能力列在 §3。
 
@@ -40,7 +40,7 @@ Windows/Linux: [菜单栏] [DB] dev-cluster ▸ [Table2] logs-2026.11 ▸ …   
 
 ### 1.4 落地要点
 
-- 0.10.0 自带 `gpui_component::breadcrumb::Breadcrumb`(`breadcrumb.rs`),但它只接受纯文本 label,没有图标、圆点和自定义 child。两种选择:
+- 0.12.0 自带 `gpui_component::breadcrumb::Breadcrumb`(`breadcrumb.rs`),但它只接受纯文本 label,没有图标、圆点和自定义 child。两种选择:
   1. 用它做骨架,段与段之间自动加 `chevron-right`,但图标/圆点做不进去;
   2. 在 `es-deck` 内拼一个小的 crumb 行(`div` + `Icon` + 截断 + `max_w`),与下面的结构一致。**推荐 2**,它只是布局组合,不是重写组件。
 - 点击区域必须 `on_mouse_down(MouseButton::Left, no_drag)`,否则和标题栏拖动冲突——现有连接按钮已经这么处理(`console.rs` 的 `no_drag`)。
@@ -61,7 +61,7 @@ Windows/Linux: [菜单栏] [DB] dev-cluster ▸ [Table2] logs-2026.11 ▸ …   
 | # | 能力 | 本项目对应 | 价值 | 工作量 | 建议 |
 |---|---|---|---|---|---|
 | 1 | 标题栏面包屑 | 标题栏 | 位置感、少一层点击 | S | **做**(§1) |
-| 2 | 命令面板 `⌘/Ctrl+K` | U3(键盘优先) | 索引/命令/连接统一入口 | M | **做**,0.10.0 自带 `Command` |
+| 2 | 命令面板 `⌘/Ctrl+K` | U3(键盘优先) | 索引/命令/连接统一入口 | M | **做**,0.12.0 自带 `Command` |
 | 3 | 状态栏连接信息 | V2 / U3 | 一眼看到连的是谁、什么身份、是否加密 | S | **做** |
 | 4 | Tab 管理 | E5 / 5.9 | 关闭其他/右侧、重开、拖拽排序 | M | 做 |
 | 5 | 树行元信息 | B1 | 索引的文档数/大小/健康 | M | 做(需要扩 `_cat/indices` 字段) |
@@ -82,7 +82,7 @@ Windows/Linux: [菜单栏] [DB] dev-cluster ▸ [Table2] logs-2026.11 ▸ …   
 - 命令:发送当前请求、取消、格式化、历史、设置、主题、显示/隐藏树、断开连接、复制当前请求。
 - 最近历史:按文本搜索后插入编辑器(可选,受 H1 范围)。
 
-0.10.0 自带 `gpui_component::command::{Command, CommandState, CommandGroup, CommandItem}`,条目可以绑 `Action` 并自动显示键位提示;`on_confirm(IndexPath)` 能拿到条目坐标,按坐标路由即可。宿主放进现有 `window.open_dialog` 或一个自绘 `occlude` 覆盖层;`Command` 的 `on_cancel` 文档写明应由宿主 Dialog 负责关闭。入口:标题栏中央或工具栏按钮 + `Cmd/Ctrl+K`,菜单里也加一项。
+0.12.0 自带 `gpui_component::command::{Command, CommandState, CommandGroup, CommandItem}`,条目可以绑 `Action` 并自动显示键位提示;`on_confirm(IndexPath)` 能拿到条目坐标,按坐标路由即可。宿主放进现有 `window.open_dialog` 或一个自绘 `occlude` 覆盖层;`Command` 的 `on_cancel` 文档写明应由宿主 Dialog 负责关闭。入口:标题栏中央或工具栏按钮 + `Cmd/Ctrl+K`,菜单里也加一项。
 
 ### 2.2 状态栏
 
@@ -101,7 +101,7 @@ Tab 条可以有 `+ 新建`、拖拽排序、右上角「重开已关闭的 Tab�
 
 ### 2.5 结果表格
 
-- 表头右键:`Copy column name`、按该列排序、隐藏列。我们的 `HitsTable::context_menu`(`hits_table.rs:206`)只给了整行 `Copy row as JSON`,因为 0.10.0 的 `TableDelegate::context_menu` 只给 `row_ix`。要复制单元格,需要在 `render_td` 里给单元格自己挂 `context_menu`(或先做单元格选中),工作量 S–M。
+- 表头右键:`Copy column name`、按该列排序、隐藏列。我们的 `HitsTable::context_menu`(`hits_table.rs:206`)只给了整行 `Copy row as JSON`,因为 0.12.0 的 `TableDelegate::context_menu` 只给 `row_ix`。要复制单元格,需要在 `render_td` 里给单元格自己挂 `context_menu`(或先做单元格选中),工作量 S–M。
 - 行/选区导出 CSV/JSON:右键菜单和底栏都可以有,我们按 PRD V6 属 P1、不在本期,先把「复制」做好。
 - 已实现(两个表格共用 `hits_table`):点击表头排序;右上角列菜单逐列显隐,隐藏过列时提供 `Show all`;点击行在表格右侧打开完整文档,可复制、关闭;表头 tooltip 显示 mapping 类型(缓存里有才有)。Data Browser 的排序是服务端 `_search` 的 `sort`,改的是它自己生成的请求;REST Console 的排序只排已经返回的行,不重写用户的 DSL,所以不会把整个索引排好——要全局排序得自己在请求里加 `sort`。Console 的隐藏列、排序方向与打开的文档按 Tab 保存,切换 Tab 后回来仍在。
 - 响应保存:对话框保留输入的名字;没写扩展名时补 `.json`,用户自己写的扩展名(含 `.txt`)保持原样。
@@ -138,7 +138,7 @@ Tab 条可以有 `+ 新建`、拖拽排序、右上角「重开已关闭的 Tab�
 ## 5. 未验证
 
 - 没有运行任何 UI,界面细节(间距、动画、菜单弹出位置)来自代码审阅,不是实测。
-- 没有渲染本项目的面包屑/命令面板;0.10.0 的 `Breadcrumb`、`Command` 观感、`TitleBar` 在三种平台下的可用宽度都未实测。
+- 没有渲染本项目的面包屑/命令面板;0.12.0 的 `Breadcrumb`、`Command` 观感、`TitleBar` 在三种平台下的可用宽度都未实测。
 - 标题栏面包屑在 1200px 以下窗口的截断策略、macOS 红绿灯左侧 80px 与 Windows/Linux 菜单栏的排布,需要实际跑一次再定。
 - 树行元信息依赖 `_cat/indices` 的 `health,docs.count,store.size` 在 7.x/8.x 的返回格式,尚未对照真实集群。
 - REST Console 表格的列菜单、行详情面板与客户端排序只做了无头断言,没有在真实窗口里看过;380px 的详情面板在窄窗口下的表现未实测。表头类型依赖 mapping 已经缓存,首次响应时可能还空着,重发或改列后才补齐。
