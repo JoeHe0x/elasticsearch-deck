@@ -57,6 +57,7 @@ use crate::data_browser::DataBrowser;
 use crate::flagged_lines::FlaggedLines;
 use crate::history_list::HistoryList;
 use crate::hits_table::{self, HitsTable};
+use crate::hover_card::{self, HoverCard};
 use crate::library::{Changed, Library};
 use crate::lsp_client::LspClient;
 use crate::menu_bar::MenuBar;
@@ -105,7 +106,8 @@ actions!(
         NewConsole,
         CloseTab,
         ReopenTab,
-        ShowPalette
+        ShowPalette,
+        OpenDocs
     ]
 );
 
@@ -140,6 +142,7 @@ fn request_menu(readonly: bool) -> Menu {
         MenuItem::action("Format body", Format),
         MenuItem::action("Suggest completions", ShowCompletions),
         MenuItem::action("Show documentation", ShowHover),
+        MenuItem::action("Show full documentation", OpenDocs),
         MenuItem::separator(),
         MenuItem::action("Readonly", ToggleReadonly).checked(readonly),
     ])
@@ -236,6 +239,7 @@ fn menu_icon(action: &dyn Action) -> Option<IconName> {
         (Format.name(), IconName::TextAlignStart),
         (ShowCompletions.name(), IconName::Lightbulb),
         (ShowHover.name(), IconName::BookOpen),
+        (OpenDocs.name(), IconName::Globe),
         (ToggleReadonly.name(), IconName::Lock),
         (ShowPalette.name(), IconName::Search),
         (ToggleTree.name(), IconName::PanelLeft),
@@ -271,6 +275,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(SEND_KEY, Send, Some("Input")),
         KeyBinding::new(FORMAT_KEY, Format, Some("Input")),
         KeyBinding::new(HOVER_KEY, ShowHover, Some("Input && mode == editor")),
+        KeyBinding::new(DOCS_KEY, OpenDocs, Some("Input && mode == editor")),
         KeyBinding::new(FOLD_KEY, FoldAll, Some("Input && mode == editor")),
         KeyBinding::new(UNFOLD_KEY, UnfoldAll, Some("Input && mode == editor")),
         KeyBinding::new("enter", Newline, Some("Input")),
@@ -318,6 +323,12 @@ const COMPLETE_KEY: &str = "ctrl-space";
 const HOVER_KEY: &str = "cmd-k cmd-i";
 #[cfg(not(target_os = "macos"))]
 const HOVER_KEY: &str = "ctrl-k ctrl-i";
+
+/// Opens the full documentation page for the key (or request) at the caret in the card.
+#[cfg(target_os = "macos")]
+const DOCS_KEY: &str = "cmd-/";
+#[cfg(not(target_os = "macos"))]
+const DOCS_KEY: &str = "ctrl-/";
 
 /// Chords too, and the same ones VS Code uses for these two commands.
 #[cfg(target_os = "macos")]
@@ -461,6 +472,12 @@ fn editor_menu_entries(request: bool) -> Vec<Option<MenuEntry>> {
                 IconName::BookOpen,
                 HOVER_KEY,
                 ShowHover,
+            ),
+            MenuEntry::new(
+                "Show full documentation",
+                IconName::Globe,
+                DOCS_KEY,
+                OpenDocs,
             ),
             None,
         ]);
@@ -694,6 +711,8 @@ struct Summary {
 
 pub struct Console {
     editor: Entity<EditorState>,
+    /// The documentation card for the token under the pointer or the caret in the request editor.
+    hover_card: Entity<HoverCard>,
     panel: Entity<ConnectPanel>,
     summary: Option<Summary>,
     /// The connected cluster; `None` until a connection succeeds.
@@ -760,6 +779,8 @@ pub struct Console {
     sending: Option<Task<()>>,
     index: Arc<Index>,
     client: Arc<LspClient>,
+    /// The connected cluster's version: it picks which release's reference pages are linked.
+    cluster_version: Option<es_dsl_core::Version>,
     /// Whether the last metadata refresh reached the cluster; drives the connection crumb's dot.
     online: bool,
     /// The tree's width as last dragged. Kept here so closing the tree removes its splitter
@@ -811,18 +832,30 @@ impl Console {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let docs_dir = connections
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join("docs");
+        let hover_card = cx.new(|_| HoverCard::new(docs_dir));
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("json")
                 .soft_wrap(false)
                 .default_value(text.to_string());
-            install(&mut state, &client);
+            install(&mut state, &client, &hover_card);
             state
         });
-        cx.subscribe(&editor, |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
+        // The card is a child of this view's render, so it repaints when the card opens or closes.
+        cx.observe(&hover_card, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&editor, |this, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Change => {
+                // An edit moves the offsets the card's token was found at.
+                this.hover_card.update(cx, |card, cx| card.close(cx));
                 this.lint(cx);
             }
+            InputEvent::Blur => this.hover_card.update(cx, |card, cx| card.close(cx)),
+            _ => {}
         })
         .detach();
         // The kit inserts a completion's text verbatim, so a completion that supplies `{}` or `[]`
@@ -1056,6 +1089,7 @@ impl Console {
             .unwrap_or_default();
         Self {
             editor,
+            hover_card,
             panel,
             summary: None,
             http: None,
@@ -1093,6 +1127,7 @@ impl Console {
             sending: None,
             index: Arc::new(index),
             client,
+            cluster_version: None,
             online: false,
             // Narrow enough that the request editor keeps most of the width; the tree's own
             // filter and truncation handle long names.
@@ -1514,6 +1549,36 @@ impl Console {
     }
 
     /// Re-indents the JSON body of the request under the cursor; one undo step reverts it.
+    /// Opens the documentation card for the key at the caret, or for its request when the caret is
+    /// on no key, already on the whole page: the same answer the pointer resting there gets, one
+    /// step further.
+    fn open_docs(&mut self, cx: &mut Context<Self>) {
+        let (text, cursor) = {
+            let state = self.editor.read(cx);
+            (state.value(), state.cursor())
+        };
+        let version = self.cluster_version;
+        let answer = es_dsl_core::hover(&self.index, &text, cursor, version).or_else(|| {
+            let line = es_dsl_core::block_at(&text, cursor)?.line.start;
+            es_dsl_core::hover(&self.index, &text, line, version)
+        });
+        match answer {
+            Some(hover) => {
+                let request = hover_card::request_lines(&text, hover.range.start);
+                self.hover_card.update(cx, |card, cx| {
+                    let asked_at = card.revision();
+                    card.show(asked_at, hover.range, request, hover.markdown.into(), cx);
+                    card.expand(cx);
+                });
+            }
+            None => {
+                // The status region says it; the next send replaces it.
+                self.notice = Some("No documentation for this request.".into());
+                cx.notify();
+            }
+        }
+    }
+
     fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.browsers.contains_key(&self.active) {
             return;
@@ -2704,6 +2769,10 @@ impl Console {
                         HOVER_KEY,
                         "Show documentation for the word at the cursor",
                     ))
+                    .child(line(
+                        DOCS_KEY,
+                        "Open the full documentation page for the key at the cursor",
+                    ))
                     .child(line(FOLD_KEY, "Fold every block in the editor"))
                     .child(line(UNFOLD_KEY, "Unfold every block in the editor")),
             )
@@ -2799,7 +2868,10 @@ impl Console {
         };
         self.index = shared;
         self.client = client.clone();
-        self.editor.update(cx, |state, _| install(state, &client));
+        self.cluster_version = Some(version);
+        let card = self.hover_card.clone();
+        self.editor
+            .update(cx, |state, _| install(state, &client, &card));
         self.lint(cx);
     }
 
@@ -2853,6 +2925,7 @@ impl Console {
         let Ok(client) = started else { return };
         let text = self.switch_to(done, cx);
         self.client = client.clone();
+        self.cluster_version = Some(done.version);
         self.http = Some(done.client.clone());
         self.online = true;
         self.refresh_history(cx);
@@ -2865,7 +2938,9 @@ impl Console {
         if self.active.is_empty() {
             self.active = saved::AUTO_CONSOLE.into();
         }
-        self.editor.update(cx, |state, _| install(state, &client));
+        let card = self.hover_card.clone();
+        self.editor
+            .update(cx, |state, _| install(state, &client, &card));
         self.lint(cx);
         let (dir, version, fields) = (self.config_dir.clone(), done.version, done.meta.clone());
         self.schema_load = Some(cx.spawn(async move |this, cx| {
@@ -3131,10 +3206,13 @@ fn no_drag(_: &MouseDownEvent, window: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 
-fn install(state: &mut EditorState, client: &Arc<LspClient>) {
+fn install(state: &mut EditorState, client: &Arc<LspClient>, card: &Entity<HoverCard>) {
     let lsp = state.lsp_mut();
     lsp.completion_provider = Some(Rc::new(LspCompletion(client.clone())));
-    lsp.hover_provider = Some(Rc::new(LspHover(client.clone())));
+    lsp.hover_provider = Some(Rc::new(LspHover {
+        client: client.clone(),
+        card: card.clone(),
+    }));
     lsp.set_completion_highlighter(Rc::new(crate::completion::highlight_subsequence));
 }
 
@@ -4438,6 +4516,7 @@ impl Render for Console {
                 this.accept_completion(window, cx)
             }))
             .on_action(cx.listener(|this, _: &CancelRequest, _, cx| this.cancel(cx)))
+            .on_action(cx.listener(|this, _: &OpenDocs, _, cx| this.open_docs(cx)))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| this.cycle_tab(1, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.cycle_tab(-1, cx)))
             .on_action(cx.listener(|this, _: &NewConsole, _, cx| this.new_console(cx)))
@@ -4528,6 +4607,19 @@ impl Render for Console {
                                                                     .size_full()
                                                                     .flex()
                                                                     .flex_col()
+                                                                    // A key closes the documentation card, as it
+                                                                    // closed the kit's own: the caret moves, or
+                                                                    // Escape. The key still reaches the editor.
+                                                                    .on_key_down({
+                                                                        let card = self.hover_card.clone();
+                                                                        move |_, _, cx| {
+                                                                            card.update(cx, |card, cx| {
+                                                                                if card.is_open() {
+                                                                                    card.close(cx);
+                                                                                }
+                                                                            });
+                                                                        }
+                                                                    })
                                                                     .child(div().flex_none().h_5())
                                                                     .child(
                                                                         div()
@@ -4548,6 +4640,10 @@ impl Render for Console {
                                                                     .child(self.paint.frame_overlay(
                                                                         self.render_request_toolbar(surfaces, cx),
                                                                         self.render_json_path(surfaces, cx),
+                                                                    ))
+                                                                    .child(hover_card::overlay(
+                                                                        self.editor.clone(),
+                                                                        self.hover_card.clone(),
                                                                     )),
                                                             );
                                                         let content = if response {
@@ -7052,6 +7148,7 @@ mod tests {
                 Some(("Format body", Format.name())),
                 Some(("Suggest completions", ShowCompletions.name())),
                 Some(("Show documentation", ShowHover.name())),
+                Some(("Show full documentation", OpenDocs.name())),
                 None,
                 Some(("Fold all", FoldAll.name())),
                 Some(("Unfold all", UnfoldAll.name())),
@@ -7193,8 +7290,8 @@ mod tests {
         );
     }
 
-    /// The chord asks the hover provider about the word at the caret and opens its popover, as
-    /// resting the pointer on the word does, so the documentation needs no pointer.
+    /// The chord asks the hover provider about the word at the caret and opens the documentation
+    /// card, as resting the pointer on the word does, so the documentation needs no pointer.
     #[gpui_kit::test]
     fn the_hover_chord_opens_the_documentation_at_the_caret(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -7238,7 +7335,8 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        cx.update(|cx| assert!(editor.read(cx).hover_popover().is_none()));
+        let card = cx.update(|cx| console.read(cx).hover_card.clone());
+        cx.update(|cx| assert!(!card.read(cx).is_open()));
         cx.update_window(window, |_, window, cx| {
             for key in HOVER_KEY.split(' ') {
                 window.press(key, cx);
@@ -7246,7 +7344,114 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        cx.update(|cx| assert!(editor.read(cx).hover_popover().is_some()));
+        cx.update(|cx| {
+            assert!(
+                card.read(cx).is_open(),
+                "the documentation card opens at the caret"
+            );
+            assert!(
+                editor.read(cx).hover_popover().is_none(),
+                "the kit's own popover stays closed, or the answer would show twice"
+            );
+        });
+        // The pointer resting where there is nothing to document, as it does in the gap between
+        // the token and the card on its way to the card, must not close the card.
+        let provider = {
+            let card = card.clone();
+            cx.update(|cx| crate::completion::LspHover {
+                client: console.read(cx).client.clone(),
+                card,
+            })
+        };
+        cx.update_window(window, |_, window, cx| {
+            use gpui_kit::component::input::HoverProvider as _;
+            let rope = gpui_kit::component::Rope::from(doc);
+            provider.hover(&rope, doc.len(), window, cx).detach();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                card.read(cx).is_open(),
+                "an answer of no documentation leaves the open card alone"
+            );
+        });
+        // The card sits against the request's outline, not at the far edge of the editor: the
+        // outline's left edge is where the toolbar docks, and the longest line here is 16 characters.
+        cx.update_window(window, |_, window, _| {
+            let shown = window.find("hover-card").bounds();
+            let toolbar = window.find("request-toolbar").bounds();
+            let gap = shown.left() - toolbar.left();
+            assert!(
+                gap > gpui_kit::px(0.) && gap < gpui_kit::px(260.),
+                "the card is beside the request: {shown:?}, toolbar {toolbar:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The documentation chord opens the card at the caret already on the whole page. The page is
+    /// kept on this machine beforehand, so no request leaves the test.
+    #[gpui_kit::test]
+    fn the_documentation_chord_shows_the_whole_page_from_the_kept_copy(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(bind_keys);
+        let dir = std::env::temp_dir().join("esdeck-docs-chord");
+        let _ = std::fs::remove_dir_all(&dir);
+        let page = "/guide/en/elasticsearch/reference/current/query-dsl.html";
+        crate::docs_page::write_cached(
+            &dir.join("docs"),
+            page,
+            "---\ntitle: Query DSL\n---\n\n# Query DSL\nWhole page text.\n",
+        );
+        let documented = || {
+            let mut index = sample_index();
+            index.endpoints[0].body[0].doc = Some("The search definition".into());
+            index.endpoints[0].body[0].doc_url = Some(
+                "https://www.elastic.co/guide/en/elasticsearch/reference/{branch}/query-dsl.html"
+                    .into(),
+            );
+            index
+        };
+        let client = LspClient::start(documented(), None, es_dsl_core::NoFields).unwrap();
+        let connections = dir.join("connections.json");
+        let (window, console) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    let library = cx.new(|_| Library::blank());
+                    cx.new(|cx| {
+                        Console::new("", documented(), client, library, connections, window, cx)
+                    })
+                })
+            })
+            .unwrap();
+        attach_cluster(cx, &console);
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        let card = cx.update(|cx| console.read(cx).hover_card.clone());
+        let doc = "POST idx/_search\n{\n  \"query\": {}\n}";
+        let caret = doc.find("query").unwrap() + 2;
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            editor.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_value(doc, window, cx);
+                state.set_selected_range(caret..caret, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            for key in DOCS_KEY.split(' ') {
+                window.press(key, cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(card.read(cx).is_open(), "the chord opens the card");
+            assert!(card.read(cx).is_page(), "and it is on the whole page");
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// What the status region says for each state of the last request, and which are urgent.
@@ -7848,6 +8053,7 @@ mod tests {
                 "Format body",
                 "Suggest completions",
                 "Show documentation",
+                "Show full documentation",
                 "Readonly",
             ],
             &[

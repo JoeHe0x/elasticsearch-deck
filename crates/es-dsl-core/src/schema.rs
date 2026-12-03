@@ -40,6 +40,10 @@ pub struct Index {
     /// Types that also accept user-chosen keys (spec `AdditionalProperty(ies)` behavior), by full name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub open: BTreeMap<String, OpenKey>,
+    /// Reference page (spec `extDocUrl`) of a type, by full name, with `{branch}` left in. A key
+    /// without a page of its own falls back to its type's, e.g. `boost` in a `match` query.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub type_urls: BTreeMap<String, String>,
 }
 
 /// Extra keys an object type accepts besides its declared properties, e.g. `terms.<field>`.
@@ -69,6 +73,25 @@ pub struct Endpoint {
     /// Stack version that introduced the endpoint (spec `availability.stack.since`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<Version>,
+    /// What the endpoint does: the spec description, cut at a paragraph boundary when very long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// The endpoint's reference page (spec `docUrl`), with `{branch}` left in; see [`doc_url`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_url: Option<String>,
+}
+
+/// Fills a reference page template with the cluster's branch: `{branch}` (or `master`) becomes `8.11`, or
+/// `current` when the version is unknown, which the docs site redirects to the latest release.
+pub fn doc_url(template: &str, version: Option<Version>) -> String {
+    let branch = version.map_or_else(
+        || "current".to_string(),
+        |[major, minor, _]| format!("{major}.{minor}"),
+    );
+    // Older specs write the newest release as `master` instead of a placeholder.
+    template
+        .replace("{branch}", &branch)
+        .replace("/reference/master/", &format!("/reference/{branch}/"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,9 +108,13 @@ pub struct Prop {
     /// Stack version that introduced the property. The spec records no removals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<Version>,
-    /// First paragraph of the spec description, shortened; shown on hover.
+    /// The spec description, cut at a paragraph boundary when it is very long; shown on hover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
+    /// The reference page for this property (spec `extDocUrl` or `docUrl`), with `{branch}` left
+    /// in for the client to fill from the cluster's version; see [`doc_url`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_url: Option<String>,
     /// The server-side default (spec `serverDefault`) as JSON text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
@@ -107,6 +134,7 @@ impl Prop {
             ty,
             since: None,
             doc: None,
+            doc_url: None,
             default: None,
             deprecated: false,
         }

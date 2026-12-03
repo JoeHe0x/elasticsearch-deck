@@ -9,7 +9,7 @@ use std::ops::Range;
 use crate::candidate::describe;
 use crate::complete::{Root, body_root, match_endpoint, resolve};
 use crate::request::{Block, split_blocks};
-use crate::schema::visible;
+use crate::schema::{doc_url, visible};
 use crate::{Endpoint, Index, Prop, Seg, Token, TypeRef, Version, keys};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,12 +31,16 @@ pub struct Diagnostic {
 pub struct Hover {
     pub range: Range<usize>,
     pub markdown: String,
+    /// The reference page the card ends with, resolved for the cluster's version.
+    pub url: Option<String>,
 }
 
 /// What an object type says about one key.
 #[derive(Default)]
 struct Lookup<'a> {
     props: Vec<&'a Prop>,
+    /// The reference page of the first type that declared the key.
+    type_url: Option<&'a str>,
     /// The key is accepted without being declared (`AdditionalProperty`, dictionaries).
     open: bool,
     /// Some type on the way cannot be inspected, so absence proves nothing.
@@ -48,7 +52,12 @@ impl<'a> Lookup<'a> {
         match ty {
             TypeRef::Named(n) => match index.types.get(n) {
                 Some(ps) => {
+                    let before = self.props.len();
                     self.props.extend(ps.iter().filter(|p| p.name == key));
+                    if self.props.len() > before {
+                        self.type_url =
+                            self.type_url.or(index.type_urls.get(n).map(String::as_str));
+                    }
                     self.open |= index.open.contains_key(n);
                 }
                 None => self.opaque = true,
@@ -288,10 +297,12 @@ pub fn hover(index: &Index, text: &str, cursor: usize, version: Option<Version>)
         .into_iter()
         .find(|b| cursor >= b.line.start && cursor <= b.body.end)?;
     let endpoint = match_endpoint(index, &block.method, &block.path, version)?;
+    let endpoint_url = endpoint.doc_url.as_deref().map(|u| doc_url(u, version));
     if block.line.contains(&cursor) {
         return Some(Hover {
             range: block.line.start..block.line.start + text[block.line.clone()].trim_end().len(),
-            markdown: endpoint_doc(endpoint),
+            markdown: endpoint_doc(endpoint, endpoint_url.as_deref()),
+            url: endpoint_url,
         });
     }
     for unit in units(text, &block, endpoint) {
@@ -306,27 +317,64 @@ pub fn hover(index: &Index, text: &str, cursor: usize, version: Option<Version>)
                 .iter()
                 .find(|p| p.doc.is_some())
                 .or(l.props.first())?;
+            // The property's own page, else its type's (`boost` in a `match` query is described
+            // on the match query's page), else the request's.
+            let url = l
+                .props
+                .iter()
+                .find_map(|p| p.doc_url.as_deref())
+                .or(l.type_url)
+                .map(|u| doc_url(u, version))
+                .or(endpoint_url);
             return Some(Hover {
                 range,
-                markdown: prop_doc(&l.props, p),
+                markdown: prop_doc(&l.props, p, url.as_deref()),
+                url,
             });
         }
     }
     None
 }
 
-fn endpoint_doc(e: &Endpoint) -> String {
+/// The reference page for what is at `cursor`: the key's, else the request's. Unlike [`hover`] it
+/// answers anywhere in a request, so a shortcut can open the docs without aiming at a token.
+pub fn doc_link(
+    index: &Index,
+    text: &str,
+    cursor: usize,
+    version: Option<Version>,
+) -> Option<String> {
+    if let Some(url) = hover(index, text, cursor, version).and_then(|h| h.url) {
+        return Some(url);
+    }
+    let block = crate::request::block_at(text, cursor)?;
+    let endpoint = match_endpoint(index, &block.method, &block.path, version)?;
+    endpoint.doc_url.as_deref().map(|u| doc_url(u, version))
+}
+
+/// The card's closing line: where the full reference is.
+fn docs_link(url: Option<&str>) -> Option<String> {
+    url.map(|u| format!("[Open documentation]({u})"))
+}
+
+fn endpoint_doc(e: &Endpoint, url: Option<&str>) -> String {
     let mut s = format!("**{}**", e.name);
+    if let Some(d) = &e.doc {
+        s.push_str(&format!("\n\n{d}"));
+    }
     for u in &e.urls {
         s.push_str(&format!("\n\n`{} {}`", u.methods.join("|"), u.path));
     }
     if let Some(v) = e.since {
         s.push_str(&format!("\n\nSince {}", join_version(v)));
     }
+    if let Some(link) = docs_link(url) {
+        s.push_str(&format!("\n\n{link}"));
+    }
     s
 }
 
-fn prop_doc(all: &[&Prop], p: &Prop) -> String {
+fn prop_doc(all: &[&Prop], p: &Prop, url: Option<&str>) -> String {
     let mut types: Vec<String> = all.iter().filter_map(|p| describe(&p.ty)).collect();
     types.dedup();
     let mut s = format!("**{}**", p.name);
@@ -344,6 +392,9 @@ fn prop_doc(all: &[&Prop], p: &Prop) -> String {
     }
     if p.deprecated {
         s.push_str("\n\nDeprecated");
+    }
+    if let Some(link) = docs_link(url) {
+        s.push_str(&format!("\n\n{link}"));
     }
     s
 }
@@ -502,6 +553,62 @@ mod tests {
         assert!(
             line.markdown
                 .starts_with("**search**\n\n`POST /{index}/_search`")
+        );
+    }
+
+    #[test]
+    fn hover_ends_with_the_reference_page_of_the_key_its_type_or_the_request() {
+        let mut idx = index();
+        idx.endpoints[0].doc = Some("Run a search.\n\nHits come back ranked.".into());
+        idx.endpoints[0].doc_url = Some("https://docs/{branch}/search.html".into());
+        idx.type_urls
+            .insert("Bool".into(), "https://docs/{branch}/bool.html".into());
+        idx.endpoints[0].body[1].doc_url = Some("https://docs/{branch}/size.html".into());
+        let text = "POST i/_search\n{\"size\":1,\"query\":{\"bool\":{\"must\":[]}}}";
+        let at = |key: &str| text.find(key).unwrap() + 1;
+        let v = Some([7, 17, 3]);
+        // The key's own page.
+        let size = hover(&idx, text, at("size"), v).unwrap();
+        assert_eq!(size.url.as_deref(), Some("https://docs/7.17/size.html"));
+        assert!(
+            size.markdown
+                .ends_with("[Open documentation](https://docs/7.17/size.html)")
+        );
+        // No page of its own: the page of the type that declares it.
+        let must = hover(&idx, text, at("must"), v).unwrap();
+        assert_eq!(must.url.as_deref(), Some("https://docs/7.17/bool.html"));
+        // Neither: the request's page.
+        let query = hover(&idx, text, at("query"), v).unwrap();
+        assert_eq!(query.url.as_deref(), Some("https://docs/7.17/search.html"));
+        // The request line shows the whole description, not its first paragraph.
+        let line = hover(&idx, text, 2, None).unwrap();
+        assert!(
+            line.markdown
+                .contains("Run a search.\n\nHits come back ranked.")
+        );
+        // Without a version the docs site's `current` is used.
+        assert_eq!(
+            line.url.as_deref(),
+            Some("https://docs/current/search.html")
+        );
+        // The shortcut answers anywhere in the request, even off any key.
+        assert_eq!(
+            doc_link(&idx, text, text.len() - 1, v).as_deref(),
+            Some("https://docs/7.17/search.html")
+        );
+        assert_eq!(doc_link(&idx, "not a request", 3, v), None);
+    }
+
+    #[test]
+    fn reference_pages_follow_the_cluster_branch_even_where_the_spec_says_master() {
+        let page = "https://e.co/guide/en/elasticsearch/reference/master/search-search.html";
+        assert_eq!(
+            doc_url(page, Some([7, 17, 3])),
+            "https://e.co/guide/en/elasticsearch/reference/7.17/search-search.html"
+        );
+        assert_eq!(
+            doc_url("https://e.co/reference/{branch}/x.html", None),
+            "https://e.co/reference/current/x.html"
         );
     }
 

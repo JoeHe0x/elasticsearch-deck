@@ -9,9 +9,10 @@ use es_dsl_core::Field;
 use anyhow::Result;
 use gpui_kit::component::Rope;
 use gpui_kit::component::input::{CompletionProvider, HoverProvider, RopeExt as _};
-use gpui_kit::{App, AppContext as _, Task};
+use gpui_kit::{App, AppContext as _, Entity, Task};
 use lsp_types::{CompletionContext, CompletionItem, CompletionResponse, CompletionTriggerKind};
 
+use crate::hover_card::{HoverCard, markdown_of, request_lines};
 use crate::lsp_client::LspClient;
 
 /// Marks the letters of the label that the typed text matches as a case-insensitive subsequence, so
@@ -134,7 +135,12 @@ impl CompletionProvider for FieldCompletion {
     }
 }
 
-pub struct LspHover(pub Arc<LspClient>);
+/// The kit's hover provider. It gives the kit no answer: the answer goes to the [`HoverCard`],
+/// which draws it, and the kit's own popover stays closed (see [`crate::hover_card`]).
+pub struct LspHover {
+    pub client: Arc<LspClient>,
+    pub card: Entity<HoverCard>,
+}
 
 impl HoverProvider for LspHover {
     fn hover(
@@ -144,10 +150,38 @@ impl HoverProvider for LspHover {
         _window: &mut gpui_kit::Window,
         cx: &mut App,
     ) -> Task<Result<Option<lsp_types::Hover>>> {
+        // Already documented: the pointer is resting on the token the card is open for.
+        if self.card.read(cx).covers(offset) {
+            return Task::ready(Ok(None));
+        }
+        let asked_at = self.card.read(cx).revision();
         let pos = text.offset_to_position(offset);
-        let text = text.to_string();
-        let client = self.0.clone();
-        cx.background_spawn(async move { client.hover(text, pos) })
+        let rope = text.clone();
+        let source = text.to_string();
+        let client = self.client.clone();
+        let card = self.card.clone();
+        let sent = source.clone();
+        let answer = cx.background_spawn(async move { client.hover(sent, pos) });
+        cx.spawn(async move |cx| {
+            let hover = answer.await?;
+            // An answer of no documentation is not a reason to close: the pointer rests in the gap
+            // between the token and the card on its way to the card, and the card closes when the
+            // pointer leaves the region that holds both.
+            if let Some(hover) = hover {
+                card.update(cx, |card, cx| {
+                    // The answer's own range is the token; without one, the word at the pointer.
+                    let range = match &hover.range {
+                        Some(r) => {
+                            rope.position_to_offset(&r.start)..rope.position_to_offset(&r.end)
+                        }
+                        None => rope.word_range(offset).unwrap_or(offset..offset),
+                    };
+                    let request = request_lines(&source, range.start);
+                    card.show(asked_at, range, request, markdown_of(&hover).into(), cx);
+                });
+            }
+            Ok(None)
+        })
     }
 }
 

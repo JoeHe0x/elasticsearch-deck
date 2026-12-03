@@ -244,6 +244,33 @@ impl Client {
         self.spawn(async move { execute(&http, &auth, &url, req).await })
     }
 
+    /// A documentation page as Markdown: `GET path` asking for `text/markdown`, which the Elastic
+    /// docs site answers with the page's Markdown rendition. Redirects are followed, so an old
+    /// `/guide/...` address arrives at the page that replaced it. No credentials are sent: this is
+    /// for a client made for the docs site, never for a cluster. A `User-Agent` is sent because the
+    /// site's firewall answers some requests without one with 403, and only until the page is
+    /// cached on its side, which made the failure look random.
+    pub fn markdown(&self, path: &str) -> Task<Response> {
+        let http = self.http.clone();
+        let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
+        self.spawn(async move {
+            let resp = http
+                .get(url)
+                .header("Accept", "text/markdown")
+                .header(
+                    "User-Agent",
+                    concat!("elasticsearch-deck/", env!("CARGO_PKG_VERSION")),
+                )
+                .send()
+                .await?;
+            let status = resp.status().as_u16();
+            Ok(Response {
+                status,
+                body: resp.text().await?,
+            })
+        })
+    }
+
     /// The cluster's stack version from `GET /`; a `-SNAPSHOT` or similar suffix is ignored.
     pub fn version(&self) -> Task<Version> {
         let http = self.http.clone();
@@ -398,6 +425,36 @@ mod tests {
                 body: "{\"hits\":[]}".into()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn markdown_asks_for_markdown_and_follows_redirects() {
+        let server = MockServer::start_async().await;
+        let old = server
+            .mock_async(|when, then| {
+                when.method(GET).path("/guide/old.html");
+                then.status(301).header("location", "/docs/new");
+            })
+            .await;
+        let page = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/docs/new")
+                    .header("accept", "text/markdown")
+                    // The site's firewall refuses some requests that carry none.
+                    .header_exists("user-agent")
+                    // The docs site is not a cluster: nothing of the connection goes along.
+                    .header_missing("authorization");
+                then.status(200).body("# Title\n");
+            })
+            .await;
+        let resp = client(&server, Auth::ApiKey("secret".into()))
+            .markdown("guide/old.html")
+            .await
+            .unwrap();
+        assert_eq!((resp.status, resp.body.as_str()), (200, "# Title\n"));
+        old.assert_async().await;
+        page.assert_async().await;
     }
 
     #[tokio::test]

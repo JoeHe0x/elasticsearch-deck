@@ -70,7 +70,12 @@ impl Candidate {
 
     /// Copies what the schema says about a declared property, for the client's popup.
     pub(crate) fn documented(mut self, prop: &crate::Prop) -> Self {
-        self.doc = prop.doc.clone();
+        // A completion popup has little room: the first paragraph, where hover gives all of it.
+        self.doc = prop
+            .doc
+            .as_deref()
+            .and_then(|d| d.split("\n\n").next())
+            .map(str::to_string);
         self.default = prop.default.clone();
         self.deprecated = prop.deprecated;
         self

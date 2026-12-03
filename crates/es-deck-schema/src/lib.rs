@@ -20,6 +20,9 @@ struct Spec {
 #[derive(Deserialize)]
 struct SpecEndpoint {
     name: String,
+    description: Option<String>,
+    #[serde(rename = "docUrl")]
+    doc_url: Option<String>,
     urls: Vec<SpecUrl>,
     request: Option<Name>,
     availability: Option<Availability>,
@@ -70,6 +73,8 @@ impl Name {
 struct SpecType {
     kind: String,
     name: Name,
+    #[serde(rename = "extDocUrl")]
+    ext_doc_url: Option<String>,
     #[serde(default)]
     properties: Vec<SpecProp>,
     body: Option<SpecBody>,
@@ -172,26 +177,44 @@ struct SpecProp {
     aliases: Vec<String>,
     availability: Option<Availability>,
     description: Option<String>,
+    #[serde(rename = "extDocUrl")]
+    ext_doc_url: Option<String>,
+    #[serde(rename = "docUrl")]
+    doc_url: Option<String>,
     #[serde(rename = "serverDefault")]
     server_default: Option<Value>,
     deprecation: Option<Value>,
 }
 
-/// Longest description kept per property; the index repeats it for every type that inherits the property.
-const MAX_DOC: usize = 240;
+/// Longest description kept; the index repeats a property's for every type that inherits it. Only
+/// a handful of the spec's descriptions are longer.
+const MAX_DOC: usize = 1500;
 
-/// The first paragraph of a spec description, cut at a word boundary; `None` when it is blank.
-fn brief(desc: &str) -> Option<String> {
-    let para = desc.split("\n\n").next()?.trim();
-    if para.is_empty() {
-        return None;
+/// A spec description whole when it fits, else its leading paragraphs that do, so a cut never
+/// lands inside a paragraph unless the first one alone is too long, which is then cut at a word
+/// boundary. `None` when it is blank.
+fn excerpt(desc: &str) -> Option<String> {
+    let mut kept = String::new();
+    for para in desc.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+        let joined = if kept.is_empty() {
+            para.chars().count()
+        } else {
+            kept.chars().count() + 2 + para.chars().count()
+        };
+        if joined > MAX_DOC {
+            if kept.is_empty() {
+                let cut: String = para.chars().take(MAX_DOC).collect();
+                let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+                return Some(format!("{cut}..."));
+            }
+            break;
+        }
+        if !kept.is_empty() {
+            kept.push_str("\n\n");
+        }
+        kept.push_str(para);
     }
-    if para.chars().count() <= MAX_DOC {
-        return Some(para.into());
-    }
-    let cut: String = para.chars().take(MAX_DOC).collect();
-    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
-    Some(format!("{cut}..."))
+    (!kept.is_empty()).then_some(kept)
 }
 
 fn type_ref(v: &Value, aliases: &Aliases, depth: u8) -> TypeRef {
@@ -245,7 +268,8 @@ fn props(src: &[SpecProp], aliases: &Aliases) -> Vec<Prop> {
         .flat_map(|p| {
             std::iter::once(&p.name).chain(&p.aliases).map(|name| Prop {
                 since: Availability::since(&p.availability),
-                doc: p.description.as_deref().and_then(brief),
+                doc: p.description.as_deref().and_then(excerpt),
+                doc_url: p.ext_doc_url.clone().or_else(|| p.doc_url.clone()),
                 default: p.server_default.as_ref().map(Value::to_string),
                 deprecated: p.deprecation.is_some(),
                 ..Prop::new(name.clone(), type_ref(&p.ty, aliases, 0))
@@ -278,6 +302,56 @@ fn flatten(
     out
 }
 
+/// Copies descriptions, reference pages and server defaults from `donor` into what `index` has
+/// none of, matching types and endpoints by name and properties by name.
+///
+/// The spec's older branches describe far fewer properties than the newer ones (on 7.17 about one
+/// in five has a description; on 8.19 about half). What a property does rarely changes between
+/// versions, so a cluster on an older branch borrows the words of a newer one. Everything that
+/// depends on the version (`since`, `deprecated`, which properties exist) stays as `index` has it.
+pub fn fill_docs(index: &mut Index, donor: &Index) {
+    fn fill(props: &mut [Prop], from: &[Prop]) {
+        for p in props {
+            let Some(d) = from.iter().find(|d| d.name == p.name) else {
+                continue;
+            };
+            if p.doc.is_none() {
+                p.doc.clone_from(&d.doc);
+            }
+            if p.doc_url.is_none() {
+                p.doc_url.clone_from(&d.doc_url);
+            }
+            if p.default.is_none() {
+                p.default.clone_from(&d.default);
+            }
+        }
+    }
+    for (name, props) in &mut index.types {
+        if let Some(from) = donor.types.get(name) {
+            fill(props, from);
+        }
+    }
+    for (name, url) in &donor.type_urls {
+        index
+            .type_urls
+            .entry(name.clone())
+            .or_insert_with(|| url.clone());
+    }
+    for e in &mut index.endpoints {
+        if let Some(d) = donor.endpoints.iter().find(|d| d.name == e.name) {
+            fill(&mut e.body, &d.body);
+            fill(&mut e.query, &d.query);
+            // Endpoint descriptions grew from a line into pages; the longer one says more.
+            if e.doc.as_ref().map_or(0, String::len) < d.doc.as_ref().map_or(0, String::len) {
+                e.doc.clone_from(&d.doc);
+            }
+            if e.doc_url.is_none() {
+                e.doc_url.clone_from(&d.doc_url);
+            }
+        }
+    }
+}
+
 /// Builds the index from the text of `schema.json`.
 pub fn convert(spec_json: &str) -> Result<Index> {
     let spec: Spec = serde_json::from_str(spec_json).context("parsing schema.json")?;
@@ -302,6 +376,9 @@ pub fn convert(spec_json: &str) -> Result<Index> {
         let mut seen = HashSet::from([name.clone()]);
         if let Some(open) = open_key(&interfaces, t, &aliases, &mut seen) {
             index.open.insert(name.clone(), open);
+        }
+        if let Some(url) = &t.ext_doc_url {
+            index.type_urls.insert(name.clone(), url.clone());
         }
     }
     for t in spec.types.iter().filter(|t| t.kind == "enum") {
@@ -369,6 +446,8 @@ pub fn convert(spec_json: &str) -> Result<Index> {
             lines,
             query: query.collect(),
             since: Availability::since(&e.availability),
+            doc: e.description.as_deref().and_then(excerpt),
+            doc_url: e.doc_url.clone(),
         });
     }
     Ok(index)
@@ -454,6 +533,99 @@ mod tests {
         assert_eq!(idx.types.len(), 5);
         let query: Vec<_> = search.query.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(query, ["preference", "pretty"]);
+    }
+
+    #[test]
+    fn keeps_whole_descriptions_and_reference_pages() {
+        let spec = r#"{
+          "endpoints": [{
+            "name": "search", "urls": [], "docUrl": "https://docs/{branch}/search.html",
+            "description": "Run a search.\n\nHits come back ranked."
+          }],
+          "types": [
+            {"kind": "interface", "name": {"name": "M", "namespace": "_q"},
+             "extDocUrl": "https://docs/{branch}/m.html",
+             "properties": [
+               {"name": "own", "extDocUrl": "https://docs/{branch}/own.html",
+                "type": {"kind": "user_defined_value"}},
+               {"name": "plain", "description": "A.\n\nB.", "type": {"kind": "user_defined_value"}}
+             ]}
+          ]
+        }"#;
+        let idx = convert(spec).unwrap();
+        assert_eq!(
+            idx.endpoints[0].doc.as_deref(),
+            Some("Run a search.\n\nHits come back ranked.")
+        );
+        assert_eq!(
+            idx.endpoints[0].doc_url.as_deref(),
+            Some("https://docs/{branch}/search.html")
+        );
+        assert_eq!(idx.type_urls["_q.M"], "https://docs/{branch}/m.html");
+        let props = &idx.types["_q.M"];
+        assert_eq!(
+            props[0].doc_url.as_deref(),
+            Some("https://docs/{branch}/own.html")
+        );
+        assert_eq!(props[1].doc.as_deref(), Some("A.\n\nB."));
+        // A description over the limit keeps whole paragraphs, or is cut at a word if the first is.
+        let long = format!("{}\n\nsecond", "word ".repeat(400));
+        let cut = excerpt(&long).unwrap();
+        assert!(
+            cut.ends_with("...") && !cut.contains("second") && cut.chars().count() <= MAX_DOC + 3
+        );
+        let two = format!("{}\n\n{}", "a".repeat(1000), "b".repeat(1000));
+        assert_eq!(excerpt(&two).unwrap(), "a".repeat(1000));
+        assert_eq!(excerpt("  \n\n "), None);
+    }
+
+    #[test]
+    fn fill_docs_borrows_words_but_keeps_the_versions_own_facts() {
+        let mut old = Index::default();
+        let mut described = Prop::new("boost", TypeRef::Other);
+        described.doc = Some("Mine.".into());
+        old.types.insert(
+            "_types.Q".into(),
+            vec![
+                Prop::new("boost", TypeRef::Other),
+                Prop::new("old_only", TypeRef::Other),
+                Prop::new("size", TypeRef::Other),
+            ],
+        );
+        old.types.insert("_types.Kept".into(), vec![described]);
+        old.endpoints.push(Endpoint {
+            name: "search".into(),
+            body: vec![Prop::new("size", TypeRef::Other)],
+            ..Endpoint::default()
+        });
+        let mut new = Index::default();
+        let mut boost = Prop::new("boost", TypeRef::Other);
+        boost.doc = Some("Relative weight.".into());
+        boost.default = Some("1".into());
+        boost.since = Some([8, 0, 0]);
+        let mut size = Prop::new("size", TypeRef::Other);
+        size.doc = Some("How many hits.".into());
+        new.types.insert("_types.Q".into(), vec![boost.clone()]);
+        new.types.insert("_types.Kept".into(), vec![boost]);
+        new.endpoints.push(Endpoint {
+            name: "search".into(),
+            body: vec![size],
+            ..Endpoint::default()
+        });
+        fill_docs(&mut old, &new);
+        let q = &old.types["_types.Q"];
+        assert_eq!(q[0].doc.as_deref(), Some("Relative weight."));
+        assert_eq!(q[0].default.as_deref(), Some("1"));
+        // Facts that depend on the version are not borrowed, nor are properties the donor lacks.
+        assert_eq!(q[0].since, None);
+        assert_eq!(q[1].doc, None);
+        assert_eq!(q[2].doc, None);
+        // A description the index has stays.
+        assert_eq!(old.types["_types.Kept"][0].doc.as_deref(), Some("Mine."));
+        assert_eq!(
+            old.endpoints[0].body[0].doc.as_deref(),
+            Some("How many hits.")
+        );
     }
 
     #[test]

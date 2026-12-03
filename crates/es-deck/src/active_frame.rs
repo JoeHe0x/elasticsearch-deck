@@ -183,6 +183,48 @@ pub fn overlay(
     .size_full()
 }
 
+pub fn to_row(b: Bounds<Pixels>) -> Row {
+    Row {
+        left: f32::from(b.left()),
+        right: f32::from(b.right()),
+        top: f32::from(b.top()),
+        bottom: f32::from(b.bottom()),
+    }
+}
+
+/// The corners of the outline around the request's visible lines, in window coordinates.
+fn measure(
+    editor: &Entity<EditorState>,
+    lines: &[Range<usize>],
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Vec<(f32, f32)>> {
+    let candidates: Vec<(bool, Row)> = editor.update(cx, |state, cx| {
+        let Some(at) = state.text_bounds() else {
+            return Vec::new();
+        };
+        lines
+            .iter()
+            .filter_map(|range| {
+                let b = state.bounds_for_range(range.clone(), at, window, cx)?;
+                Some((range.is_empty(), to_row(b)))
+            })
+            .collect()
+    });
+    outline(&visible_run(&candidates))
+}
+
+/// The box around a request's `lines`, in window coordinates, as the outline draws it. `None`
+/// while the request is scrolled out of view. Other overlays use it to sit against the request.
+pub fn request_frame(
+    editor: &Entity<EditorState>,
+    lines: &[Range<usize>],
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Row> {
+    measure(editor, lines, window, cx).map(|corners| bounding_row(&corners))
+}
+
 /// Measures the request's lines and places the toolbar. This runs in prepaint, after the editor's
 /// own prepaint has stored this frame's layout, and before paint, because the toolbar's buttons
 /// register their hit areas while being prepainted.
@@ -196,25 +238,7 @@ fn prepare(
     cx: &mut App,
 ) -> Option<Prepared> {
     let lines = lines.borrow().clone()?;
-    let to_row = |b: Bounds<Pixels>| Row {
-        left: f32::from(b.left()),
-        right: f32::from(b.right()),
-        top: f32::from(b.top()),
-        bottom: f32::from(b.bottom()),
-    };
-    let candidates: Vec<(bool, Row)> = editor.update(cx, |state, cx| {
-        let Some(at) = state.text_bounds() else {
-            return Vec::new();
-        };
-        lines
-            .iter()
-            .filter_map(|range| {
-                let b = state.bounds_for_range(range.clone(), at, window, cx)?;
-                Some((range.is_empty(), to_row(b)))
-            })
-            .collect()
-    });
-    let corners = outline(&visible_run(&candidates))?;
+    let corners = measure(editor, &lines, window, cx)?;
     let measured = toolbar.layout_as_root(
         size(AvailableSpace::MinContent, AvailableSpace::MinContent),
         window,
