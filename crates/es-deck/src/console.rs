@@ -2889,16 +2889,19 @@ impl Console {
                 let aliases = es_dsl_core::Fields::aliases(&meta);
                 let closed = meta.closed();
                 let sizes = meta.sizes();
+                let mut bound = meta.bound_aliases();
                 let indices = names
                     .into_iter()
                     .filter(|n| aliases.binary_search(n).is_err());
-                let rows = |names: Vec<String>| -> Vec<Row> {
+                // Only an index is in `bound`: an alias cannot share an index's name.
+                let mut rows = |names: Vec<String>| -> Vec<Row> {
                     names
                         .into_iter()
                         .map(|n| Row {
                             text: search_text(&n),
                             closed: closed.contains(&n),
                             size: sizes.get(&n).copied(),
+                            aliases: bound.remove(&n).unwrap_or_default(),
                             label: n,
                         })
                         .collect()
@@ -5626,6 +5629,53 @@ mod tests {
                 window.try_find_by_label("Show fields of logs").is_some(),
                 "the chevron collapses it again"
             );
+        })
+        .unwrap();
+    }
+
+    /// An index shows the aliases bound to it, named in the accessibility tree; one with none, and
+    /// every alias row, draws no chip.
+    #[gpui_kit::test]
+    fn an_index_row_shows_its_aliases(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let targets = cx.update(|cx| console.read(cx).targets.clone());
+        let row = |label: &str, aliases: &[&str]| Row {
+            label: label.into(),
+            text: format!("GET {label}/_search"),
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            targets.update(cx, |list, cx| {
+                let d = list.delegate_mut();
+                d.set(
+                    Folder::Indices,
+                    vec![
+                        row("logs-1", &["logs"]),
+                        row("logs-2", &["logs", "logs-write"]),
+                        row("plain", &[]),
+                    ],
+                );
+                d.set(Folder::Aliases, vec![row("logs", &[])]);
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Aliases of logs-1: logs")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find_by_label("Aliases of logs-2: logs, logs-write")
+                    .is_some(),
+                "several aliases share one chip"
+            );
+            assert!(window.try_find_by_label("Aliases of plain: ").is_none());
+            assert!(window.try_find_by_label("Aliases of logs: ").is_none());
         })
         .unwrap();
     }

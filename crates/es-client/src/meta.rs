@@ -26,6 +26,9 @@ struct State {
     closed: Vec<String>,
     /// Bytes on disk by index name, from the same listing as the names.
     sizes: HashMap<String, u64>,
+    /// Aliases bound to each index, sorted, from the `_alias` read that also yields the names.
+    /// An index with no alias has no entry.
+    bound: HashMap<String, Vec<String>>,
     mappings: HashMap<String, Mapping>,
     wanted: HashSet<String>,
     names_at: Option<Instant>,
@@ -74,9 +77,11 @@ impl ClusterMeta {
             let (cat, alias) = (ok(cat), ok(alias));
             let (names, aliases) = (parse_names(&cat, &alias), parse_aliases(&alias));
             let (closed, sizes) = (parse_closed(&cat), parse_sizes(&cat));
+            let bound = parse_bound_aliases(&alias);
             let mut s = self.lock();
             s.closed = closed;
             s.sizes = sizes;
+            s.bound = bound;
             s.names = names;
             s.aliases = aliases;
             s.names_at = Some(Instant::now());
@@ -116,6 +121,12 @@ impl ClusterMeta {
     /// did not report a size for, is absent.
     pub fn sizes(&self) -> HashMap<String, u64> {
         self.lock().sizes.clone()
+    }
+
+    /// The aliases bound to each index, sorted by name, from the last name read. An index that has
+    /// none is absent.
+    pub fn bound_aliases(&self) -> HashMap<String, Vec<String>> {
+        self.lock().bound.clone()
     }
 
     /// The mapping fields of `target` when they have been read; `None` when they have not
@@ -169,6 +180,20 @@ fn parse_sizes(cat: &str) -> HashMap<String, u64> {
                 r["index"].as_str()?.to_string(),
                 crate::catalog::bytes(&r["store.size"])?,
             ))
+        })
+        .collect()
+}
+
+/// From `GET _alias` (`{index: {aliases: {name: {...}}}}`): the aliases of each index, sorted.
+/// Indices without any are left out, and malformed input gives an empty map.
+fn parse_bound_aliases(alias: &str) -> HashMap<String, Vec<String>> {
+    let root: serde_json::Value = serde_json::from_str(alias).unwrap_or_default();
+    let indices = root.as_object().into_iter().flatten();
+    indices
+        .filter_map(|(index, v)| {
+            let mut names: Vec<String> = v.get("aliases")?.as_object()?.keys().cloned().collect();
+            names.sort();
+            (!names.is_empty()).then(|| (index.clone(), names))
         })
         .collect()
 }
@@ -246,6 +271,19 @@ mod tests {
         assert_eq!((sizes["a"], sizes["c"]), (2048, 7));
         assert!(parse_sizes("nope").is_empty());
     }
+    /// Each index keeps its own aliases, sorted; one without any is not listed, and an alias that
+    /// spans several indices shows up on every one of them.
+    #[test]
+    fn aliases_are_kept_per_index() {
+        let alias = r#"{"logs-2":{"aliases":{"logs-write":{"is_write_index":true},"logs":{}}},
+            "logs-1":{"aliases":{"logs":{}}},"plain":{"aliases":{}},"odd":{}}"#;
+        let bound = parse_bound_aliases(alias);
+        assert_eq!(bound.len(), 2);
+        assert_eq!(bound["logs-2"], ["logs", "logs-write"]);
+        assert_eq!(bound["logs-1"], ["logs"]);
+        assert!(parse_bound_aliases("nope").is_empty());
+        assert!(parse_bound_aliases("[]").is_empty());
+    }
     use crate::Config;
     use httpmock::prelude::*;
 
@@ -288,6 +326,7 @@ mod tests {
         );
         assert_eq!(meta.names(), ["logs", "logs-1"]);
         assert_eq!(meta.aliases(), ["logs"]);
+        assert_eq!(meta.bound_aliases()["logs-1"], ["logs"]);
         let f = meta.fields("logs");
         assert_eq!((f[0].name.as_str(), f[0].ty.as_str()), ("msg", "text"));
         assert!(!meta.lock().wanted.contains("../x?"));

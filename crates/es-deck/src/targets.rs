@@ -5,12 +5,14 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath};
+use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, FontWeight, InteractiveElement as _, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, div, px, rems,
+    App, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    TestSupportExt as _, Window, div, px, rems,
 };
 
 use gpui_kit::actions;
@@ -103,6 +105,78 @@ pub struct Row {
     pub closed: bool,
     /// Bytes on disk, drawn as a badge at the end of the row; `None` draws no badge.
     pub size: Option<u64>,
+    /// Aliases bound to an index, sorted; drawn on a line of their own under the row. Empty for
+    /// every other kind of row, which gets no such line.
+    pub aliases: Vec<String>,
+}
+
+/// How many aliases the line under an index names before the rest collapse into `+N`.
+const ALIASES_SHOWN: usize = 3;
+
+/// What the alias line's tooltip lists: every alias of the index on its own line, since the line
+/// itself names only the first few.
+fn alias_tooltip(aliases: &[String]) -> String {
+    format!("Aliases\n{}", aliases.join("\n"))
+}
+
+/// The aliases bound to an index as one line of quiet chips, in the icon column's alignment:
+/// the first [`ALIASES_SHOWN`] by name and, when there are more, how many others. Aliases are
+/// plain metadata, so each chip is the kit's neutral outline tag. A chip gives way (and cuts its
+/// name) before the line overflows.
+fn alias_line(
+    id: usize,
+    index: &str,
+    aliases: &[String],
+    radius: Pixels,
+    glyph: Hsla,
+) -> impl IntoElement {
+    let others = aliases.len().saturating_sub(ALIASES_SHOWN);
+    let tip = SharedString::from(alias_tooltip(aliases));
+    let chips = aliases.iter().take(ALIASES_SHOWN).map(move |alias| {
+        Tag::secondary()
+            .outline()
+            .small()
+            .rounded(radius)
+            .min_w_0()
+            .max_w(rems(10.))
+            .text_xs()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(SharedString::from(alias.clone())),
+            )
+    });
+    div()
+        .id(("tree-aliases", id))
+        .test_support()
+        .aria_label(format!("Aliases of {index}: {}", aliases.join(", ")))
+        .w_full()
+        .h(rems(1.75))
+        // The chevron column, then the icon column the index's own icon sits in.
+        .pl_6()
+        .pr_4()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .min_w_0()
+        .overflow_hidden()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child(div().size_4().flex_none())
+        .child(tree_icon(IconName::Link2).text_color(glyph))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .overflow_hidden()
+                .children(chips)
+                .children(
+                    (others > 0).then(|| div().flex_none().text_xs().child(format!("+{others}"))),
+                ),
+        )
 }
 
 /// A byte count as the badge shows it: three significant digits and the largest unit that keeps
@@ -341,6 +415,8 @@ enum Line {
     Folder(usize),
     /// A row of a folder, by slot and position in `shown`.
     Item(usize, usize),
+    /// The aliases bound to an index row, under it: slot and row.
+    Aliases(usize, usize),
     /// An expanded row whose mapping has not arrived yet, by slot and row.
     Loading(usize, usize),
     /// A mapping field of an expanded row: slot, row, field.
@@ -526,7 +602,9 @@ impl Targets {
     pub fn selected(&self) -> Option<(Folder, &Row)> {
         match self.lines.get(self.selected?.row)? {
             Line::Item(slot, i) => Some((FOLDERS[*slot], self.shown[*slot].get(*i)?)),
-            Line::Folder(_) | Line::Loading(_, _) | Line::Field(_, _, _) => None,
+            Line::Folder(_) | Line::Aliases(_, _) | Line::Loading(_, _) | Line::Field(_, _, _) => {
+                None
+            }
         }
     }
 
@@ -549,7 +627,7 @@ impl Targets {
                     Some((field.path.as_str(), field.kind)),
                 ))
             }
-            Line::Loading(slot, i) => {
+            Line::Aliases(slot, i) | Line::Loading(slot, i) => {
                 let row = self.shown[*slot].get(*i)?;
                 Some((FOLDERS[*slot], Some(row.label.as_str()), None))
             }
@@ -575,7 +653,7 @@ impl Targets {
                 None
             }
             Line::Item(slot, i) => Some((FOLDERS[slot], self.shown[slot].get(i)?.text.clone())),
-            Line::Loading(_, _) | Line::Field(_, _, _) => None,
+            Line::Aliases(_, _) | Line::Loading(_, _) | Line::Field(_, _, _) => None,
         }
     }
 
@@ -617,6 +695,9 @@ impl Targets {
             }
             for row in 0..rows {
                 self.lines.push(Line::Item(slot, row));
+                if !self.shown[slot][row].aliases.is_empty() {
+                    self.lines.push(Line::Aliases(slot, row));
+                }
                 if !Self::expandable(slot) {
                     continue;
                 }
@@ -909,6 +990,12 @@ impl ListDelegate for Targets {
                     _ => entry.child(inner),
                 }
             }
+            Line::Aliases(slot, i) => {
+                let r = self.shown[slot].get(i)?;
+                let id = row_id(&format!("{slot}/{}", r.label)) as usize;
+                item(("tree-alias-line", id))
+                    .child(alias_line(id, &r.label, &r.aliases, radius, glyph))
+            }
             Line::Loading(slot, i) => {
                 let label = self.shown[slot].get(i)?.label.clone();
                 item(("tree-loading", row_id(&format!("{slot}/{label}")) as usize)).child(
@@ -1050,6 +1137,57 @@ mod tests {
             text: format!("GET {label}"),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_alias_tooltip_lists_every_alias_on_its_own_line() {
+        let aliases = ["logs".to_string(), "logs-write".to_string()];
+        assert_eq!(alias_tooltip(&aliases), "Aliases\nlogs\nlogs-write");
+        assert_eq!(alias_tooltip(&aliases[..1]), "Aliases\nlogs");
+    }
+
+    /// The aliases take a line of their own right under their index, ahead of its fields, and an
+    /// index without any gets none.
+    #[test]
+    fn aliases_sit_on_a_line_under_their_index() {
+        let mut t = Targets::default();
+        let bound = Row {
+            aliases: vec!["logs".into()],
+            ..row("logs-1")
+        };
+        t.set(Folder::Indices, vec![bound, row("plain")]);
+        assert_eq!(
+            t.lines,
+            [
+                Line::Folder(0),
+                Line::Folder(1),
+                Line::Item(1, 0),
+                Line::Aliases(1, 0),
+                Line::Item(1, 1),
+            ]
+        );
+        t.toggle_fields("logs-1", None);
+        assert_eq!(t.lines[3..5], [Line::Aliases(1, 0), Line::Loading(1, 0)]);
+        // The line belongs to its index: selecting it names the index, and it opens nothing.
+        t.selected = Some(at(3));
+        assert_eq!(
+            t.selected_path(),
+            Some((Folder::Indices, Some("logs-1"), None))
+        );
+        assert_eq!(t.selected(), None);
+        assert_eq!(t.activate(at(3)), None);
+    }
+
+    #[test]
+    fn a_new_alias_binding_is_a_change_that_redraws_the_row() {
+        let mut t = Targets::default();
+        t.set(Folder::Indices, vec![row("logs-1")]);
+        let bound = Row {
+            aliases: vec!["logs".into()],
+            ..row("logs-1")
+        };
+        assert!(t.set(Folder::Indices, vec![bound.clone()]));
+        assert!(!t.set(Folder::Indices, vec![bound]));
     }
 
     #[test]
