@@ -25,13 +25,20 @@ curl -u elastic:... -XPUT 'http://127.0.0.1:9200/it-cluster-b' \
   -d '{"settings":{"number_of_shards":2,"number_of_replicas":0}}'
 ```
 
-四个接口与 `es-client` 的请求构造一一对应:
+四个轮询接口与 `es-client` 的请求构造一一对应:
 
 ```bash
 curl -u elastic:... 'http://127.0.0.1:9200/_cluster/health'
 curl -u elastic:... 'http://127.0.0.1:9200/_nodes/stats/os,jvm,fs,indices,thread_pool'
-curl -u elastic:... 'http://127.0.0.1:9200/_stats/docs,store,indexing,search'
+curl -u elastic:... 'http://127.0.0.1:9200/_stats/docs,store,indexing,search,merge,refresh,flush,segments'
 curl -u elastic:... 'http://127.0.0.1:9200/_cluster/health?level=indices&filter_path=indices'
+```
+
+分片详情按需请求,不在轮询里:
+
+```bash
+curl -u elastic:... 'http://127.0.0.1:9200/_cluster/health/<index>?level=shards&filter_path=indices'
+curl -u elastic:... 'http://127.0.0.1:9200/<index>/_stats?level=shards'
 ```
 
 ## 脱敏

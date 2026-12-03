@@ -1870,6 +1870,7 @@ dependencies = [
  "es-dsl-core",
  "httpmock",
  "keyring",
+ "percent-encoding",
  "proptest",
  "reqwest",
  "serde",

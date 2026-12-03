@@ -10,10 +10,18 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 
 use crate::Request;
 
+/// Characters left unescaped in one path segment. An index name is user data, so everything else
+/// (including `+`, `*` and `%`) is percent-encoded rather than interpreted by the URL.
+const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 /// A cluster health colour. `Unknown` is separate from every real status so a failed or partial
 /// response never reads as healthy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -40,6 +48,17 @@ pub struct HealthSample {
     pub active_shards_percent: Option<f64>,
 }
 
+/// One thread pool's counters from `_nodes/stats/thread_pool`. Rejected tasks are cumulative, so
+/// the page compares two samples for the interval rate; active and queue are instantaneous.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadPoolStats {
+    pub active: Option<u64>,
+    pub queue: Option<u64>,
+    pub rejected: Option<u64>,
+    pub completed: Option<u64>,
+    pub threads: Option<u64>,
+}
+
 /// One node's slice of `GET /_nodes/stats`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NodeSample {
@@ -47,8 +66,11 @@ pub struct NodeSample {
     pub name: Option<String>,
     pub roles: Vec<String>,
     pub cpu_percent: Option<f64>,
-    /// The one-minute load average, where the platform reports one.
+    /// Load averages where the platform reports them. The one-minute value drives the overview;
+    /// the longer windows are shown on the node detail page.
     pub load_average: Option<f64>,
+    pub load_average_5m: Option<f64>,
+    pub load_average_15m: Option<f64>,
     /// The percentage ES reports for heap use; [`NodeSample::heap_used_percent`] falls back to the
     /// used and maximum byte counts when this is absent.
     pub heap_percent: Option<f64>,
@@ -66,10 +88,36 @@ pub struct NodeSample {
     pub search_time_millis: Option<u64>,
     /// The sum of `rejected` over all thread pools, when the response has a `thread_pool` object.
     pub rejected_total: Option<u64>,
+    /// The instantaneous load of every pool, and the sums the node table can show in one cell.
+    pub thread_active: Option<u64>,
+    pub thread_queue: Option<u64>,
+    pub thread_pools: BTreeMap<String, ThreadPoolStats>,
     /// Total GC time and count over every collector. Collector names differ between JVMs and ES
     /// versions, so the parser sums the object instead of naming collectors.
     pub gc_time_millis: Option<u64>,
     pub gc_count: Option<u64>,
+    /// The same totals split into young and old collections when the collector names identify
+    /// them. A JVM with unfamiliar names leaves these empty and the page falls back to the sums.
+    pub gc_young_time_millis: Option<u64>,
+    pub gc_young_count: Option<u64>,
+    pub gc_old_time_millis: Option<u64>,
+    pub gc_old_count: Option<u64>,
+    /// Cumulative file-system I/O counters. They are kept as raw counters so the page can show
+    /// both the node's lifetime totals and the interval rate.
+    pub io_read_operations: Option<u64>,
+    pub io_write_operations: Option<u64>,
+    pub io_read_kilobytes: Option<u64>,
+    pub io_write_kilobytes: Option<u64>,
+    /// Node-level index stats: the detail page shows these without a second request.
+    pub docs_count: Option<u64>,
+    pub store_bytes: Option<u64>,
+    pub segments_count: Option<u64>,
+    pub merges_total: Option<u64>,
+    pub merges_time_millis: Option<u64>,
+    pub refresh_total: Option<u64>,
+    pub refresh_time_millis: Option<u64>,
+    pub flush_total: Option<u64>,
+    pub flush_time_millis: Option<u64>,
 }
 
 impl NodeSample {
@@ -103,15 +151,25 @@ pub struct ClusterSample {
     pub nodes: Vec<NodeSample>,
 }
 
-/// The per-index fields from `GET /_stats` used by the index table.
+/// The per-index fields from `GET /_stats` used by the index table and its detail page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexStatsRow {
     pub name: String,
     pub docs: Option<u64>,
     pub store_bytes: Option<u64>,
-    /// Cumulative counters, kept so a later slow sample can compute the index's own throughput.
+    /// Cumulative counters, kept so a later slow sample can compute the index's own throughput
+    /// and average operation latency.
     pub indexing_total: Option<u64>,
     pub search_total: Option<u64>,
+    pub indexing_time_millis: Option<u64>,
+    pub search_time_millis: Option<u64>,
+    pub merges_total: Option<u64>,
+    pub merges_time_millis: Option<u64>,
+    pub refresh_total: Option<u64>,
+    pub refresh_time_millis: Option<u64>,
+    pub flush_total: Option<u64>,
+    pub flush_time_millis: Option<u64>,
+    pub segments_count: Option<u64>,
 }
 
 /// One `_stats` response: the per-index rows plus the cluster-wide totals under `_all`. The totals
@@ -123,19 +181,26 @@ pub struct StatsSample {
     pub total_store_bytes: Option<u64>,
 }
 
-/// Per-index throughput computed from two slow samples.
+/// Per-index throughput and latency computed from two slow samples.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct IndexRate {
     pub indexing_per_sec: Option<f64>,
     pub search_per_sec: Option<f64>,
+    pub indexing_latency_ms: Option<f64>,
+    pub search_latency_ms: Option<f64>,
 }
 
-/// The per-index part of `GET /_cluster/health?level=indices`.
+/// The per-index part of `GET /_cluster/health?level=indices`, and the same fields at shard level.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexHealth {
     pub status: HealthStatus,
     pub primary_shards: Option<u32>,
     pub replica_shards: Option<u32>,
+    pub active_shards: Option<u32>,
+    pub unassigned_shards: Option<u32>,
+    pub unassigned_primary_shards: Option<u32>,
+    pub relocating_shards: Option<u32>,
+    pub initializing_shards: Option<u32>,
 }
 
 /// One row of the index table, merged from the slow `_stats` and per-index health responses.
@@ -149,8 +214,58 @@ pub struct IndexRow {
     pub store_bytes: Option<u64>,
     pub primary_shards: Option<u32>,
     pub replica_shards: Option<u32>,
+    pub active_shards: Option<u32>,
+    pub unassigned_shards: Option<u32>,
+    pub unassigned_primary_shards: Option<u32>,
+    pub relocating_shards: Option<u32>,
+    pub initializing_shards: Option<u32>,
     pub indexing_per_sec: Option<f64>,
     pub search_per_sec: Option<f64>,
+    pub indexing_latency_ms: Option<f64>,
+    pub search_latency_ms: Option<f64>,
+    pub merges_total: Option<u64>,
+    pub merges_time_millis: Option<u64>,
+    pub refresh_total: Option<u64>,
+    pub refresh_time_millis: Option<u64>,
+    pub flush_total: Option<u64>,
+    pub flush_time_millis: Option<u64>,
+    pub segments_count: Option<u64>,
+}
+
+/// The state of one shard copy in `_stats?level=shards` or `_cluster/health?level=shards`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShardState {
+    Started,
+    Initializing,
+    Relocating,
+    Unassigned,
+    #[default]
+    Unknown,
+}
+
+/// One shard copy in the index detail's shard table. `docs` and `store_bytes` are absent for an
+/// unassigned copy, which has no stats yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShardRow {
+    pub index: String,
+    pub shard: u32,
+    pub primary: bool,
+    pub state: ShardState,
+    pub node: Option<String>,
+    pub docs: Option<u64>,
+    pub store_bytes: Option<u64>,
+}
+
+/// One shard's counts from `_cluster/health?level=shards`. A shard can have several copies, so
+/// these are counts rather than a single state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShardHealth {
+    pub primary_active: bool,
+    pub active_shards: Option<u32>,
+    pub unassigned_shards: Option<u32>,
+    pub unassigned_primary_shards: Option<u32>,
+    pub relocating_shards: Option<u32>,
+    pub initializing_shards: Option<u32>,
 }
 
 /// Cluster-wide rates and pressure ratios from two node samples.
@@ -164,7 +279,14 @@ pub struct Rates {
     pub search_latency_ms: Option<f64>,
     /// The share of wall-clock time spent in garbage collection, in percent.
     pub gc_percent: Option<f64>,
+    pub gc_young_percent: Option<f64>,
+    pub gc_old_percent: Option<f64>,
     pub rejected_per_sec: Option<f64>,
+    /// File-system I/O rates from the node's cumulative read and write counters.
+    pub io_read_ops_per_sec: Option<f64>,
+    pub io_write_ops_per_sec: Option<f64>,
+    pub io_read_kilobytes_per_sec: Option<f64>,
+    pub io_write_kilobytes_per_sec: Option<f64>,
 }
 
 /// `GET /_cluster/health`.
@@ -178,14 +300,38 @@ pub fn nodes_request() -> Request {
     get("_nodes/stats/os,jvm,fs,indices,thread_pool")
 }
 
-/// Per-index document, storage and throughput counters. Polled less often than [`nodes_request`].
+/// Per-index document, storage, throughput and merge/refresh/segment counters. Polled less often
+/// than [`nodes_request`]; the extra metrics enlarge the response but stay on the slow tick.
 pub fn stats_request() -> Request {
-    get("_stats/docs,store,indexing,search")
+    get("_stats/docs,store,indexing,search,merge,refresh,flush,segments")
 }
 
 /// Per-index health, shaped as `{ "indices": { "<name>": { ... } } }`.
 pub fn index_health_request() -> Request {
     get("_cluster/health?level=indices&filter_path=indices")
+}
+
+/// Shard-level health for one index: one entry per shard with the counts of active, relocating,
+/// initializing and unassigned copies. Used by the index detail page, not by the polling loop.
+pub fn shard_health_request(index: &str) -> Request {
+    get(&format!(
+        "_cluster/health/{}?level=shards&filter_path=indices",
+        encode_path_segment(index)
+    ))
+}
+
+/// Shard-level statistics for one index: routing (node, primary, state) plus documents and store
+/// size. Used with [`shard_health_request`] so unassigned copies, which have no stats, still
+/// appear in the table.
+pub fn shard_stats_request(index: &str) -> Request {
+    get(&format!(
+        "{}/_stats?level=shards",
+        encode_path_segment(index)
+    ))
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    utf8_percent_encode(segment, PATH_SEGMENT).to_string()
 }
 
 fn get(path: &str) -> Request {
@@ -233,32 +379,46 @@ pub fn parse_nodes_stats(body: &str) -> Vec<NodeSample> {
 }
 
 fn node_sample(id: &str, node: &Value) -> NodeSample {
-    let rejected_total = node
-        .get("thread_pool")
-        .and_then(Value::as_object)
+    let pools = node.get("thread_pool").and_then(Value::as_object);
+    let thread_pools: BTreeMap<String, ThreadPoolStats> = pools
         .map(|pools| {
             pools
-                .values()
-                .filter_map(|pool| as_u64(pool.get("rejected")))
-                .sum()
-        });
+                .iter()
+                .map(|(name, pool)| {
+                    (
+                        name.clone(),
+                        ThreadPoolStats {
+                            active: as_u64(pool.get("active")),
+                            queue: as_u64(pool.get("queue")),
+                            rejected: as_u64(pool.get("rejected")),
+                            completed: as_u64(pool.get("completed")),
+                            threads: as_u64(pool.get("threads")),
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let rejected_total = pools.map(|pools| {
+        sum_option(pools.values().map(|pool| as_u64(pool.get("rejected")))).unwrap_or(0)
+    });
     let collectors = node
         .get("jvm")
         .and_then(|jvm| jvm.get("gc"))
         .and_then(|gc| gc.get("collectors"))
         .and_then(Value::as_object);
-    let gc_time_millis = collectors.map(|collectors| {
-        collectors
-            .values()
-            .filter_map(|collector| as_u64(collector.get("collection_time_in_millis")))
-            .sum()
-    });
-    let gc_count = collectors.map(|collectors| {
-        collectors
-            .values()
-            .filter_map(|collector| as_u64(collector.get("collection_count")))
-            .sum()
-    });
+    let gc_time_millis =
+        collectors.and_then(|collectors| sum_option(collectors.values().map(collector_time)));
+    let gc_count =
+        collectors.and_then(|collectors| sum_option(collectors.values().map(collector_count)));
+    let (gc_young_time_millis, gc_young_count) =
+        collectors.map(young_or_old("young")).unwrap_or_default();
+    let (gc_old_time_millis, gc_old_count) =
+        collectors.map(young_or_old("old")).unwrap_or_default();
+    let io = node
+        .get("fs")
+        .and_then(|fs| fs.get("io_stats"))
+        .and_then(|io| io.get("total"));
     NodeSample {
         id: id.to_owned(),
         name: node.get("name").and_then(Value::as_str).map(str::to_owned),
@@ -275,6 +435,8 @@ fn node_sample(id: &str, node: &Value) -> NodeSample {
             .unwrap_or_default(),
         cpu_percent: path_f64(node, &["os", "cpu", "percent"]),
         load_average: path_f64(node, &["os", "cpu", "load_average", "1m"]),
+        load_average_5m: path_f64(node, &["os", "cpu", "load_average", "5m"]),
+        load_average_15m: path_f64(node, &["os", "cpu", "load_average", "15m"]),
         heap_percent: path_f64(node, &["jvm", "mem", "heap_used_percent"]),
         heap_used_bytes: path_u64(node, &["jvm", "mem", "heap_used_in_bytes"]),
         heap_max_bytes: path_u64(node, &["jvm", "mem", "heap_max_in_bytes"]),
@@ -285,9 +447,62 @@ fn node_sample(id: &str, node: &Value) -> NodeSample {
         indexing_time_millis: path_u64(node, &["indices", "indexing", "index_time_in_millis"]),
         search_time_millis: path_u64(node, &["indices", "search", "query_time_in_millis"]),
         rejected_total,
+        thread_active: sum_option(thread_pools.values().map(|pool| pool.active)),
+        thread_queue: sum_option(thread_pools.values().map(|pool| pool.queue)),
+        thread_pools,
         gc_time_millis,
         gc_count,
+        gc_young_time_millis,
+        gc_young_count,
+        gc_old_time_millis,
+        gc_old_count,
+        io_read_operations: io.and_then(|io| as_u64(io.get("read_operations"))),
+        io_write_operations: io.and_then(|io| as_u64(io.get("write_operations"))),
+        io_read_kilobytes: io.and_then(|io| as_u64(io.get("read_kilobytes"))),
+        io_write_kilobytes: io.and_then(|io| as_u64(io.get("write_kilobytes"))),
+        docs_count: path_u64(node, &["indices", "docs", "count"]),
+        store_bytes: path_u64(node, &["indices", "store", "size_in_bytes"]),
+        segments_count: path_u64(node, &["indices", "segments", "count"]),
+        merges_total: path_u64(node, &["indices", "merges", "total"]),
+        merges_time_millis: path_u64(node, &["indices", "merges", "total_time_in_millis"]),
+        refresh_total: path_u64(node, &["indices", "refresh", "total"]),
+        refresh_time_millis: path_u64(node, &["indices", "refresh", "total_time_in_millis"]),
+        flush_total: path_u64(node, &["indices", "flush", "total"]),
+        flush_time_millis: path_u64(node, &["indices", "flush", "total_time_in_millis"]),
     }
+}
+
+fn collector_time(collector: &Value) -> Option<u64> {
+    as_u64(collector.get("collection_time_in_millis"))
+}
+
+fn collector_count(collector: &Value) -> Option<u64> {
+    as_u64(collector.get("collection_count"))
+}
+
+/// Sums the collectors whose names identify a young or old generation. Names vary by JVM and ES
+/// version, so this is a best-effort split; callers fall back to the totals when both are absent.
+fn young_or_old(
+    generation: &'static str,
+) -> impl Fn(&serde_json::Map<String, Value>) -> (Option<u64>, Option<u64>) {
+    move |collectors| {
+        let matching: Vec<&Value> = collectors
+            .iter()
+            .filter(|(name, _)| name.to_ascii_lowercase().contains(generation))
+            .map(|(_, collector)| collector)
+            .collect();
+        (
+            sum_option(matching.iter().map(|collector| collector_time(collector))),
+            sum_option(matching.iter().map(|collector| collector_count(collector))),
+        )
+    }
+}
+
+fn sum_option(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    values.fold(None, |total, value| match value {
+        Some(value) => Some(total.unwrap_or(0).saturating_add(value)),
+        None => total,
+    })
 }
 
 /// Reads the `indices` object of `GET /_stats`, sorted by name. Counters are read from `total`
@@ -312,6 +527,20 @@ pub fn parse_stats(body: &str) -> StatsSample {
             store_bytes: index_metric(index, &["store", "size_in_bytes"]).and_then(number_u64),
             indexing_total: index_metric(index, &["indexing", "index_total"]).and_then(number_u64),
             search_total: index_metric(index, &["search", "query_total"]).and_then(number_u64),
+            indexing_time_millis: index_metric(index, &["indexing", "index_time_in_millis"])
+                .and_then(number_u64),
+            search_time_millis: index_metric(index, &["search", "query_time_in_millis"])
+                .and_then(number_u64),
+            merges_total: index_metric(index, &["merges", "total"]).and_then(number_u64),
+            merges_time_millis: index_metric(index, &["merges", "total_time_in_millis"])
+                .and_then(number_u64),
+            refresh_total: index_metric(index, &["refresh", "total"]).and_then(number_u64),
+            refresh_time_millis: index_metric(index, &["refresh", "total_time_in_millis"])
+                .and_then(number_u64),
+            flush_total: index_metric(index, &["flush", "total"]).and_then(number_u64),
+            flush_time_millis: index_metric(index, &["flush", "total_time_in_millis"])
+                .and_then(number_u64),
+            segments_count: index_metric(index, &["segments", "count"]).and_then(number_u64),
         })
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
@@ -355,10 +584,218 @@ pub fn parse_index_health(body: &str) -> HashMap<String, IndexHealth> {
                     status: status_of(index.get("status")),
                     primary_shards: u32_at(index, "number_of_shards"),
                     replica_shards: u32_at(index, "number_of_replicas"),
+                    active_shards: u32_at(index, "active_shards"),
+                    unassigned_shards: u32_at(index, "unassigned_shards"),
+                    unassigned_primary_shards: u32_at(index, "unassigned_primary_shards"),
+                    relocating_shards: u32_at(index, "relocating_shards"),
+                    initializing_shards: u32_at(index, "initializing_shards"),
                 },
             )
         })
         .collect()
+}
+
+/// Reads the `indices.<name>.shards` object of `GET /{index}/_stats?level=shards`. One row is one
+/// shard copy; the routing object supplies its node, primary flag and state.
+pub fn parse_shard_stats(body: &str) -> Vec<ShardRow> {
+    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let Some(indices) = value.get("indices").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for (index, details) in indices {
+        let Some(shards) = details.get("shards").and_then(Value::as_object) else {
+            continue;
+        };
+        for (shard, copies) in shards {
+            let Ok(shard) = shard.parse::<u32>() else {
+                continue;
+            };
+            let Some(copies) = copies.as_array() else {
+                continue;
+            };
+            for copy in copies {
+                let routing = copy.get("routing");
+                rows.push(ShardRow {
+                    index: index.clone(),
+                    shard,
+                    primary: routing
+                        .and_then(|routing| routing.get("primary"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    state: shard_state(routing.and_then(|routing| routing.get("state"))),
+                    node: routing
+                        .and_then(|routing| routing.get("node"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    docs: copy
+                        .get("docs")
+                        .and_then(|docs| docs.get("count"))
+                        .and_then(number_u64),
+                    store_bytes: copy
+                        .get("store")
+                        .and_then(|store| store.get("size_in_bytes"))
+                        .and_then(number_u64),
+                });
+            }
+        }
+    }
+    sort_shards(&mut rows);
+    rows
+}
+
+/// Reads the `indices.<name>.shards` object of `GET /_cluster/health/{index}?level=shards`.
+/// The inner map is keyed by shard number.
+pub fn parse_shard_health(body: &str) -> BTreeMap<String, BTreeMap<u32, ShardHealth>> {
+    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let Some(indices) = value.get("indices").and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    indices
+        .iter()
+        .map(|(index, details)| {
+            let shards = details
+                .get("shards")
+                .and_then(Value::as_object)
+                .map(|shards| {
+                    shards
+                        .iter()
+                        .filter_map(|(shard, details)| {
+                            Some((
+                                shard.parse::<u32>().ok()?,
+                                ShardHealth {
+                                    primary_active: details
+                                        .get("primary_active")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                    active_shards: u32_at(details, "active_shards"),
+                                    unassigned_shards: u32_at(details, "unassigned_shards"),
+                                    unassigned_primary_shards: u32_at(
+                                        details,
+                                        "unassigned_primary_shards",
+                                    ),
+                                    relocating_shards: u32_at(details, "relocating_shards"),
+                                    initializing_shards: u32_at(details, "initializing_shards"),
+                                },
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (index.clone(), shards)
+        })
+        .collect()
+}
+
+/// Joins shard stats with shard health. `_stats` only reports copies that exist, so the health
+/// response supplies the unassigned ones: they are added as rows without a node, documents or
+/// store size. When stats are unavailable the health counts still produce one row per shard so a
+/// partial response is visible rather than an empty table.
+pub fn merge_shards(
+    index: &str,
+    stats: Vec<ShardRow>,
+    health: BTreeMap<u32, ShardHealth>,
+) -> Vec<ShardRow> {
+    let mut by_shard: BTreeMap<u32, Vec<ShardRow>> = BTreeMap::new();
+    for row in stats {
+        by_shard.entry(row.shard).or_default().push(row);
+    }
+    let mut rows = Vec::new();
+    let mut shards: Vec<u32> = by_shard
+        .keys()
+        .copied()
+        .chain(health.keys().copied())
+        .collect();
+    shards.sort_unstable();
+    shards.dedup();
+    for shard in shards {
+        let copies = by_shard.remove(&shard).unwrap_or_default();
+        let health = health.get(&shard).copied();
+        if copies.is_empty() {
+            if let Some(health) = health {
+                rows.push(ShardRow {
+                    index: index.to_owned(),
+                    shard,
+                    primary: true,
+                    state: shard_state_from_health(health),
+                    ..ShardRow::default()
+                });
+            }
+            continue;
+        }
+        let mut primary_unassigned = health
+            .and_then(|h| h.unassigned_primary_shards)
+            .unwrap_or(0);
+        let unassigned = health.and_then(|h| h.unassigned_shards).unwrap_or(0);
+        for copy in &copies {
+            if copy.state == ShardState::Unassigned && copy.primary {
+                primary_unassigned = primary_unassigned.saturating_sub(1);
+            }
+        }
+        rows.extend(copies);
+        for _ in 0..primary_unassigned {
+            rows.push(ShardRow {
+                index: index.to_owned(),
+                shard,
+                primary: true,
+                state: ShardState::Unassigned,
+                ..ShardRow::default()
+            });
+        }
+        let replica_unassigned = unassigned.saturating_sub(
+            health
+                .and_then(|h| h.unassigned_primary_shards)
+                .unwrap_or(0),
+        );
+        for _ in 0..replica_unassigned {
+            rows.push(ShardRow {
+                index: index.to_owned(),
+                shard,
+                primary: false,
+                state: ShardState::Unassigned,
+                ..ShardRow::default()
+            });
+        }
+    }
+    sort_shards(&mut rows);
+    rows
+}
+
+fn shard_state(value: Option<&Value>) -> ShardState {
+    match value.and_then(Value::as_str) {
+        Some(name) if name.eq_ignore_ascii_case("STARTED") => ShardState::Started,
+        Some(name) if name.eq_ignore_ascii_case("INITIALIZING") => ShardState::Initializing,
+        Some(name) if name.eq_ignore_ascii_case("RELOCATING") => ShardState::Relocating,
+        Some(name) if name.eq_ignore_ascii_case("UNASSIGNED") => ShardState::Unassigned,
+        _ => ShardState::Unknown,
+    }
+}
+
+fn shard_state_from_health(health: ShardHealth) -> ShardState {
+    if health.initializing_shards.unwrap_or(0) > 0 {
+        ShardState::Initializing
+    } else if health.relocating_shards.unwrap_or(0) > 0 {
+        ShardState::Relocating
+    } else if health.unassigned_shards.unwrap_or(0) > 0 && health.active_shards.unwrap_or(0) == 0 {
+        ShardState::Unassigned
+    } else if health.active_shards.unwrap_or(0) > 0 || health.primary_active {
+        ShardState::Started
+    } else {
+        ShardState::Unknown
+    }
+}
+
+fn sort_shards(rows: &mut [ShardRow]) {
+    rows.sort_by(|a, b| {
+        a.shard
+            .cmp(&b.shard)
+            .then_with(|| b.primary.cmp(&a.primary))
+            // Unassigned copies sort after the copies that have a node and stats.
+            .then_with(|| {
+                (a.state == ShardState::Unassigned).cmp(&(b.state == ShardState::Unassigned))
+            })
+            .then_with(|| a.node.cmp(&b.node))
+    });
 }
 
 /// Joins the two slow responses by index name and sorts the result. An index missing from either
@@ -375,6 +812,13 @@ pub fn merge_indices(
                 name: stat.name,
                 docs: stat.docs,
                 store_bytes: stat.store_bytes,
+                merges_total: stat.merges_total,
+                merges_time_millis: stat.merges_time_millis,
+                refresh_total: stat.refresh_total,
+                refresh_time_millis: stat.refresh_time_millis,
+                flush_total: stat.flush_total,
+                flush_time_millis: stat.flush_time_millis,
+                segments_count: stat.segments_count,
                 ..IndexRow::default()
             },
         );
@@ -386,6 +830,11 @@ pub fn merge_indices(
                 row.health = index_health.status;
                 row.primary_shards = index_health.primary_shards;
                 row.replica_shards = index_health.replica_shards;
+                row.active_shards = index_health.active_shards;
+                row.unassigned_shards = index_health.unassigned_shards;
+                row.unassigned_primary_shards = index_health.unassigned_primary_shards;
+                row.relocating_shards = index_health.relocating_shards;
+                row.initializing_shards = index_health.initializing_shards;
             }
             Entry::Vacant(slot) => {
                 let name = slot.key().clone();
@@ -394,6 +843,11 @@ pub fn merge_indices(
                     health: index_health.status,
                     primary_shards: index_health.primary_shards,
                     replica_shards: index_health.replica_shards,
+                    active_shards: index_health.active_shards,
+                    unassigned_shards: index_health.unassigned_shards,
+                    unassigned_primary_shards: index_health.unassigned_primary_shards,
+                    relocating_shards: index_health.relocating_shards,
+                    initializing_shards: index_health.initializing_shards,
                     ..IndexRow::default()
                 });
             }
@@ -419,7 +873,13 @@ pub fn rates(prev: &[NodeSample], cur: &[NodeSample], elapsed: Duration) -> Rate
     let mut indexing = Counter::default();
     let mut search = Counter::default();
     let mut gc_time = None;
+    let mut gc_young_time = None;
+    let mut gc_old_time = None;
     let mut rejected = None;
+    let mut io_read_operations = None;
+    let mut io_write_operations = None;
+    let mut io_read_kilobytes = None;
+    let mut io_write_kilobytes = None;
     for node in cur {
         let Some(previous) = before.get(node.id.as_str()) else {
             continue;
@@ -433,8 +893,32 @@ pub fn rates(prev: &[NodeSample], cur: &[NodeSample], elapsed: Duration) -> Rate
             delta(node.gc_time_millis, previous.gc_time_millis),
         );
         add_total(
+            &mut gc_young_time,
+            delta(node.gc_young_time_millis, previous.gc_young_time_millis),
+        );
+        add_total(
+            &mut gc_old_time,
+            delta(node.gc_old_time_millis, previous.gc_old_time_millis),
+        );
+        add_total(
             &mut rejected,
             delta(node.rejected_total, previous.rejected_total),
+        );
+        add_total(
+            &mut io_read_operations,
+            delta(node.io_read_operations, previous.io_read_operations),
+        );
+        add_total(
+            &mut io_write_operations,
+            delta(node.io_write_operations, previous.io_write_operations),
+        );
+        add_total(
+            &mut io_read_kilobytes,
+            delta(node.io_read_kilobytes, previous.io_read_kilobytes),
+        );
+        add_total(
+            &mut io_write_kilobytes,
+            delta(node.io_write_kilobytes, previous.io_write_kilobytes),
         );
     }
     Rates {
@@ -443,7 +927,13 @@ pub fn rates(prev: &[NodeSample], cur: &[NodeSample], elapsed: Duration) -> Rate
         indexing_latency_ms: indexing.latency_ms(),
         search_latency_ms: search.latency_ms(),
         gc_percent: gc_percent(gc_time, elapsed),
+        gc_young_percent: gc_percent(gc_young_time, elapsed),
+        gc_old_percent: gc_percent(gc_old_time, elapsed),
         rejected_per_sec: per_second(rejected, seconds),
+        io_read_ops_per_sec: per_second(io_read_operations, seconds),
+        io_write_ops_per_sec: per_second(io_write_operations, seconds),
+        io_read_kilobytes_per_sec: per_second(io_read_kilobytes, seconds),
+        io_write_kilobytes_per_sec: per_second(io_write_kilobytes, seconds),
     }
 }
 
@@ -482,8 +972,32 @@ pub fn node_rates(
                         delta(node.gc_time_millis, previous.gc_time_millis),
                         elapsed,
                     ),
+                    gc_young_percent: gc_percent(
+                        delta(node.gc_young_time_millis, previous.gc_young_time_millis),
+                        elapsed,
+                    ),
+                    gc_old_percent: gc_percent(
+                        delta(node.gc_old_time_millis, previous.gc_old_time_millis),
+                        elapsed,
+                    ),
                     rejected_per_sec: per_second(
                         delta(node.rejected_total, previous.rejected_total),
+                        seconds,
+                    ),
+                    io_read_ops_per_sec: per_second(
+                        delta(node.io_read_operations, previous.io_read_operations),
+                        seconds,
+                    ),
+                    io_write_ops_per_sec: per_second(
+                        delta(node.io_write_operations, previous.io_write_operations),
+                        seconds,
+                    ),
+                    io_read_kilobytes_per_sec: per_second(
+                        delta(node.io_read_kilobytes, previous.io_read_kilobytes),
+                        seconds,
+                    ),
+                    io_write_kilobytes_per_sec: per_second(
+                        delta(node.io_write_kilobytes, previous.io_write_kilobytes),
                         seconds,
                     ),
                 },
@@ -507,16 +1021,20 @@ pub fn index_rates(
     cur.iter()
         .filter_map(|index| {
             let previous = before.get(index.name.as_str())?;
+            let indexing = delta(index.indexing_total, previous.indexing_total);
+            let search = delta(index.search_total, previous.search_total);
             Some((
                 index.name.clone(),
                 IndexRate {
-                    indexing_per_sec: per_second(
-                        delta(index.indexing_total, previous.indexing_total),
-                        seconds,
+                    indexing_per_sec: per_second(indexing, seconds),
+                    search_per_sec: per_second(search, seconds),
+                    indexing_latency_ms: latency(
+                        delta(index.indexing_time_millis, previous.indexing_time_millis),
+                        indexing,
                     ),
-                    search_per_sec: per_second(
-                        delta(index.search_total, previous.search_total),
-                        seconds,
+                    search_latency_ms: latency(
+                        delta(index.search_time_millis, previous.search_time_millis),
+                        search,
                     ),
                 },
             ))
@@ -692,7 +1210,7 @@ mod tests {
             "n1": {
                 "name": "node-1",
                 "roles": ["data", "ingest"],
-                "os": { "cpu": { "percent": 42, "load_average": { "1m": 1.5 } } },
+                "os": { "cpu": { "percent": 42, "load_average": { "1m": 1.5, "5m": 1.2, "15m": 0.8 } } },
                 "jvm": {
                     "mem": {
                         "heap_used_percent": 55,
@@ -705,17 +1223,31 @@ mod tests {
                         "G1 Concurrent GC": { "collection_count": 2, "collection_time_in_millis": 5 }
                     } }
                 },
-                "fs": { "total": {
-                    "total_in_bytes": 1000,
-                    "available_in_bytes": 250
-                } },
+                "fs": {
+                    "total": {
+                        "total_in_bytes": 1000,
+                        "available_in_bytes": 250
+                    },
+                    "io_stats": { "total": {
+                        "read_operations": 20,
+                        "write_operations": 30,
+                        "read_kilobytes": 400,
+                        "write_kilobytes": 500
+                    } }
+                },
                 "indices": {
                     "indexing": { "index_total": 100, "index_time_in_millis": 250 },
-                    "search": { "query_total": 50, "query_time_in_millis": 100 }
+                    "search": { "query_total": 50, "query_time_in_millis": 100 },
+                    "docs": { "count": 77 },
+                    "store": { "size_in_bytes": 888 },
+                    "segments": { "count": 4 },
+                    "merges": { "total": 6, "total_time_in_millis": 60 },
+                    "refresh": { "total": 7, "total_time_in_millis": 70 },
+                    "flush": { "total": 8, "total_time_in_millis": 80 }
                 },
                 "thread_pool": {
-                    "write": { "rejected": 2 },
-                    "search": { "rejected": 3 }
+                    "write": { "active": 2, "queue": 1, "rejected": 2, "completed": 10, "threads": 4 },
+                    "search": { "active": 3, "queue": 2, "rejected": 3, "completed": 20, "threads": 6 }
                 }
             },
             "n2": { "name": "node-2" }
@@ -735,16 +1267,57 @@ mod tests {
             "a": { "total": {
                 "docs": { "count": 10 },
                 "store": { "size_in_bytes": 100 },
-                "indexing": { "index_total": 7 },
-                "search": { "query_total": 3 }
+                "indexing": { "index_total": 7, "index_time_in_millis": 70 },
+                "search": { "query_total": 3, "query_time_in_millis": 30 },
+                "merges": { "total": 2, "total_time_in_millis": 20 },
+                "refresh": { "total": 4, "total_time_in_millis": 40 },
+                "flush": { "total": 5, "total_time_in_millis": 50 },
+                "segments": { "count": 6 }
             } }
         }
     }"#;
 
     const INDEX_HEALTH: &str = r#"{
         "indices": {
-            "a": { "status": "green", "number_of_shards": 2, "number_of_replicas": 1 },
-            "c": { "status": "red" }
+            "a": {
+                "status": "green",
+                "number_of_shards": 2,
+                "number_of_replicas": 1,
+                "active_shards": 3,
+                "unassigned_shards": 0,
+                "unassigned_primary_shards": 0,
+                "relocating_shards": 0,
+                "initializing_shards": 0
+            },
+            "c": { "status": "red", "unassigned_shards": 2, "unassigned_primary_shards": 1 }
+        }
+    }"#;
+
+    const SHARD_STATS: &str = r#"{
+        "indices": {
+            "a": { "shards": {
+                "0": [
+                    { "routing": { "node": "n1", "primary": true, "state": "STARTED" },
+                      "docs": { "count": 10 }, "store": { "size_in_bytes": 100 } },
+                    { "routing": { "node": "n2", "primary": false, "state": "STARTED" },
+                      "docs": { "count": 10 }, "store": { "size_in_bytes": 100 } }
+                ],
+                "1": [
+                    { "routing": { "node": "n1", "primary": true, "state": "STARTED" },
+                      "docs": { "count": 5 }, "store": { "size_in_bytes": 50 } }
+                ]
+            } }
+        }
+    }"#;
+
+    const SHARD_HEALTH: &str = r#"{
+        "indices": {
+            "a": { "shards": {
+                "0": { "primary_active": true, "active_shards": 2, "unassigned_shards": 1,
+                       "unassigned_primary_shards": 0, "relocating_shards": 0, "initializing_shards": 0 },
+                "1": { "primary_active": true, "active_shards": 1, "unassigned_shards": 0,
+                       "unassigned_primary_shards": 0, "relocating_shards": 0, "initializing_shards": 0 }
+            } }
         }
     }"#;
 
@@ -765,11 +1338,19 @@ mod tests {
                 nodes_request(),
                 "_nodes/stats/os,jvm,fs,indices,thread_pool",
             ),
-            (stats_request(), "_stats/docs,store,indexing,search"),
+            (
+                stats_request(),
+                "_stats/docs,store,indexing,search,merge,refresh,flush,segments",
+            ),
             (
                 index_health_request(),
                 "_cluster/health?level=indices&filter_path=indices",
             ),
+            (
+                shard_health_request("a+b"),
+                "_cluster/health/a%2Bb?level=shards&filter_path=indices",
+            ),
+            (shard_stats_request("a+b"), "a%2Bb/_stats?level=shards"),
         ] {
             assert_eq!(request.method, "GET");
             assert_eq!(request.path, path);
@@ -826,6 +1407,8 @@ mod tests {
         assert_eq!(first.roles, ["data", "ingest"]);
         assert_eq!(first.cpu_percent, Some(42.0));
         assert_eq!(first.load_average, Some(1.5));
+        assert_eq!(first.load_average_5m, Some(1.2));
+        assert_eq!(first.load_average_15m, Some(0.8));
         assert_eq!(first.heap_percent, Some(55.0));
         assert_eq!(first.heap_used_percent(), Some(55.0));
         assert_eq!(first.heap_used_bytes, Some(100));
@@ -844,6 +1427,27 @@ mod tests {
             "every collector counts, whatever the JVM names them"
         );
         assert_eq!(first.gc_count, Some(6));
+        assert_eq!(first.gc_young_time_millis, Some(40));
+        assert_eq!(first.gc_young_count, Some(3));
+        assert_eq!(first.gc_old_time_millis, Some(10));
+        assert_eq!(first.gc_old_count, Some(1));
+        assert_eq!(first.thread_active, Some(5));
+        assert_eq!(first.thread_queue, Some(3));
+        assert_eq!(first.thread_pools["write"].completed, Some(10));
+        assert_eq!(first.thread_pools["search"].threads, Some(6));
+        assert_eq!(first.io_read_operations, Some(20));
+        assert_eq!(first.io_write_operations, Some(30));
+        assert_eq!(first.io_read_kilobytes, Some(400));
+        assert_eq!(first.io_write_kilobytes, Some(500));
+        assert_eq!(first.docs_count, Some(77));
+        assert_eq!(first.store_bytes, Some(888));
+        assert_eq!(first.segments_count, Some(4));
+        assert_eq!(first.merges_total, Some(6));
+        assert_eq!(first.merges_time_millis, Some(60));
+        assert_eq!(first.refresh_total, Some(7));
+        assert_eq!(first.refresh_time_millis, Some(70));
+        assert_eq!(first.flush_total, Some(8));
+        assert_eq!(first.flush_time_millis, Some(80));
 
         let second = &nodes[1];
         assert_eq!(second.id, "n2");
@@ -854,6 +1458,9 @@ mod tests {
         assert_eq!(second.rejected_total, None);
         assert_eq!(second.gc_time_millis, None);
         assert_eq!(second.gc_count, None);
+        assert_eq!(second.gc_young_time_millis, None);
+        assert_eq!(second.thread_pools.len(), 0);
+        assert_eq!(second.io_read_operations, None);
     }
 
     #[test]
@@ -899,6 +1506,15 @@ mod tests {
         assert_eq!(rows[0].store_bytes, Some(100));
         assert_eq!(rows[0].indexing_total, Some(7));
         assert_eq!(rows[0].search_total, Some(3));
+        assert_eq!(rows[0].indexing_time_millis, Some(70));
+        assert_eq!(rows[0].search_time_millis, Some(30));
+        assert_eq!(rows[0].merges_total, Some(2));
+        assert_eq!(rows[0].merges_time_millis, Some(20));
+        assert_eq!(rows[0].refresh_total, Some(4));
+        assert_eq!(rows[0].refresh_time_millis, Some(40));
+        assert_eq!(rows[0].flush_total, Some(5));
+        assert_eq!(rows[0].flush_time_millis, Some(50));
+        assert_eq!(rows[0].segments_count, Some(6));
         assert_eq!(rows[1].name, "b");
         assert_eq!(rows[1].docs, Some(5));
         assert_eq!(rows[1].store_bytes, Some(50));
@@ -933,9 +1549,13 @@ mod tests {
         assert_eq!(a.status, HealthStatus::Green);
         assert_eq!(a.primary_shards, Some(2));
         assert_eq!(a.replica_shards, Some(1));
+        assert_eq!(a.active_shards, Some(3));
+        assert_eq!(a.unassigned_shards, Some(0));
         let c = health.get("c").unwrap();
         assert_eq!(c.status, HealthStatus::Red);
         assert_eq!(c.primary_shards, None);
+        assert_eq!(c.unassigned_shards, Some(2));
+        assert_eq!(c.unassigned_primary_shards, Some(1));
         assert!(parse_index_health("{}").is_empty());
         assert!(parse_index_health("not json").is_empty());
     }
@@ -952,6 +1572,8 @@ mod tests {
         assert_eq!(rows[0].docs, Some(10));
         assert_eq!(rows[0].primary_shards, Some(2));
         assert_eq!(rows[0].replica_shards, Some(1));
+        assert_eq!(rows[0].active_shards, Some(3));
+        assert_eq!(rows[0].unassigned_shards, Some(0));
 
         assert_eq!(rows[1].health, HealthStatus::Unknown);
         assert_eq!(rows[1].docs, Some(5));
@@ -960,6 +1582,40 @@ mod tests {
         assert_eq!(rows[2].health, HealthStatus::Red);
         assert_eq!(rows[2].docs, None);
         assert_eq!(rows[2].store_bytes, None);
+    }
+
+    #[test]
+    fn parses_and_merges_shards() {
+        let stats = parse_shard_stats(SHARD_STATS);
+        assert_eq!(stats.len(), 3);
+        assert_eq!(stats[0].shard, 0);
+        assert!(stats[0].primary);
+        assert_eq!(stats[0].state, ShardState::Started);
+        assert_eq!(stats[0].node.as_deref(), Some("n1"));
+        assert_eq!(stats[0].docs, Some(10));
+        assert_eq!(stats[0].store_bytes, Some(100));
+
+        let health = parse_shard_health(SHARD_HEALTH);
+        let rows = merge_shards("a", stats, health.get("a").cloned().unwrap_or_default());
+        assert_eq!(rows.len(), 4, "two copies plus one unassigned replica");
+        assert_eq!(rows[2].shard, 0);
+        assert!(!rows[2].primary);
+        assert_eq!(rows[2].state, ShardState::Unassigned);
+        assert_eq!(rows[2].node, None);
+        assert_eq!(rows[2].docs, None);
+
+        // A failed stats request still leaves the health counts visible.
+        let health_only = merge_shards(
+            "a",
+            Vec::new(),
+            health.get("a").cloned().unwrap_or_default(),
+        );
+        assert_eq!(health_only.len(), 2);
+        assert_eq!(health_only[0].state, ShardState::Started);
+        assert!(health_only[0].node.is_none());
+
+        assert!(parse_shard_stats("not json").is_empty());
+        assert!(parse_shard_health("not json").is_empty());
     }
 
     #[test]
@@ -1117,6 +1773,8 @@ mod tests {
                     name: "a".into(),
                     indexing_total: Some(17),
                     search_total: Some(13),
+                    indexing_time_millis: Some(170),
+                    search_time_millis: Some(80),
                     ..IndexStatsRow::default()
                 },
                 IndexStatsRow {
@@ -1137,6 +1795,8 @@ mod tests {
         let rates = index_rates(&stats.rows, &later.rows, Duration::from_secs(5));
         assert_eq!(rates["a"].indexing_per_sec, Some(2.0));
         assert_eq!(rates["a"].search_per_sec, Some(2.0));
+        assert_eq!(rates["a"].indexing_latency_ms, Some(10.0));
+        assert_eq!(rates["a"].search_latency_ms, Some(5.0));
         assert_eq!(
             rates["b"].indexing_per_sec, None,
             "b had no indexing counter in the first sample"
@@ -1235,6 +1895,8 @@ mod tests {
                 let _ = parse_indices_stats(&text);
                 let _ = parse_stats(&text);
                 let _ = parse_index_health(&text);
+                let _ = parse_shard_stats(&text);
+                let _ = parse_shard_health(&text);
                 for end in 0..=text.len() {
                     if text.is_char_boundary(end) {
                         let prefix = &text[..end];
@@ -1243,6 +1905,8 @@ mod tests {
                         let _ = parse_indices_stats(prefix);
                         let _ = parse_stats(prefix);
                         let _ = parse_index_health(prefix);
+                        let _ = parse_shard_stats(prefix);
+                        let _ = parse_shard_health(prefix);
                     }
                 }
             }
@@ -1255,6 +1919,8 @@ mod tests {
                 let _ = parse_indices_stats(&text);
                 let _ = parse_stats(&text);
                 let _ = parse_index_health(&text);
+                let _ = parse_shard_stats(&text);
+                let _ = parse_shard_health(&text);
             }
         }
     }
