@@ -3597,13 +3597,9 @@ impl Console {
                     .child("Readonly"),
             );
         }
-        // The left end answers "where is the caret"; the outcome of the last request answers
-        // "what happened" and belongs at the far end, out of the way while editing.
-        // The caret and the document belong to the editor, which is not shown without a
-        // connection; its last path would otherwise sit under the connection page.
-        if self.http.is_some() && !self.crumbs.is_empty() {
-            bar = bar.left(self.render_json_path(cx));
-        }
+        // The caret's JSON path is not here: it is docked under the request it describes, see
+        // [`Self::render_json_path`]. The outcome of the last request answers "what happened" and
+        // belongs at the far end, out of the way while editing.
         bar = bar.left(status_region(&self.run, self.notice.as_ref()));
         if let Some(run) = run {
             bar = bar.right(run);
@@ -3657,9 +3653,19 @@ impl Console {
     /// The JSON path at the caret as a trail of keys and index chips, in mono so it reads as code
     /// rather than as one grey sentence. The deepest keys say where the caret is, so a long path
     /// keeps its tail. The whole trail copies the path on click.
-    fn render_json_path(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    ///
+    /// It is docked below the outline of the request under the caret, left edges aligned (see
+    /// [`crate::active_frame`]): the path says where in that request the caret is, so it belongs
+    /// next to it, not at the far edge of the window. `None` when the caret is not in a body.
+    fn render_json_path(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // The caret and the document belong to the editor, which is not shown without a
+        // connection; its last path would otherwise outlive the editor.
+        if self.http.is_none() || self.crumbs.is_empty() {
+            return None;
+        }
         let theme = cx.theme();
         let (muted, blue, radius) = (theme.muted_foreground, theme.blue, theme.radius);
+        let border = theme.border;
         let full = path_text(&self.crumbs);
         const TAIL: usize = 5;
         let skip = self.crumbs.len().saturating_sub(TAIL);
@@ -3699,7 +3705,8 @@ impl Console {
             }
         }
         let copy = full.clone();
-        div()
+        let editor = self.editor.clone();
+        let chip = div()
             .id("json-path")
             .test_support()
             .role(Role::Button)
@@ -3710,9 +3717,18 @@ impl Console {
             .gap_1()
             .min_w_0()
             .overflow_hidden()
-            .rounded(radius)
+            // A tab hanging from the request's outline: it shares the outline's bottom edge
+            // (no top border, no gap) and rounds only the corners that are free, so it reads as a
+            // label of that box rather than as a second floating bar next to the toolbar above.
+            .rounded_bl(radius)
+            .rounded_br(radius)
+            .border_1()
+            .border_t_0()
+            .border_color(border)
+            .bg(surfaces.elevated)
+            // No vertical padding: the strip below the editor is one line of this size, and a
+            // taller chip would overlap the card's edge.
             .px_1()
-            .py_0p5()
             .font_family(theme.mono_font_family.clone())
             .text_xs()
             .cursor_pointer()
@@ -3722,7 +3738,20 @@ impl Console {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
             })
             .child(Icon::new(IconName::Braces).xsmall().text_color(muted))
-            .children(parts)
+            .children(parts);
+        Some(
+            div()
+                .flex()
+                .on_mouse_down(MouseButton::Left, no_drag)
+                // Same as the request toolbar: the editor reads the pointer from its position
+                // alone, so over the chip it would open the documentation of the token behind it.
+                .on_mouse_move(move |_, _, cx| {
+                    editor.update(cx, |state, cx| state.clear_hover_state(cx));
+                    cx.stop_propagation();
+                })
+                .child(chip)
+                .into_any_element(),
+        )
     }
 
     /// Without a connection the editor is not shown at all: a live-looking console over a cluster
@@ -4470,8 +4499,11 @@ impl Render for Console {
                                                                                     )),
                                                                             ),
                                                                     )
+                                                                    // The room the JSON path needs below the last request.
+                                                                    .child(div().flex_none().h_5())
                                                                     .child(self.paint.frame_overlay(
                                                                         self.render_request_toolbar(surfaces, cx),
+                                                                        self.render_json_path(surfaces, cx),
                                                                     )),
                                                             );
                                                         let content = if response {
@@ -5674,9 +5706,10 @@ mod tests {
     }
 
     /// The path at the caret is a trail, not one grey string, and the whole trail is a single
-    /// copy target: the status bar has to be useful as a place to grab a field's path.
+    /// copy target. It is docked below the request it describes, left edges aligned with the
+    /// request toolbar above, and not in the status bar at the far edge of the window.
     #[gpui_kit::test]
-    fn the_status_bar_shows_the_json_path_as_a_copyable_trail(cx: &mut TestAppContext) {
+    fn the_json_path_is_docked_below_the_request_as_a_copyable_trail(cx: &mut TestAppContext) {
         let (window, console) = console_window(cx);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let text =
@@ -5696,11 +5729,23 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             // The accessible name is exact, so it also pins the copy form of the path.
+            let path = window
+                .try_find_by_label("Copy JSON path query.bool.must[0].match_all")
+                .expect("the caret's path should be one copy target");
+            let toolbar = window.find("request-toolbar").bounds();
+            let editor_card = window.find("editor-card").bounds();
+            let path = path.bounds();
             assert!(
-                window
-                    .try_find_by_label("Copy JSON path query.bool.must[0].match_all")
-                    .is_some(),
-                "the status bar should show the caret's path as one copy target"
+                path.origin.y > toolbar.origin.y,
+                "the path is below the request, the toolbar above it"
+            );
+            assert_eq!(
+                path.origin.x, toolbar.origin.x,
+                "the path and the toolbar share the request's left edge"
+            );
+            assert!(
+                path.origin.y + path.size.height <= editor_card.origin.y + editor_card.size.height,
+                "the path stays inside the editor card"
             );
         })
         .unwrap();

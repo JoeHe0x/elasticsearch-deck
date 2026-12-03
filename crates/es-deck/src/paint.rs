@@ -81,10 +81,15 @@ impl Paint {
         })
     }
 
-    /// The outline over the editor, with `toolbar` docked above it; place it in a `relative`
-    /// container with the editor and the room the toolbar needs above the first line.
-    pub fn frame_overlay(&self, toolbar: AnyElement) -> impl IntoElement + use<> {
-        active_frame::overlay(self.editor.clone(), self.frame.clone(), toolbar)
+    /// The outline over the editor, with `toolbar` docked above it and `footer`, when there is
+    /// one, below it; place it in a `relative` container with the editor and the room they need
+    /// above the first line and below the last.
+    pub fn frame_overlay(
+        &self,
+        toolbar: AnyElement,
+        footer: Option<AnyElement>,
+    ) -> impl IntoElement + use<> {
+        active_frame::overlay(self.editor.clone(), self.frame.clone(), toolbar, footer)
     }
 
     /// Records the schema's classes of keys and repaints.

@@ -8,9 +8,9 @@
 //! keeps the box right under scrolling, folding and resizing without duplicating its layout.
 //!
 //! The request's own commands sit on the same outline: [`overlay`] places a toolbar element above
-//! the box, left edges aligned, so the commands are at the request they act on. The toolbar is
-//! prepainted in the same pass that measures the lines, so it follows the box within one frame
-//! while scrolling.
+//! the box, left edges aligned, so the commands are at the request they act on. The JSON path at
+//! the caret is docked the same way below the box. Both are prepainted in the same pass that
+//! measures the lines, so they follow the box within one frame while scrolling.
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -142,19 +142,37 @@ pub fn dock(frame: Row, tool: (f32, f32), view: Row) -> (f32, f32) {
     (x, y)
 }
 
-/// What the prepaint pass hands to the paint pass: the outline and the toolbar already placed.
+/// Where the top-left corner of a footer of `tool` (width, height) goes, in window coordinates:
+/// hanging from the outline's bottom edge, left edges aligned. The mirror of [`dock`]: the footer never leaves
+/// `view`, so the room reserved below the last line is the highest it can go.
+pub fn dock_below(frame: Row, tool: (f32, f32), view: Row) -> (f32, f32) {
+    let (w, h) = tool;
+    let x = frame.left.min(view.right - w).max(view.left);
+    // No gap: the footer hangs from the outline and shares its bottom edge.
+    let y = frame.bottom.min(view.bottom - h);
+    (x, y)
+}
+
+/// What the prepaint pass hands to the paint pass: the outline, with the toolbar and the footer
+/// already placed.
 struct Prepared {
     corners: Vec<(f32, f32)>,
     toolbar: AnyElement,
+    footer: Option<AnyElement>,
 }
 
 /// The overlay to place over the request editor, inside a container that is `relative`.
-/// `toolbar` is shown above the outline while the caret is in a request, and not at all otherwise.
-/// The overlay covers the whole container, so the container decides how far above the first line
-/// the toolbar may go.
-pub fn overlay(editor: Entity<EditorState>, lines: Lines, toolbar: AnyElement) -> impl IntoElement {
+/// `toolbar` is shown above the outline while the caret is in a request, and not at all otherwise;
+/// `footer` is shown below it on the same terms. The overlay covers the whole container, so the
+/// container decides how far above the first line and below the last line they may go.
+pub fn overlay(
+    editor: Entity<EditorState>,
+    lines: Lines,
+    toolbar: AnyElement,
+    footer: Option<AnyElement>,
+) -> impl IntoElement {
     canvas(
-        move |bounds, window, cx| prepare(bounds, &editor, &lines, toolbar, window, cx),
+        move |bounds, window, cx| prepare(bounds, &editor, &lines, toolbar, footer, window, cx),
         |_, prepared, window, cx| {
             if let Some(prepared) = prepared {
                 paint(prepared, window, cx);
@@ -173,6 +191,7 @@ fn prepare(
     editor: &Entity<EditorState>,
     lines: &Lines,
     mut toolbar: AnyElement,
+    mut footer: Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Prepared> {
@@ -201,19 +220,38 @@ fn prepare(
         window,
         cx,
     );
+    let frame = bounding_row(&corners);
     let (x, y) = dock(
-        bounding_row(&corners),
+        frame,
         (f32::from(measured.width), f32::from(measured.height)),
         to_row(view),
     );
     toolbar.prepaint_at(point(px(x), px(y)), window, cx);
-    Some(Prepared { corners, toolbar })
+    if let Some(footer) = footer.as_mut() {
+        let measured = footer.layout_as_root(
+            size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+            window,
+            cx,
+        );
+        let (x, y) = dock_below(
+            frame,
+            (f32::from(measured.width), f32::from(measured.height)),
+            to_row(view),
+        );
+        footer.prepaint_at(point(px(x), px(y)), window, cx);
+    }
+    Some(Prepared {
+        corners,
+        toolbar,
+        footer,
+    })
 }
 
 fn paint(prepared: Prepared, window: &mut Window, cx: &mut App) {
     let Prepared {
         corners,
         mut toolbar,
+        footer,
     } = prepared;
     let color: Hsla = if cx.theme().is_dark() {
         Hsla::from(rgb(0xFFFFFF)).opacity(0.22)
@@ -236,6 +274,9 @@ fn paint(prepared: Prepared, window: &mut Window, cx: &mut App) {
         }
     }
     toolbar.paint(window, cx);
+    if let Some(mut footer) = footer {
+        footer.paint(window, cx);
+    }
 }
 
 #[cfg(test)]
@@ -351,6 +392,43 @@ mod tests {
             ..near_top
         };
         assert_eq!(dock(far_right, (120.0, 28.0), view()).0, 800.0 - 120.0);
+    }
+
+    #[test]
+    fn the_footer_sits_below_the_outline_with_the_left_edges_aligned() {
+        let frame = Row {
+            left: 94.0,
+            right: 410.0,
+            top: 300.0,
+            bottom: 400.0,
+        };
+        let (x, y) = dock_below(frame, (120.0, 20.0), view());
+        assert_eq!(x, 94.0);
+        assert_eq!(y, 400.0);
+    }
+
+    #[test]
+    fn the_footer_never_leaves_the_overlay() {
+        // A frame so close to the bottom that the footer would stick out; and one so far right that
+        // it would run off the other side.
+        let near_bottom = Row {
+            left: 94.0,
+            right: 410.0,
+            top: 500.0,
+            bottom: 595.0,
+        };
+        assert_eq!(
+            dock_below(near_bottom, (120.0, 20.0), view()).1,
+            600.0 - 20.0
+        );
+        let far_right = Row {
+            left: 790.0,
+            ..near_bottom
+        };
+        assert_eq!(
+            dock_below(far_right, (120.0, 20.0), view()).0,
+            800.0 - 120.0
+        );
     }
 
     #[test]
