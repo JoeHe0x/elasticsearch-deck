@@ -214,7 +214,8 @@ ES_SPEC_SCHEMA=$PWD/schema.json cargo test -p es-deck-schema --test completion_c
 ES_SPEC_SCHEMA=$PWD/schema.json cargo test -p es-deck-schema --test diagnostic_cases
 ```
 
-没有 `ES_SPEC_SCHEMA` 时这些测试会报告自己什么都没做，所以普通的 `cargo test` 不会执行它们。
+没有 `ES_SPEC_SCHEMA` 时这两个测试会失败并提示如何配置，而不是报告成功，所以普通的 `cargo test`
+不会在用例没跑的情况下变绿。
 
 额外覆盖包括表驱动的引擎测试、对任意 JSON 前缀的 `proptest` 模糊测试、内存内 LSP 端到端测试和
 GPUI Kit 无头编辑器测试。

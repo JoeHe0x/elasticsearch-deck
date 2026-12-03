@@ -1,8 +1,9 @@
 //! Benchmark cases: request text with a `|` cursor and the labels that must (not) be offered,
 //! run against an index converted from the real `elasticsearch-specification` schema.
 //!
-//! The spec is too large to commit, so point `ES_SPEC_SCHEMA` at a `schema.json`; without it the
-//! test only reports that it did nothing.
+//! The spec is too large to commit, so point `ES_SPEC_SCHEMA` at a `schema.json`. Without it the
+//! test fails instead of reporting success, so a plain `cargo test` cannot look green while these
+//! cases never ran.
 //!
 //! Case file format, cases separated by a line holding `---`:
 //!
@@ -46,10 +47,12 @@ impl Fields for Mapping {
 
 #[test]
 fn completion_cases() {
-    let Ok(schema) = std::env::var("ES_SPEC_SCHEMA") else {
-        eprintln!("ES_SPEC_SCHEMA is not set: completion cases NOT run");
-        return;
-    };
+    let schema = std::env::var("ES_SPEC_SCHEMA").unwrap_or_else(|_| {
+        panic!(
+            "ES_SPEC_SCHEMA is not set: point it at the elasticsearch-specification \
+             schema.json to run the completion cases (see README)"
+        )
+    });
     let index = es_deck_schema::convert(&fs::read_to_string(schema).unwrap()).unwrap();
     let version = parse_version("8.15.0");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/completion_cases");

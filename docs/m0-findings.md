@@ -209,10 +209,10 @@ Not checked: whether every one of those values is sensible (e.g. `search_after` 
 ## Completion benchmark cases and proptest
 
 - `tests/completion_cases/*.cases` (32 cases, written from the search / query DSL / bulk / msearch / reindex / mapping reference examples): request text with a `|` cursor, `has:` labels that must be offered, `lacks:` labels that must not, `none:` for no candidates. Runner: `tests/completion_cases.rs`, wired as a test of `es-deck-schema`.
-- The real `schema.json` is not committed, so the runner needs `ES_SPEC_SCHEMA=<path>`. Without it the test prints a notice and does nothing, i.e. a plain `cargo test` does NOT exercise these cases.
+- The real `schema.json` is not committed, so the runner needs `ES_SPEC_SCHEMA=<path>`. Without it the test fails with an instruction instead of reporting success, so a plain `cargo test` cannot be green while these cases never ran.
 - Result on the 8.x spec, version 8.15.0: 32/32 pass after one case was adjusted. That case was an empty editor expecting method names. The engine deliberately offers none for an empty request-line prefix, so the case now types `P|`.
 - The runner also completes at every prefix of every case on the real index (no panic).
-- `es-dsl-core` has a proptest (`never_panics_on_random_text`) over random request/JSON fragments with the cursor anywhere, on the synthetic index.
+- `es-dsl-core` has a proptest (`never_panics_on_random_text`) over random request/JSON fragments with the cursor anywhere, including past the end of the text and inside a multi-byte character.
 - Not measured: Top-5 hit rate (G1) over a representative sample. 32 hand-picked cases are a smoke set, not a rate. Mapping fields in the runner are a fixed stub, and the cases have not been cross-checked against Kibana Console output.
 
 ## Index and alias name completion (engine side only)

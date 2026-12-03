@@ -252,8 +252,8 @@ ES_SPEC_SCHEMA=$PWD/schema.json cargo test -p es-deck-schema --test completion_c
 ES_SPEC_SCHEMA=$PWD/schema.json cargo test -p es-deck-schema --test diagnostic_cases
 ```
 
-Without `ES_SPEC_SCHEMA` these tests report that they did nothing, so a plain `cargo test` does not
-exercise them.
+Without `ES_SPEC_SCHEMA` these two tests fail with an instruction instead of reporting success, so
+a plain `cargo test` cannot be green while the cases never ran.
 
 Additional coverage includes table-driven engine tests, `proptest` fuzzing of arbitrary JSON
 prefixes, in-memory LSP end-to-end tests and GPUI Kit headless editor tests.
