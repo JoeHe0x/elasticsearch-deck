@@ -13,15 +13,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use es_client::monitoring::{
-    ClusterSample, HealthSample, HealthStatus, IndexHealth, IndexRow, IndexStatsRow, NodeSample,
-    health_request, index_health_request, max_cpu_percent, max_disk_used_percent,
-    max_heap_used_percent, merge_indices, node_rates, nodes_request, parse_health,
-    parse_index_health, parse_indices_stats, parse_nodes_stats, rates, stats_request,
+    ClusterSample, HealthSample, HealthStatus, IndexHealth, IndexRate, IndexRow, NodeSample,
+    StatsSample, health_request, index_health_request, index_rates, max_cpu_percent,
+    max_disk_used_percent, max_heap_used_percent, merge_indices, node_rates, nodes_request,
+    parse_health, parse_index_health, parse_nodes_stats, parse_stats, rates, stats_request,
 };
 use es_client::{Client, Request, Response};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::chart::LineChart;
+use gpui_kit::component::chart::{AreaChart, LineChart};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -33,7 +33,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, App, AppContext as _, AsyncApp, Context, Entity, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    linear_color_stop, linear_gradient, px,
 };
 
 use crate::surface::Surfaces;
@@ -76,9 +77,10 @@ struct ChartPoint {
     value: f64,
 }
 
-/// The series the chart grid draws. Percentages are the worst node's value, because a single hot
+/// The series the metrics draw. Percentages are the worst node's value, because a single hot
 /// node matters more than the cluster average; throughput is summed, because the charts answer
-/// how much work the cluster did.
+/// how much work the cluster did. Latency is the interval's total operation time over its total
+/// operation count, so each operation weighs the same.
 #[derive(Default)]
 struct ChartSeries {
     cpu: Vec<ChartPoint>,
@@ -86,6 +88,8 @@ struct ChartSeries {
     disk: Vec<ChartPoint>,
     indexing: Vec<ChartPoint>,
     search: Vec<ChartPoint>,
+    indexing_latency: Vec<ChartPoint>,
+    search_latency: Vec<ChartPoint>,
 }
 
 /// How a chart's values are written in its latest-value label, tooltip and axis.
@@ -93,15 +97,24 @@ struct ChartSeries {
 enum Unit {
     Percent,
     PerSecond,
+    Milliseconds,
 }
 
 impl Unit {
     fn value_text(self, value: f64) -> SharedString {
+        let (number, unit) = self.figure(value);
+        format!("{number}{unit}").into()
+    }
+
+    /// The number and unit separately, for the metrics band where the unit is smaller.
+    fn figure(self, value: f64) -> (String, &'static str) {
         match self {
-            Self::Percent => format!("{value:.0}%").into(),
-            Self::PerSecond if value >= 1000.0 => format!("{:.1}k/s", value / 1000.0).into(),
-            Self::PerSecond if value < 10.0 => format!("{value:.1}/s").into(),
-            Self::PerSecond => format!("{value:.0}/s").into(),
+            Self::Percent => (format!("{value:.0}"), "%"),
+            Self::PerSecond if value >= 1000.0 => (format!("{:.1}k", value / 1000.0), "/s"),
+            Self::PerSecond if value < 10.0 => (format!("{value:.1}"), "/s"),
+            Self::PerSecond => (format!("{value:.0}"), "/s"),
+            Self::Milliseconds if value < 10.0 => (format!("{value:.1}"), " ms"),
+            Self::Milliseconds => (format!("{value:.0}"), " ms"),
         }
     }
 
@@ -111,11 +124,18 @@ impl Unit {
             Self::PerSecond if value >= 1000.0 => format!("{:.1}k", value / 1000.0),
             Self::PerSecond if value < 10.0 => format!("{value:.1}"),
             Self::PerSecond => format!("{value:.0}"),
+            Self::Milliseconds if value < 10.0 => format!("{value:.1}"),
+            Self::Milliseconds => format!("{value:.0}"),
         }
+    }
+
+    /// The top of a chart whose scale is fixed by the metric rather than by the data.
+    fn domain_max(self) -> Option<f64> {
+        matches!(self, Self::Percent).then_some(100.0)
     }
 }
 
-/// The five charts, in grid order. The variants own the labels so a chart cannot be added with a
+/// The metrics the page draws. The variants own the labels so a chart cannot be added with a
 /// title but no aggregation, or a rate rendered as a percentage.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChartKind {
@@ -124,16 +144,22 @@ enum ChartKind {
     Disk,
     Indexing,
     Search,
+    IndexingLatency,
+    SearchLatency,
 }
 
 impl ChartKind {
-    const ALL: [Self; 5] = [
+    /// The metrics band: one card each, sharing the page's width.
+    const VITALS: [Self; 5] = [
         Self::Cpu,
         Self::Heap,
         Self::Disk,
         Self::Indexing,
         Self::Search,
     ];
+
+    /// The larger charts below the band, which keep axes.
+    const LATENCY: [Self; 2] = [Self::IndexingLatency, Self::SearchLatency];
 
     fn title(self) -> &'static str {
         match self {
@@ -142,6 +168,8 @@ impl ChartKind {
             Self::Disk => "Disk",
             Self::Indexing => "Indexing",
             Self::Search => "Search",
+            Self::IndexingLatency => "Indexing latency",
+            Self::SearchLatency => "Search latency",
         }
     }
 
@@ -149,6 +177,7 @@ impl ChartKind {
         match self {
             Self::Cpu | Self::Heap | Self::Disk => "max node",
             Self::Indexing | Self::Search => "sum",
+            Self::IndexingLatency | Self::SearchLatency => "avg",
         }
     }
 
@@ -156,6 +185,7 @@ impl ChartKind {
         match self {
             Self::Cpu | Self::Heap | Self::Disk => Unit::Percent,
             Self::Indexing | Self::Search => Unit::PerSecond,
+            Self::IndexingLatency | Self::SearchLatency => Unit::Milliseconds,
         }
     }
 
@@ -166,6 +196,8 @@ impl ChartKind {
             Self::Disk => "disk",
             Self::Indexing => "indexing",
             Self::Search => "search",
+            Self::IndexingLatency => "indexing-latency",
+            Self::SearchLatency => "search-latency",
         }
     }
 
@@ -180,12 +212,15 @@ impl ChartKind {
             Self::Disk => &series.disk,
             Self::Indexing => &series.indexing,
             Self::Search => &series.search,
+            Self::IndexingLatency => &series.indexing_latency,
+            Self::SearchLatency => &series.search_latency,
         }
     }
 }
 
-/// One node as the table draws it. Rates are absent when the node has no earlier counter value,
-/// either because it joined recently or because only one node sample has arrived.
+/// One node as the table draws it. Rates and pressure ratios are absent when the node has no
+/// earlier counter value, either because it joined recently or because only one node sample has
+/// arrived.
 #[derive(Clone, Debug, PartialEq)]
 struct NodeRow {
     /// The node id; names are not guaranteed to be unique.
@@ -193,31 +228,41 @@ struct NodeRow {
     name: SharedString,
     roles: SharedString,
     cpu: Option<f64>,
+    load: Option<f64>,
     heap: Option<f64>,
     disk: Option<f64>,
+    gc: Option<f64>,
+    rejected: Option<f64>,
     indexing: Option<f64>,
     search: Option<f64>,
 }
 
-/// The node table's columns, in display order. Compact mode drops [`Self::Roles`].
+/// The node table's columns, in display order. Compact mode drops the metadata and the pressure
+/// history, keeping the values a narrow window is most often opened for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NodeColumn {
     Name,
     Roles,
     Cpu,
+    Load,
     Heap,
     Disk,
+    Gc,
+    Rejected,
     Indexing,
     Search,
 }
 
 impl NodeColumn {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 10] = [
         Self::Name,
         Self::Roles,
         Self::Cpu,
+        Self::Load,
         Self::Heap,
         Self::Disk,
+        Self::Gc,
+        Self::Rejected,
         Self::Indexing,
         Self::Search,
     ];
@@ -227,8 +272,11 @@ impl NodeColumn {
             Self::Name => "name",
             Self::Roles => "roles",
             Self::Cpu => "cpu",
+            Self::Load => "load",
             Self::Heap => "heap",
             Self::Disk => "disk",
+            Self::Gc => "gc",
+            Self::Rejected => "rejected",
             Self::Indexing => "indexing",
             Self::Search => "search",
         }
@@ -239,8 +287,11 @@ impl NodeColumn {
             Self::Name => "Node",
             Self::Roles => "Roles",
             Self::Cpu => "CPU",
+            Self::Load => "Load",
             Self::Heap => "Heap",
             Self::Disk => "Disk",
+            Self::Gc => "GC",
+            Self::Rejected => "Rejected/s",
             Self::Indexing => "Indexing/s",
             Self::Search => "Search/s",
         }
@@ -252,7 +303,9 @@ impl NodeColumn {
         match self {
             Self::Name => px(200.),
             Self::Roles => px(150.),
-            Self::Cpu | Self::Heap | Self::Disk => px(64.),
+            Self::Cpu | Self::Load | Self::Heap | Self::Disk => px(56.),
+            Self::Gc => px(64.),
+            Self::Rejected => px(72.),
             Self::Indexing | Self::Search => px(84.),
         }
     }
@@ -266,8 +319,11 @@ impl NodeColumn {
             Self::Name => row.name.clone(),
             Self::Roles => row.roles.clone(),
             Self::Cpu => percent_text(row.cpu),
+            Self::Load => load_text(row.load),
             Self::Heap => percent_text(row.heap),
             Self::Disk => percent_text(row.disk),
+            Self::Gc => percent_text(row.gc),
+            Self::Rejected => rate_text(row.rejected),
             Self::Indexing => rate_text(row.indexing),
             Self::Search => rate_text(row.search),
         }
@@ -315,7 +371,13 @@ impl NodeTable {
 fn node_columns(compact: bool) -> Vec<NodeColumn> {
     NodeColumn::ALL
         .into_iter()
-        .filter(|column| !(compact && *column == NodeColumn::Roles))
+        .filter(|column| {
+            !(compact
+                && matches!(
+                    column,
+                    NodeColumn::Roles | NodeColumn::Gc | NodeColumn::Rejected
+                ))
+        })
         .collect()
 }
 
@@ -407,6 +469,15 @@ fn percent_text(value: Option<f64>) -> SharedString {
     }
 }
 
+/// A load average is a count of runnable tasks, not a percentage: it has no fixed top, and on a
+/// multi-core node 4 is not "full". Two decimals, as `uptime` prints it.
+fn load_text(value: Option<f64>) -> SharedString {
+    match value {
+        Some(value) => format!("{value:.2}").into(),
+        None => "—".into(),
+    }
+}
+
 fn rate_text(value: Option<f64>) -> SharedString {
     match value {
         Some(value) => Unit::PerSecond.value_text(value),
@@ -414,24 +485,28 @@ fn rate_text(value: Option<f64>) -> SharedString {
     }
 }
 
-/// The index table's columns, in display order. Compact mode drops both shard-count columns and
-/// keeps name, health, docs and storage.
+/// The index table's columns, in display order. Compact mode drops the shard counts and keeps
+/// name, health, docs, storage and both throughput columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IndexColumn {
     Name,
     Health,
     Docs,
     Storage,
+    Search,
+    Indexing,
     Primaries,
     Replicas,
 }
 
 impl IndexColumn {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Name,
         Self::Health,
         Self::Docs,
         Self::Storage,
+        Self::Search,
+        Self::Indexing,
         Self::Primaries,
         Self::Replicas,
     ];
@@ -442,6 +517,8 @@ impl IndexColumn {
             Self::Health => "health",
             Self::Docs => "docs",
             Self::Storage => "storage",
+            Self::Search => "search",
+            Self::Indexing => "indexing",
             Self::Primaries => "primaries",
             Self::Replicas => "replicas",
         }
@@ -453,6 +530,8 @@ impl IndexColumn {
             Self::Health => "Health",
             Self::Docs => "Docs",
             Self::Storage => "Storage",
+            Self::Search => "Search/s",
+            Self::Indexing => "Indexing/s",
             Self::Primaries => "Primary shards",
             Self::Replicas => "Replica shards",
         }
@@ -462,11 +541,11 @@ impl IndexColumn {
     /// rather than page layout, so they do not use the rem scale.
     fn width(self) -> Pixels {
         match self {
-            Self::Name => px(240.),
+            Self::Name => px(220.),
             Self::Health => px(80.),
-            Self::Docs => px(96.),
-            Self::Storage => px(96.),
-            Self::Primaries | Self::Replicas => px(110.),
+            Self::Docs | Self::Storage => px(96.),
+            Self::Search | Self::Indexing => px(84.),
+            Self::Primaries | Self::Replicas => px(96.),
         }
     }
 
@@ -484,6 +563,8 @@ impl IndexColumn {
                 .map(crate::targets::format_size)
                 .unwrap_or_else(|| "—".to_string())
                 .into(),
+            Self::Search => rate_text(row.search_per_sec),
+            Self::Indexing => rate_text(row.indexing_per_sec),
             Self::Primaries => shard_text(row.primary_shards),
             Self::Replicas => shard_text(row.replica_shards),
         }
@@ -738,7 +819,7 @@ impl<T> Endpoint<T> {
 struct Fetched {
     health: Option<Result<HealthSample, FetchFailure>>,
     nodes: Option<Result<Vec<NodeSample>, FetchFailure>>,
-    stats: Option<Result<Vec<IndexStatsRow>, FetchFailure>>,
+    stats: Option<Result<StatsSample, FetchFailure>>,
     index_health: Option<Result<HashMap<String, IndexHealth>, FetchFailure>>,
     /// Whether this tick tried either slow endpoint, and so resets the slow clock.
     slow_attempted: bool,
@@ -774,13 +855,16 @@ pub struct Monitoring {
     in_flight: bool,
     health: Endpoint<HealthSample>,
     nodes: Endpoint<Vec<NodeSample>>,
-    stats: Endpoint<Vec<IndexStatsRow>>,
+    stats: Endpoint<StatsSample>,
     index_health: Endpoint<HashMap<String, IndexHealth>>,
     /// How many fast ticks remain before the next slow tick. Zero means the next tick is slow,
     /// which is how a start, resume or interval change gets index data immediately. Counting ticks
     /// rather than wall-clock time keeps the slow rhythm tied to the fast one, as designed.
     slow_countdown: u32,
     samples: VecDeque<es_client::monitoring::ClusterSample>,
+    /// Per-index throughput from the last two slow samples, keyed by index name. Kept beside the
+    /// merged rows because a failed slow call must not erase the last known rates.
+    index_rates: HashMap<String, IndexRate>,
     /// Merged index rows from the last slow tick, before the filter is applied. The index table
     /// reads the filtered subset so a keystroke never re-merges the two responses.
     index_rows: Vec<IndexRow>,
@@ -847,6 +931,7 @@ impl Monitoring {
             index_health: Endpoint::default(),
             slow_countdown: 0,
             samples: VecDeque::new(),
+            index_rates: HashMap::new(),
             index_rows: Vec::new(),
             node_table,
             index_table,
@@ -897,6 +982,7 @@ impl Monitoring {
         self.index_health = Endpoint::default();
         self.slow_countdown = 0;
         self.samples.clear();
+        self.index_rates.clear();
         self.index_rows.clear();
         let empty = self.node_empty_message();
         self.node_table.update(cx, |state, cx| {
@@ -1019,6 +1105,9 @@ impl Monitoring {
         let nodes_arrived = fetched.nodes.is_some();
         let previous_nodes = self.nodes.data.clone();
         let previous_at = self.nodes.last_success;
+        let stats_arrived = fetched.stats.as_ref().is_some_and(Result::is_ok);
+        let previous_stats = self.stats.data.clone();
+        let previous_stats_at = self.stats.last_success;
         let at = SystemTime::now();
         if let Some(result) = fetched.health {
             self.health.apply(result, at);
@@ -1039,6 +1128,15 @@ impl Monitoring {
         }
         if nodes_arrived {
             self.sync_nodes(previous_nodes.as_deref(), previous_at, at, cx);
+        }
+        if stats_arrived {
+            let elapsed = previous_stats_at.and_then(|previous| at.duration_since(previous).ok());
+            self.index_rates = match (previous_stats.as_ref(), elapsed, self.stats.data.as_ref()) {
+                (Some(previous), Some(elapsed), Some(current)) => {
+                    index_rates(&previous.rows, &current.rows, elapsed)
+                }
+                _ => HashMap::new(),
+            };
         }
         if fetched.slow_attempted {
             // The slow tick itself counts as tick zero; the next one is six fast ticks away.
@@ -1081,10 +1179,19 @@ impl Monitoring {
     /// kept independently, so one failing slow call still leaves the other side of the table
     /// visible; the columns the failed call would supply read `—`.
     fn sync_indices(&mut self, cx: &mut Context<Self>) {
+        let stats = self.stats.data.clone().unwrap_or_default();
         let mut rows = merge_indices(
-            self.stats.data.clone().unwrap_or_default(),
+            stats.rows,
             self.index_health.data.clone().unwrap_or_default(),
         );
+        // The merge rebuilds rows from the responses; the rates belong to the last two slow
+        // samples and are attached after it, so one failed `_stats` call keeps the previous ones.
+        for row in &mut rows {
+            if let Some(rate) = self.index_rates.get(&row.name) {
+                row.indexing_per_sec = rate.indexing_per_sec;
+                row.search_per_sec = rate.search_per_sec;
+            }
+        }
         sort_indices(&mut rows);
         self.index_rows = rows;
         self.refresh_index_rows(cx);
@@ -1384,6 +1491,7 @@ impl Monitoring {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let data = self.health.data.as_ref();
+        let totals = self.stats.data.as_ref();
         let (status, color) = match data.map(|h| h.status).unwrap_or(HealthStatus::Unknown) {
             HealthStatus::Green => ("Green", theme.success),
             HealthStatus::Yellow => ("Yellow", theme.warning),
@@ -1407,6 +1515,14 @@ impl Monitoring {
                     muted,
                 ));
             }
+            if let Some(percent) = health.active_shards_percent {
+                metrics.push(metric(
+                    "Active",
+                    format!("{percent:.0}%"),
+                    theme.foreground,
+                    muted,
+                ));
+            }
             if let Some(unassigned) = health.unassigned_shards {
                 let color = if unassigned > 0 {
                     theme.warning
@@ -1414,6 +1530,32 @@ impl Monitoring {
                     theme.foreground
                 };
                 metrics.push(metric("Unassigned", unassigned.to_string(), color, muted));
+            }
+            // A moving shard is a notable event; zero is the normal state and would only add
+            // noise to a band that is already dense.
+            for (label, count) in [
+                ("Relocating", health.relocating_shards),
+                ("Initializing", health.initializing_shards),
+            ] {
+                if let Some(count) = count.filter(|count| *count > 0) {
+                    metrics.push(metric(label, count.to_string(), theme.warning, muted));
+                }
+            }
+            if let Some(docs) = totals.and_then(|stats| stats.total_docs) {
+                metrics.push(metric(
+                    "Docs",
+                    count_text(Some(docs)).to_string(),
+                    theme.foreground,
+                    muted,
+                ));
+            }
+            if let Some(bytes) = totals.and_then(|stats| stats.total_store_bytes) {
+                metrics.push(metric(
+                    "Storage",
+                    crate::targets::format_size(bytes),
+                    theme.foreground,
+                    muted,
+                ));
             }
             if let Some(pending) = health.pending_tasks.filter(|pending| *pending > 0) {
                 metrics.push(metric(
@@ -1433,8 +1575,17 @@ impl Monitoring {
                 if let Some(shards) = health.active_shards {
                     parts.push(format!("{shards} active shards"));
                 }
+                if let Some(percent) = health.active_shards_percent {
+                    parts.push(format!("{percent:.0}% active"));
+                }
                 if let Some(unassigned) = health.unassigned_shards {
                     parts.push(format!("{unassigned} unassigned"));
+                }
+                if let Some(docs) = totals.and_then(|stats| stats.total_docs) {
+                    parts.push(format!("{} documents", count_text(Some(docs))));
+                }
+                if let Some(bytes) = totals.and_then(|stats| stats.total_store_bytes) {
+                    parts.push(format!("{} stored", crate::targets::format_size(bytes)));
                 }
                 parts.join("; ")
             }
@@ -1559,13 +1710,15 @@ impl Monitoring {
                             .flex()
                             .flex_col()
                             .gap_2()
+                            .child(self.render_vitals(&series, now, surfaces, cx))
                             .child(
                                 div()
-                                    .id("monitoring-charts")
+                                    .id("monitoring-latency")
+                                    .test_support()
                                     .flex()
                                     .flex_wrap()
                                     .gap_2()
-                                    .children(ChartKind::ALL.map(|kind| {
+                                    .children(ChartKind::LATENCY.map(|kind| {
                                         self.render_chart(kind, &series, now, surfaces, cx)
                                     })),
                             )
@@ -1791,9 +1944,253 @@ impl Monitoring {
             .child(window)
     }
 
-    /// One card: the heading names the metric and aggregation, the top-right corner the newest
-    /// value, and the plot fills the rest. A chart is only drawn from two points; with fewer it
-    /// shows why, so a single sample never looks like a flat trend.
+    /// The metrics band: five equal cards in one rounded strip, separated by hairlines. Each card
+    /// carries the same hierarchy — a colour dot and name, the newest figure, one secondary
+    /// reading, then a sparkline that fills the card's lower half. The curves deliberately have no
+    /// axes: the band answers "how is the cluster doing at a glance"; the latency charts below
+    /// keep axes for reading exact values.
+    fn render_vitals(
+        &self,
+        series: &ChartSeries,
+        now: SystemTime,
+        surfaces: Surfaces,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        div()
+            .id("monitoring-vitals")
+            .test_support()
+            .flex()
+            .flex_none()
+            .h(px(190.))
+            .min_w_0()
+            .rounded(theme.radius_lg)
+            .bg(surfaces.panel)
+            .overflow_hidden()
+            .children(
+                ChartKind::VITALS
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, kind)| {
+                        div()
+                            .id(format!("monitoring-chart-{}", kind.slug()))
+                            .test_support()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .when(index > 0, |card| card.border_l_1().border_color(border))
+                            .child(self.render_vital_face(kind, series, cx))
+                            .child(self.render_sparkline(kind, series, now, cx))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// A card's text: dot + name, the newest figure with a smaller unit, and one reading that
+    /// gives the figure context (load under CPU, used/max under heap, and so on).
+    fn render_vital_face(
+        &self,
+        kind: ChartKind,
+        series: &ChartSeries,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let color = chart_color(kind, theme);
+        let unit = kind.unit();
+        let points = kind.points(series);
+        let latest = points.last().map(|point| point.value);
+        let latest_text = latest
+            .map(|value| unit.value_text(value))
+            .unwrap_or_else(|| "—".into());
+        let (figure, suffix) = latest
+            .map(|value| unit.figure(value))
+            .unwrap_or_else(|| ("—".to_string(), ""));
+        let scale_domain = unit.domain_max().unwrap_or_else(|| rate_domain_max(points));
+        let scale = unit.value_text(scale_domain);
+        let reading = self.vital_reading(kind, series);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .pt_3()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().flex_none().size(px(6.)).rounded_full().bg(color))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(kind.title()),
+                    )
+                    .child(div().flex_1())
+                    .child(div().flex_none().text_xs().text_color(muted).child(scale)),
+            )
+            .child(
+                div()
+                    .id(format!("monitoring-vital-{}-value", kind.slug()))
+                    .aria_label(latest_text)
+                    .test_support()
+                    .flex()
+                    .items_baseline()
+                    .gap_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .text_size(px(30.))
+                            .font_weight(FontWeight(330.))
+                            .text_color(theme.foreground)
+                            .child(figure),
+                    )
+                    .child(div().text_sm().text_color(muted).child(suffix)),
+            )
+            .child(
+                div()
+                    .id(format!("monitoring-vital-{}-reading", kind.slug()))
+                    .aria_label(reading.clone())
+                    .test_support()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(reading),
+            )
+            .into_any_element()
+    }
+
+    /// The line under a card's figure. Percent cards read from the node that is under the most
+    /// pressure for that metric, matching the curve; throughput cards state the average latency
+    /// of the interval, which the rate alone does not show.
+    fn vital_reading(&self, kind: ChartKind, series: &ChartSeries) -> SharedString {
+        let nodes = self.nodes.data.as_deref().unwrap_or_default();
+        match kind {
+            ChartKind::Cpu => worst_node(nodes, |node| node.cpu_percent)
+                .and_then(|node| node.load_average)
+                .map(|load| format!("load {load:.2}"))
+                .unwrap_or_else(|| "load —".to_string())
+                .into(),
+            ChartKind::Heap => worst_node(nodes, NodeSample::heap_used_percent)
+                .and_then(|node| Some((node.heap_used_bytes?, node.heap_max_bytes?)))
+                .map(|(used, max)| {
+                    format!(
+                        "{} / {}",
+                        crate::targets::format_size(used),
+                        crate::targets::format_size(max)
+                    )
+                })
+                .unwrap_or_else(|| "—".to_string())
+                .into(),
+            ChartKind::Disk => worst_node(nodes, NodeSample::disk_used_percent)
+                .and_then(|node| node.disk_available_bytes)
+                .map(|free| format!("{} free", crate::targets::format_size(free)))
+                .unwrap_or_else(|| "—".to_string())
+                .into(),
+            ChartKind::Indexing => latency_reading(&series.indexing_latency),
+            ChartKind::Search => latency_reading(&series.search_latency),
+            ChartKind::IndexingLatency | ChartKind::SearchLatency => "".into(),
+        }
+    }
+
+    /// The sparkline under a card's text. Two points are the minimum for a curve; with fewer the
+    /// card says why, exactly as the charts did before the band existed.
+    fn render_sparkline(
+        &self,
+        kind: ChartKind,
+        series: &ChartSeries,
+        now: SystemTime,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let color = chart_color(kind, theme);
+        let unit = kind.unit();
+        let points = kind.points(series);
+        let latest_text = points
+            .last()
+            .map(|point| unit.value_text(point.value))
+            .unwrap_or_else(|| "—".into());
+        let message = self.empty_chart_message(kind, points);
+        let chart = (points.len() >= 2).then(|| {
+            let data = points.to_vec();
+            let max = unit.domain_max().unwrap_or_else(|| rate_domain_max(&data));
+            AreaChart::new(data)
+                .id(format!("monitoring-chart-{}-line", kind.slug()))
+                .accessibility_label(chart_label(kind, self.window, &latest_text))
+                .name(kind.title())
+                .interactive(true)
+                .x(move |point| ago_label(point.at, now))
+                .y(|point| point.value)
+                .tooltip_title(move |point| age_text(point.at, now).into())
+                .tooltip_value(move |_, _, value| unit.value_text(value))
+                .stroke(color)
+                .fill(linear_gradient(
+                    180.,
+                    linear_color_stop(color.opacity(0.28), 0.0),
+                    linear_color_stop(color.opacity(0.0), 1.0),
+                ))
+                .natural()
+                .x_axis(false)
+                .y_axis(false)
+                .grid(false)
+                .y_domain(0.0, max)
+                .appear_key(self.window.as_secs())
+        });
+        let scale_line = div().flex_none().mx_2().h(px(1.)).bg(linear_gradient(
+            90.,
+            linear_color_stop(color.opacity(0.0), 0.0),
+            linear_color_stop(color.opacity(0.22), 1.0),
+        ));
+        let body = match chart {
+            Some(chart) => div()
+                .id(format!("monitoring-chart-{}-plot", kind.slug()))
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .px_2()
+                .pb_2()
+                .child(chart)
+                .into_any_element(),
+            None => div()
+                .id(format!("monitoring-chart-{}-empty", kind.slug()))
+                .aria_label(message.clone())
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().text_xs().text_color(muted).child(message))
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(scale_line)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// One larger chart with axes, used for the latency pair. The heading names the metric and
+    /// aggregation, the top-right corner the newest value, and the plot fills the rest. A chart is
+    /// only drawn from two points; with fewer it shows why, so a single sample never looks like a
+    /// flat trend.
     fn render_chart(
         &self,
         kind: ChartKind,
@@ -1804,13 +2201,7 @@ impl Monitoring {
     ) -> gpui_kit::AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let color = match kind {
-            ChartKind::Cpu => theme.chart_1,
-            ChartKind::Heap => theme.chart_2,
-            ChartKind::Disk => theme.chart_3,
-            ChartKind::Indexing => theme.chart_4,
-            ChartKind::Search => theme.chart_5,
-        };
+        let color = chart_color(kind, theme);
         let points = kind.points(series);
         let unit = kind.unit();
         let latest_text = points
@@ -1840,9 +2231,9 @@ impl Monitoring {
                 .appear_key(self.window.as_secs());
             match unit {
                 Unit::Percent => chart.y_domain(0.0, 100.0),
-                // Throughput has no natural ceiling; fit the window's peak from a zero baseline
-                // so an idle cluster still has a visible scale.
-                Unit::PerSecond => chart.y_domain(0.0, max),
+                // Throughput and latency have no natural ceiling; fit the window's peak from a
+                // zero baseline so an idle cluster still has a visible scale.
+                Unit::PerSecond | Unit::Milliseconds => chart.y_domain(0.0, max),
             }
         });
         let body = match chart {
@@ -1902,8 +2293,9 @@ impl Monitoring {
         if points.is_empty() {
             if self.samples.is_empty() {
                 "Waiting for the first sample."
-            } else if kind.unit() == Unit::PerSecond && self.samples.len() == 1 {
-                // A rate needs the sample before this one; a single counter value has no rate.
+            } else if kind.unit() != Unit::Percent && self.samples.len() == 1 {
+                // A rate or an interval latency needs the sample before this one; a single
+                // counter value has neither.
                 "Waiting for two samples."
             } else {
                 "No data in this window."
@@ -2051,6 +2443,18 @@ fn chart_series(samples: &VecDeque<ClusterSample>, window: Duration) -> ChartSer
                         value,
                     });
                 }
+                if let Some(value) = rates.indexing_latency_ms {
+                    series.indexing_latency.push(ChartPoint {
+                        at: sample.at,
+                        value,
+                    });
+                }
+                if let Some(value) = rates.search_latency_ms {
+                    series.search_latency.push(ChartPoint {
+                        at: sample.at,
+                        value,
+                    });
+                }
             }
         }
         previous = Some(sample);
@@ -2075,8 +2479,11 @@ fn node_rows(
                 name: node.name.clone().unwrap_or_else(|| node.id.clone()).into(),
                 roles: node.roles.join(", ").into(),
                 cpu: finite(node.cpu_percent),
+                load: finite(node.load_average),
                 heap: finite(node.heap_used_percent()),
                 disk: finite(node.disk_used_percent()),
+                gc: rate.and_then(|rate| finite(rate.gc_percent)),
+                rejected: rate.and_then(|rate| finite(rate.rejected_per_sec)),
                 indexing: rate.and_then(|rate| finite(rate.indexing_per_sec)),
                 search: rate.and_then(|rate| finite(rate.search_per_sec)),
             }
@@ -2160,6 +2567,42 @@ fn rate_domain_max(points: &[ChartPoint]) -> f64 {
         .filter(|value| value.is_finite())
         .fold(0.0, f64::max)
         .max(1.0)
+}
+
+/// Each metric keeps one theme colour across the band and its latency chart, so a green line
+/// always means indexing and a pink one always means search.
+fn chart_color(kind: ChartKind, theme: &gpui_kit::component::Theme) -> Hsla {
+    match kind {
+        ChartKind::Cpu => theme.chart_1,
+        ChartKind::Heap => theme.chart_2,
+        ChartKind::Disk => theme.chart_3,
+        ChartKind::Indexing | ChartKind::IndexingLatency => theme.chart_4,
+        ChartKind::Search | ChartKind::SearchLatency => theme.chart_5,
+    }
+}
+
+/// The node with the highest value for `metric`, ignoring missing and non-finite values. The
+/// band's readings use the same "worst node" rule as its curves.
+fn worst_node(
+    nodes: &[NodeSample],
+    metric: impl Fn(&NodeSample) -> Option<f64>,
+) -> Option<&NodeSample> {
+    nodes
+        .iter()
+        .filter_map(|node| {
+            metric(node)
+                .filter(|value| value.is_finite())
+                .map(|value| (value, node))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, node)| node)
+}
+
+fn latency_reading(points: &[ChartPoint]) -> SharedString {
+    match points.last() {
+        Some(point) => format!("avg {}", Unit::Milliseconds.value_text(point.value)).into(),
+        None => "avg —".into(),
+    }
 }
 
 /// The endpoints of one tick. They are independent: a failed health call still lets node stats
@@ -2271,7 +2714,7 @@ fn parse_nodes_body(body: &str) -> Result<Vec<NodeSample>, FetchFailure> {
 
 /// An index stats response always carries an `indices` object, empty on a cluster with no index.
 /// Requiring it keeps a malformed body from reading as a cluster with no indices.
-fn parse_stats_body(body: &str) -> Result<Vec<IndexStatsRow>, FetchFailure> {
+fn parse_stats_body(body: &str) -> Result<StatsSample, FetchFailure> {
     let value: serde_json::Value = serde_json::from_str(body)
         .map_err(|_| FetchFailure::Transient("the index stats response was not JSON".into()))?;
     if !value
@@ -2282,7 +2725,7 @@ fn parse_stats_body(body: &str) -> Result<Vec<IndexStatsRow>, FetchFailure> {
             "the index stats response had no indices".into(),
         ));
     }
-    Ok(parse_indices_stats(body))
+    Ok(parse_stats(body))
 }
 
 /// Per-index health is filtered to `indices`, so that key is the whole body. The same shape check
@@ -2304,6 +2747,7 @@ fn parse_index_health_body(body: &str) -> Result<HashMap<String, IndexHealth>, F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use es_client::monitoring::IndexStatsRow;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, size};
 
@@ -2391,6 +2835,14 @@ mod tests {
                 page.window_active = true;
                 page.health.apply(Ok(sample()), SystemTime::now());
                 page.nodes.apply(Ok(Vec::new()), SystemTime::now());
+                page.stats.apply(
+                    Ok(StatsSample {
+                        total_docs: Some(15),
+                        total_store_bytes: Some(150),
+                        ..StatsSample::default()
+                    }),
+                    SystemTime::now(),
+                );
                 cx.notify();
             });
             window.render_frame(cx);
@@ -2405,6 +2857,9 @@ mod tests {
                 .to_string();
             assert!(summary.contains("3 nodes"), "{summary}");
             assert!(summary.contains("42 active shards"), "{summary}");
+            assert!(summary.contains("100% active"), "{summary}");
+            assert!(summary.contains("15 documents"), "{summary}");
+            assert!(summary.contains("150B stored"), "{summary}");
             assert!(window.try_find("monitoring-issues").is_none());
 
             page.update(cx, |page, cx| {
@@ -2661,6 +3116,162 @@ mod tests {
     }
 
     #[test]
+    fn charts_weight_latency_by_operation_count() {
+        let now = SystemTime::now();
+        let later = now + Duration::from_secs(5);
+        let zeros = |id: &str| NodeSample {
+            id: id.into(),
+            indexing_total: Some(0),
+            indexing_time_millis: Some(0),
+            search_total: Some(0),
+            search_time_millis: Some(0),
+            ..NodeSample::default()
+        };
+        let mut samples = VecDeque::new();
+        samples.push_back(cluster_sample(now, vec![zeros("a"), zeros("b")]));
+        samples.push_back(cluster_sample(
+            later,
+            vec![
+                NodeSample {
+                    // 10 operations in 100 ms.
+                    indexing_total: Some(10),
+                    indexing_time_millis: Some(100),
+                    search_total: Some(10),
+                    search_time_millis: Some(100),
+                    ..zeros("a")
+                },
+                NodeSample {
+                    // 90 operations in 90 ms.
+                    indexing_total: Some(90),
+                    indexing_time_millis: Some(90),
+                    search_total: Some(90),
+                    search_time_millis: Some(90),
+                    ..zeros("b")
+                },
+            ],
+        ));
+
+        let series = chart_series(&samples, Duration::from_secs(300));
+        assert_eq!(series.indexing_latency.len(), 1);
+        assert_eq!(
+            series.indexing_latency[0].value, 1.9,
+            "190 ms over 100 operations, not the mean of the nodes' averages"
+        );
+        assert_eq!(series.search_latency[0].value, 1.9);
+    }
+
+    /// The band's figures and readings come from the newest sample: the worst node for
+    /// percentages, the cluster sum for throughput, and the previous interval for latency.
+    #[gpui_kit::test]
+    fn the_band_shows_the_newest_figure_and_one_reading(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            let now = SystemTime::now();
+            page.update(cx, |page, cx| {
+                let nodes = vec![NodeSample {
+                    id: "a".into(),
+                    cpu_percent: Some(80.0),
+                    load_average: Some(2.5),
+                    heap_percent: Some(60.0),
+                    heap_used_bytes: Some(100),
+                    heap_max_bytes: Some(200),
+                    disk_total_bytes: Some(100),
+                    disk_available_bytes: Some(10),
+                    indexing_total: Some(100),
+                    search_total: Some(1_000),
+                    ..NodeSample::default()
+                }];
+                page.health.apply(Ok(sample()), now);
+                page.nodes.apply(Ok(nodes.clone()), now);
+                page.push_sample(cluster_sample(now, nodes.clone()));
+                page.push_sample(cluster_sample(
+                    now + Duration::from_secs(5),
+                    vec![NodeSample {
+                        indexing_total: Some(150),
+                        search_total: Some(1_020),
+                        ..nodes[0].clone()
+                    }],
+                ));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("monitoring-vital-cpu-value").label(),
+                Some("80%")
+            );
+            assert_eq!(
+                window.find("monitoring-vital-heap-value").label(),
+                Some("60%")
+            );
+            assert_eq!(
+                window.find("monitoring-vital-disk-value").label(),
+                Some("90%")
+            );
+            assert_eq!(
+                window.find("monitoring-vital-indexing-value").label(),
+                Some("10/s")
+            );
+            assert_eq!(
+                window.find("monitoring-vital-search-value").label(),
+                Some("4.0/s")
+            );
+            assert_eq!(
+                window.find("monitoring-vital-cpu-reading").label(),
+                Some("load 2.50")
+            );
+            assert_eq!(
+                window.find("monitoring-vital-heap-reading").label(),
+                Some("100B / 200B")
+            );
+            assert_eq!(
+                window.find("monitoring-vital-disk-reading").label(),
+                Some("10B free")
+            );
+            assert_eq!(
+                window.find("monitoring-vital-indexing-reading").label(),
+                Some("avg —"),
+                "one rate point has no service time to average"
+            );
+
+            // The five cards share a band; the two latency charts sit below it.
+            let cpu = window.find("monitoring-chart-cpu");
+            let search = window.find("monitoring-chart-search");
+            assert_eq!(
+                cpu.bounds().origin.y,
+                search.bounds().origin.y,
+                "the band is one row"
+            );
+            assert!(search.bounds().origin.x > cpu.bounds().origin.x);
+            for (slug, id) in [
+                ("cpu", "monitoring-chart-cpu"),
+                ("heap", "monitoring-chart-heap"),
+                ("disk", "monitoring-chart-disk"),
+                ("indexing", "monitoring-chart-indexing"),
+                ("search", "monitoring-chart-search"),
+            ] {
+                let card = window.find(id);
+                assert!(
+                    card.bounds().size.width >= px(100.),
+                    "{slug} collapses in the band"
+                );
+                assert_eq!(
+                    card.bounds().size.height,
+                    px(190.),
+                    "{slug} fills the band's height"
+                );
+            }
+            assert!(
+                window
+                    .try_find("monitoring-chart-indexing-latency-empty")
+                    .is_some(),
+                "latency waits for its own pair of samples"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn the_chart_window_is_measured_from_the_newest_sample() {
         let start = SystemTime::now();
         let second = start + Duration::from_secs(5);
@@ -2905,19 +3516,48 @@ mod tests {
         assert_eq!(NodeColumn::Name.text(&rows[2]), "gamma");
     }
 
+    /// Load comes straight from the sample; GC and rejections are interval ratios, so the first
+    /// sample has neither and says so instead of showing a zero.
     #[test]
-    fn the_compact_columns_drop_only_roles() {
+    fn node_rows_report_load_gc_and_rejections() {
+        let before = vec![NodeSample {
+            gc_time_millis: Some(100),
+            rejected_total: Some(10),
+            ..named("a", "Alpha")
+        }];
+        let after = vec![NodeSample {
+            load_average: Some(1.5),
+            gc_time_millis: Some(600),
+            rejected_total: Some(30),
+            ..named("a", "Alpha")
+        }];
+        let rates = node_rates(&before, &after, Duration::from_secs(5));
+        let rows = node_rows(&after, &rates);
+        assert_eq!(NodeColumn::Load.text(&rows[0]), "1.50");
+        assert_eq!(NodeColumn::Gc.text(&rows[0]), "10%", "500 ms in 5000 ms");
+        assert_eq!(NodeColumn::Rejected.text(&rows[0]), "4.0/s");
+
+        let first = node_rows(&after, &HashMap::new());
+        assert_eq!(NodeColumn::Load.text(&first[0]), "1.50");
+        assert_eq!(NodeColumn::Gc.text(&first[0]), "—");
+        assert_eq!(NodeColumn::Rejected.text(&first[0]), "—");
+    }
+
+    #[test]
+    fn the_compact_columns_drop_the_pressure_history() {
         assert_eq!(node_columns(false), NodeColumn::ALL.to_vec());
         assert_eq!(
             node_columns(true),
             vec![
                 NodeColumn::Name,
                 NodeColumn::Cpu,
+                NodeColumn::Load,
                 NodeColumn::Heap,
                 NodeColumn::Disk,
                 NodeColumn::Indexing,
                 NodeColumn::Search,
-            ]
+            ],
+            "roles, GC and rejections give way; load stays beside CPU"
         );
     }
 
@@ -2985,8 +3625,8 @@ mod tests {
                     delegate.cell_label(0, 1, cx).as_deref(),
                     Some("data, ingest")
                 );
-                assert_eq!(delegate.cell_label(0, 5, cx).as_deref(), Some("10/s"));
-                assert_eq!(delegate.cell_label(0, 6, cx).as_deref(), Some("4.0/s"));
+                assert_eq!(delegate.cell_label(0, 8, cx).as_deref(), Some("10/s"));
+                assert_eq!(delegate.cell_label(0, 9, cx).as_deref(), Some("4.0/s"));
             });
         })
         .unwrap();
@@ -3042,7 +3682,10 @@ mod tests {
                 IndexColumn::Health,
                 IndexColumn::Docs,
                 IndexColumn::Storage,
-            ]
+                IndexColumn::Search,
+                IndexColumn::Indexing,
+            ],
+            "throughput is what a narrow window is most often opened for"
         );
     }
 
@@ -3050,7 +3693,7 @@ mod tests {
     fn bad_index_bodies_are_failures_not_empty_clusters() {
         assert!(parse_stats_body("not json").is_err());
         assert!(parse_stats_body("{}").is_err());
-        assert_eq!(parse_stats_body(r#"{"indices":{}}"#).unwrap().len(), 0);
+        assert_eq!(parse_stats_body(r#"{"indices":{}}"#).unwrap().rows.len(), 0);
         assert!(parse_index_health_body("[]").is_err());
         assert!(parse_index_health_body(r#"{"cluster_name":"x"}"#).is_err());
         assert!(
@@ -3075,7 +3718,7 @@ mod tests {
                 Fetched {
                     health: None,
                     nodes: None,
-                    stats: Some(Ok(Vec::new())),
+                    stats: Some(Ok(StatsSample::default())),
                     index_health: Some(Ok(HashMap::new())),
                     slow_attempted: true,
                 },
@@ -3126,18 +3769,23 @@ mod tests {
             let now = SystemTime::now();
             page.update(cx, |page, cx| {
                 page.stats.apply(
-                    Ok(vec![
-                        IndexStatsRow {
-                            name: "logs-000001".into(),
-                            docs: Some(2_500_000),
-                            store_bytes: Some(2 * 1024 * 1024),
-                        },
-                        IndexStatsRow {
-                            name: "metrics".into(),
-                            docs: Some(15_000),
-                            store_bytes: Some(1024),
-                        },
-                    ]),
+                    Ok(StatsSample {
+                        rows: vec![
+                            IndexStatsRow {
+                                name: "logs-000001".into(),
+                                docs: Some(2_500_000),
+                                store_bytes: Some(2 * 1024 * 1024),
+                                ..IndexStatsRow::default()
+                            },
+                            IndexStatsRow {
+                                name: "metrics".into(),
+                                docs: Some(15_000),
+                                store_bytes: Some(1024),
+                                ..IndexStatsRow::default()
+                            },
+                        ],
+                        ..StatsSample::default()
+                    }),
                     now,
                 );
                 let mut health = HashMap::new();
@@ -3191,8 +3839,13 @@ mod tests {
                 assert_eq!(delegate.cell_label(0, 1, cx).as_deref(), Some("Yellow"));
                 assert_eq!(delegate.cell_label(0, 2, cx).as_deref(), Some("2.5M"));
                 assert_eq!(delegate.cell_label(0, 3, cx).as_deref(), Some("2.00MB"));
-                assert_eq!(delegate.cell_label(0, 4, cx).as_deref(), Some("3"));
-                assert_eq!(delegate.cell_label(0, 5, cx).as_deref(), Some("1"));
+                assert_eq!(
+                    delegate.cell_label(0, 4, cx).as_deref(),
+                    Some("—"),
+                    "no slow sample has paired yet, so there is no rate"
+                );
+                assert_eq!(delegate.cell_label(0, 6, cx).as_deref(), Some("3"));
+                assert_eq!(delegate.cell_label(0, 7, cx).as_deref(), Some("1"));
                 assert_eq!(delegate.cell_label(2, 0, cx).as_deref(), Some("orphan"));
                 assert_eq!(delegate.cell_label(2, 1, cx).as_deref(), Some("Red"));
                 assert_eq!(
@@ -3249,6 +3902,62 @@ mod tests {
     /// Either slow endpoint can fail alone: the table keeps the side that answered and says which
     /// half is missing. A forbidden slow endpoint offers its own Retry.
     #[gpui_kit::test]
+    fn the_index_table_keeps_the_last_known_throughput(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            let now = SystemTime::now();
+            page.update(cx, |page, cx| {
+                page.stats.apply(
+                    Ok(StatsSample {
+                        rows: vec![IndexStatsRow {
+                            name: "logs".into(),
+                            docs: Some(10),
+                            ..IndexStatsRow::default()
+                        }],
+                        ..StatsSample::default()
+                    }),
+                    now,
+                );
+                page.index_rates.insert(
+                    "logs".into(),
+                    IndexRate {
+                        indexing_per_sec: Some(4.0),
+                        search_per_sec: Some(2.0),
+                    },
+                );
+                page.sync_indices(cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            page.read_with(cx, |page, cx| {
+                let delegate = page.index_table.read(cx).delegate();
+                assert_eq!(delegate.cell_label(0, 4, cx).as_deref(), Some("2.0/s"));
+                assert_eq!(delegate.cell_label(0, 5, cx).as_deref(), Some("4.0/s"));
+            });
+
+            page.update(cx, |page, cx| {
+                page.stats
+                    .apply(Err(FetchFailure::Transient("HTTP 500".into())), now);
+                page.sync_indices(cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            page.read_with(cx, |page, cx| {
+                let delegate = page.index_table.read(cx).delegate();
+                assert_eq!(
+                    delegate.cell_label(0, 4, cx).as_deref(),
+                    Some("2.0/s"),
+                    "a failed slow call must not erase the last interval's rates"
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    /// Either slow endpoint can fail alone: the table keeps the side that answered and says which
+    /// half is missing. A forbidden slow endpoint offers its own Retry.
+    #[gpui_kit::test]
     fn a_broken_slow_endpoint_leaves_the_other_half_of_the_index_table(cx: &mut TestAppContext) {
         let (window, page) = page(cx);
         cx.update_window(window, |_, window, cx| {
@@ -3284,7 +3993,7 @@ mod tests {
                     Some("—"),
                     "no doc count without _stats"
                 );
-                assert_eq!(delegate.cell_label(0, 4, cx).as_deref(), Some("1"));
+                assert_eq!(delegate.cell_label(0, 6, cx).as_deref(), Some("1"));
             });
             let status = window
                 .find("monitoring-indices-status")
@@ -3323,8 +4032,8 @@ mod tests {
             window.activate_window();
             window.render_frame(cx);
             page.read_with(cx, |page, cx| {
-                assert_eq!(page.node_table.read(cx).delegate().columns_count(cx), 7);
-                assert_eq!(page.index_table.read(cx).delegate().columns_count(cx), 6);
+                assert_eq!(page.node_table.read(cx).delegate().columns_count(cx), 10);
+                assert_eq!(page.index_table.read(cx).delegate().columns_count(cx), 8);
             });
         })
         .unwrap();
@@ -3334,18 +4043,18 @@ mod tests {
             window.render_frame(cx);
             page.read_with(cx, |page, cx| {
                 let state = page.node_table.read(cx);
-                assert_eq!(state.delegate().columns_count(cx), 6);
+                assert_eq!(state.delegate().columns_count(cx), 7);
                 assert_eq!(
                     state.delegate().column(1, cx).key.to_string(),
                     "cpu",
-                    "roles is the column that leaves"
+                    "roles, GC and rejections leave first; load stays"
                 );
                 let state = page.index_table.read(cx);
-                assert_eq!(state.delegate().columns_count(cx), 4);
+                assert_eq!(state.delegate().columns_count(cx), 6);
                 assert_eq!(
                     state.delegate().column(3, cx).key.to_string(),
                     "storage",
-                    "both shard columns leave before storage"
+                    "the shard columns leave before throughput"
                 );
             });
         })
@@ -3355,8 +4064,8 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             page.read_with(cx, |page, cx| {
-                assert_eq!(page.node_table.read(cx).delegate().columns_count(cx), 7);
-                assert_eq!(page.index_table.read(cx).delegate().columns_count(cx), 6);
+                assert_eq!(page.node_table.read(cx).delegate().columns_count(cx), 10);
+                assert_eq!(page.index_table.read(cx).delegate().columns_count(cx), 8);
             });
         })
         .unwrap();

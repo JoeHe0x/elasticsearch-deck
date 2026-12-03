@@ -1,6 +1,6 @@
 # Monitoring 与顶层导航设计
 
-日期:2026-12-03。状态:**范围与优先级已按推荐方案确认(2026-12-03);`es-client` 解析、rail/`Page`、Monitoring 页骨架、快 tick、曲线网格、节点表、索引表与慢 tick、7.x / 8.x 真实响应 fixture 与 `it-cluster` 测试已实现;真实大集群与人工 UI 验证未开始。**
+日期:2026-12-03(真实窗口验证补充于 2026-12-04;Dashboard 扩充与 Argus 式指标带见 §15)。状态:**范围与优先级已按推荐方案确认;`es-client` 解析、rail/`Page`、Monitoring 页骨架、快 tick、曲线网格、节点表、索引表与慢 tick、7.x / 8.x 真实响应 fixture 与 `it-cluster` 测试已实现;真实窗口交互已验证(见 §14);指标带、延迟曲线与新增指标已实现并通过无头测试,真实窗口观感待复核(§15.6);真实大集群仍未测试。**
 依据:Elasticsearch 官方 `elasticsearch-specification`(逐文件核对,见 §3.1)、Elastic 官方 Stack Monitoring 文档(2026-12-03 读取)、Argus 仓库 README 与 `src-gpui/src/frontend/layout.rs` / `docs/design/charts.md`、本仓库 `es-client` / `es-deck` 现有代码、GPUI Kit `=0.12.0` 本地源码。凡标【未验证】的条目没有对照真实集群或实际渲染确认。
 
 ## 1. 目标与非目标
@@ -126,10 +126,12 @@ Argus(`Ray-lea/Argus`)是 Rust + GPUI Kit 的 Windows 任务管理器,界面与�
 
   | 位置 | 项 | 行为 |
   |---|---|---|
-  | 上 | Console | 切到现有编辑器/响应界面;选中态 |
-  | 上 | Monitoring | 切到本设计的页面;选中态 |
+  | 上 | Console(图标 Database) | 切到现有编辑器/响应界面;选中态 |
+  | 上 | Dashboard(图标 LayoutDashboard) | 切到本设计的页面;选中态 |
   | 下 | History | 打开现有 History 对话框 |
   | 下 | Settings | 打开现有 Settings 对话框 |
+
+- rail 的显示文案是 Dashboard,内部模块、Action 与 PRD 仍称 Monitoring;改名只影响界面文案,不改功能范围。
 
 - History / Settings 首版仍是对话框,不改成页面;rail 只负责打开它们,不显示持久选中态。这样改动最小,也不需要把两个现有界面拆成页面。
 - 快捷键:`Ctrl/Cmd+1` Console、`Ctrl/Cmd+2` Monitoring、`Ctrl/Cmd+3` History、`Ctrl/Cmd+4` Settings。键位常量沿用 `console.rs` 现有的 `cfg` 方式(macOS 用 `cmd-`,其他平台用 `ctrl-`)。
@@ -141,13 +143,18 @@ Argus(`Ray-lea/Argus`)是 Rust + GPUI Kit 的 Windows 任务管理器,界面与�
 
 ```
 ┌ rail ┬ 标题栏(连接 + 当前页眉) ─────────────────────────────┐
-│      ├ Monitoring 页头:  [采样间隔 ▾] [暂停] [刷新]  最后更新 ─┤
-│      ├ 健康带: [GREEN] 节点 3 · 分片 42/42 · 未分配 0 · 文档 1.2M│
-│      ├ 曲线网格: CPU | JVM 堆 | 磁盘 | 索引/秒 | 搜索/秒        │
-│      ├ 节点表: 名称 | 角色 | CPU | 堆 | 磁盘 | 索引/秒 | 搜索/秒 │
-│      └ 索引表: 名称 | 健康 | 文档数 | 存储 | 主/副分片            │
+│      ├ Dashboard 页头: [采样间隔 ▾] [暂停] [刷新] 最后更新 ────┤
+│      ├ 健康带: [GREEN] 节点 · 分片 · 活跃% · 未分配 · 文档 · 存储│
+│      ├ 指标带: CPU | JVM 堆 | 磁盘 | 索引/秒 | 搜索/秒          │
+│      ├ 延迟曲线: 索引延迟 | 搜索延迟(带坐标轴)                  │
+│      ├ 节点表: 名称 | 角色 | CPU | Load | 堆 | 磁盘 | GC | 拒绝  │
+│      │         | 索引/秒 | 搜索/秒                              │
+│      └ 索引表: 名称 | 健康 | 文档 | 存储 | 搜索/秒 | 索引/秒 | 分片│
 └────────────────────────────────────────────────────────────────┘
 ```
+
+- 指标带是五张等宽卡片,圆点 + 名称 + 量程、大数字 + 单位、一行次要读数、无坐标轴的面积 sparkline;构成参考 Argus,细节见 §15。
+- 延迟曲线保留坐标轴,与指标带共用右侧窗口选择(1 / 5 / 15 分钟)。
 
 - 页头右端显示最后一次成功采样的相对时间(如"Updated 12s ago");超过两个采样间隔没有成功数据时改成"Stale · updated …",不用红色装饰整个页面。选择相对时间而不是 `HH:MM:SS`,是为了不引入时区/时间格式化依赖,并与 History 的年龄标签保持一致(见 §10-11)。
 - 健康带的状态同时用颜色和文字;`green / yellow / red` 之外必须有 `unknown`,不能把解析失败当成 green。
@@ -579,3 +586,100 @@ status bar
   385,013 B / 5000 索引。debug 构建 30.5 / 50.7 / 20.2 ms,合并 5.6 ms;release 构建 12.8 / 14.3 /
   3.9 ms,合并 2.3 ms。这是单机测量,不是基准;真实大集群的响应大小、网络与 UI 渲染仍未测。
 
+## 14. 真实窗口人工验证(2026-12-04)
+
+环境:macOS(2x 显示)、debug 构建、窗口 1280×801;连接本机 Elasticsearch 8.19.25(单节点,Basic auth)。操作通过窗口级鼠标/键盘事件完成,Click 与键入均以窗口坐标发送。
+
+已确认(逐项实际操作):
+
+- 连接后状态栏显示 `127.0.0.1:9200 · elastic (Basic) · Elasticsearch 8.19.25`;健康带为 Green、1 个节点(1 data)、5 个活跃分片、0 未分配。
+- 第二个采样到达后 5 张曲线开始画线。磁盘卡片标 71%,按像素测量线位于 70.5%(72% 网格线下方 3.5 px),与 0–108% 的刻度一致,数值没有画错。
+- 索引表列出 5 个索引:`es-deck-demo` 为 102 docs / 28.2 KB,只在健康侧出现的系统索引统计列显示 `—`;过滤 `security` 后为 `1 of 5 indices`,切页往返后过滤值与数据仍在。
+- 暂停:页头改为 `Paused · updated Ns ago`,8 秒内数值不变;暂停时点 Refresh 会单次采样(时间重置)并保持暂停;Resume 后恢复自动采样。
+- 采样间隔 5s→2s 立即生效;慢 tick 的索引表按独立节奏更新。
+- 图表窗口切到 15 分钟时,累积约 10 分钟的数据按真实时间轴显示(-10m…now)。
+- 窗口失焦时停止采样:窗口未激活的 10 秒内,`nettop -p <pid>` 的进程累计字节数完全不变(1,280,534 / 26,265),即没有发出请求;重新激活后立即采样。
+- Console:发送 `DELETE no-such-index-xyz` 弹出确认框(标题、请求内容、Cancel / Delete),Cancel 关闭;只读模式下同一请求不弹框,显示通知 `Readonly is on` / `This request would change the cluster.`,响应区保持未执行。
+
+未验证或需要说明:
+
+- 确认框和只读通知在窗口失焦时会冻结在入场动画中途(截图中出现半透明、位置偏移或被窗口边缘裁切);窗口重新激活后显示正常。这是失焦不重绘的表现,不是请求逻辑问题。
+- 有一次 Escape 没有关闭确认框,当时窗口正处于上述失焦冻结状态;窗口稳定后点 Cancel 可正常关闭。Escape 关闭确认框仍待在焦点稳定时复核。
+- Monitoring 的滚动位置不随切页保留(数据、过滤与采样设置保留);属于体验差异,未改动。
+- 自动化每次操作后会把焦点还给原应用,因此没有做"窗口持续前台时连续采样"的长时间观测;已确认的是失焦停止、回到前台立即采样。
+- 验证中途页头一度显示 10s 与 Last 15m,并非本次操作所设(期间没有点这两个菜单);原因未定位,后续复核。
+- 窄窗口换行与高 DPI 缩放下的图表、表格手感仍未人工验证。
+
+
+## 15. Dashboard 扩充与 Argus 图表样式(2026-12-04)
+
+起因:用户要求参考 `Ray-lea/Argus` 的图表样式,并指出 Dashboard 功能过少。以下结论来自 2026-12-04 读取 Argus 源码与截图、本机 Elasticsearch 8.19.25 的真实响应,以及 Kibana / Cerebro 的现有界面。**本次没有复制 Argus 的代码、常量或资源**;只借鉴信息层级与图表构成。Argus 为 AGPL-3.0-or-later,本仓库为 `MIT OR Apache-2.0`。
+
+### 15.1 Argus 图表的构成(截图 + `src-gpui/src/frontend/pages/vitals.rs`)
+
+Argus 的指标带是一个圆角容器里的 5 张等宽卡片,卡片由纸面颜色分隔,没有独立边框:
+
+- 左上:6px 圆点 + 12px 次要色指标名;右上:11px 次要色量程上限(如 `100%`)。
+- 大数字:等宽数字、细字重,单位紧随其后且更小、更次要;例如 `41 %`、`12.3 / 32.0 GB`。
+- 一行次要读数:如 `3.94 GHz 75 °C 88 W`。
+- 曲线占卡片下半部,横向铺满;面积填充从顶部约 0.2 不透明度淡出到底部,线宽 1.5px,平滑曲线;没有坐标轴与网格;顶部有一条随曲线颜色淡入的量程线。
+- 不同指标用不同色相(CUP 蓝、内存紫、磁盘琥珀、网络绿、GPU 粉),深色/浅色各一套。
+
+采纳:卡片构成、大数字 + 单位的层级、次要读数、圆点 + 名称、量程标签、面积淡出、无坐标轴 sparkline、指标色相。
+不采纳:Argus 自研的纹理缓存/栅格化管线(理由同 §3.3);它的字体与 Windows 专用材质;精确的 128px 高度与 34px 字号等常量按本文档的布局重新取值。
+
+### 15.2 Elasticsearch 可补的只读指标(本机 8.19.25 响应核对)
+
+现有请求已经包含这些字段,只是解析/界面没用:
+
+| 指标 | 响应路径 | 用途 |
+|---|---|---|
+| 1 分钟负载 | `nodes.<id>.os.cpu.load_average.1m` | CPU 卡片次要读数;节点表 Load 列 |
+| 堆已用/上限 | `nodes.<id>.jvm.mem.heap_used_in_bytes` / `heap_max_in_bytes` | 堆卡片次要读数 `used / max` |
+| GC 时间/次数 | `nodes.<id>.jvm.gc.collectors.*.collection_time_in_millis` / `collection_count` | 节点表 GC% 列(两次采样间花在 GC 上的时间比例) |
+| 索引/搜索耗时 | `nodes.<id>.indices.indexing.index_time_in_millis` / `indices.search.query_time_in_millis` | 每次操作平均延迟曲线(增量耗时 ÷ 增量次数) |
+| 线程池拒绝 | `nodes.<id>.thread_pool.*.rejected` | 节点表 Rejected/s 列 |
+| 集群文档/存储合计 | `_stats` 的 `_all.total.docs.count` / `_all.total.store.size_in_bytes` | 健康带 Docs / Storage |
+
+说明:
+
+- 不新增接口。`_nodes/stats/os,jvm,fs,indices,thread_pool` 与 `_stats/docs,store,indexing,search` 已经返回上述全部字段。
+- 不使用 `_cluster/stats`:索引数、分片数已有来源,文档/存储可从同一次 `_stats` 的 `_all` 取得,没必要为合计多发一个重请求。
+- 延迟按集群加权:先分别累加所有节点的耗时增量与次数增量,再相除;不平均各节点的百分比,否则一个空闲节点会稀释热点节点的延迟。
+- 增量为 0 时延迟没有定义(没有操作),留空而不是记 0;GC% 与 Rejected/s 同样需要两次采样,首次采样显示 `—`。
+- 线程池拒绝数只求和 `rejected`,不区分 pool;节点表列名写 `Rejected/s`,累计值不展示,避免把自启动以来的累计数当成当前压力。
+
+### 15.3 同类产品对照
+
+- **Kibana Stack Monitoring · Cluster overview**:健康、节点、分片、文档、存储,配 indexing rate、search rate、indexing latency、search latency 四张时间曲线;告警与分片明细在下一层。采纳前六项与两张延迟曲线;不采纳告警与下钻。
+- **Cerebro · Overview**:每个节点一行,用 heap / disk / cpu / load 四条进度条表达压力,未分配分片在顶部用一行警示。采纳按节点展示负载与 GC/拒绝;不采纳分片拖动/重分配(PRD 5.11 非目标)。
+- **Kopf**:节点、分片、索引三张表加集群健康。其表格密度接近现有节点/索引表,不额外照搬。
+
+### 15.4 本次改动(保持在 PRD 5.11 的只读实时总览内)
+
+1. **指标带**:替换原 5 张独立曲线卡片,改为一个圆角带内 5 张 Argus 式卡片(CPU / JVM heap / Disk / Indexing / Search)。每张有圆点、名称、量程、大数字 + 单位、次要读数、无坐标轴面积 sparkline;悬停仍显示时间与数值。等待数据、暂停、单点等空态逐卡保留。
+2. **延迟曲线**:指标带下方新增 Indexing latency 与 Search latency 两张带坐标轴的曲线(单位 ms),与现有曲线共用窗口选择和空态规则。
+3. **健康带**:增加 Active shards 百分比、Docs、Storage(来自 `_stats` 合计);Relocating / Initializing 仅在非零时出现。
+4. **节点表**:增加 Load(1m)、GC%(两次采样之间)、Rejected/s;窄窗口仍按 960px 阈值收起次要列(新增列里 Load 保留,GC / Rejected / Roles 收起)。
+5. **索引表**:增加 Search/s 与 Indexing/s(慢 tick 的 `_stats` 增量),让热点索引可以直接看出来;窄窗口收起速率与分片列。
+
+范围判断:这些都是同一页面内的只读指标,没有新增下钻页、告警、长期存储或写操作,仍符合 PRD 5.11 的非目标。PRD 5.11 的 MO 条款本身不需要放宽;若产品认为"指标带 + 延迟曲线"应写进 PRD 能力清单,再单独更新 PRD 文本。
+
+### 15.5 未验证
+
+- 新的指标带与延迟曲线只在无头测试中渲染;真实窗口的观感、深浅色对比、窄窗口与高 DPI 表现待人工确认。
+- 7.x 的 GC collector 名称与 8.x 不同,解析按 collectors 对象求和,不依赖名称;7.x fixture 已核对含 `jvm.gc`(`young` / `old`)与 `index_time_in_millis`,回归通过。
+- 真实大集群上,新增字段不会增加响应大小(请求 metric 未变),但节点表列变多后的可读性未验证。
+
+### 15.6 实现状态(2026-12-04)
+
+已实现:
+
+- `es-client`:节点样本新增 GC 时间/次数、索引与搜索累计耗时;`Rates` 增加加权延迟、GC%、Rejected/s;`StatsSample` 带 `_all` 文档与存储合计;新增 `index_rates`;解析器覆盖新增字段,proptest 加入 `parse_stats`。
+- `es-deck`:指标带替换原 5 张独立曲线卡片;新增两张延迟曲线;健康带增加活跃百分比、Docs、Storage 与非零的 Relocating / Initializing;节点表增加 Load / GC / Rejected/s;索引表增加 Search/s 与 Indexing/s;窄窗口列集合相应调整。
+- 测试:es-client 75 项、es-deck 203 项全部通过;新增用例覆盖加权延迟、无操作时延迟留空、GC/拒绝比率、索引增量、指标带数值与读数、延迟卡片空态、节点表新列、索引表保留上一轮速率、健康带合计与无障碍摘要。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`ES_SPEC_SCHEMA=... cargo test --workspace` 均通过。
+
+未验证:
+
+- 真实窗口/真实集群的观感未验证:准备截屏时 macOS 处于锁屏状态,Orca 拒绝读取窗口。无头测试确认了五张卡片在默认窗口各占至少 100px、高度 190px、同一行,面积图有真实尺寸;但渐变填充、分割线、深浅色对比与窄窗口下的字号截断需要人工看一眼。
+- 7.x fixture 已核对:节点样本含 `jvm.gc`(`young` / `old`)与 `index_time_in_millis`,`_stats` 含 `_all` 合计;回归用例通过。查询耗时 fixture 为 0,延迟留空的分支由单元测试覆盖。
