@@ -41,6 +41,21 @@ pub struct Connection {
     pub timeout_secs: u64,
 }
 
+/// What a connection says about who it talks to and as whom, for display. It carries no secret:
+/// the host has no userinfo and the user name is the saved Basic user, never a password or key.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Identity {
+    /// `host` or `host:port`, without scheme, userinfo or path.
+    pub host: String,
+    /// The URL is `https`.
+    pub https: bool,
+    /// Server certificates are not verified.
+    pub insecure: bool,
+    pub auth: AuthKind,
+    /// Basic auth only; empty otherwise.
+    pub user: String,
+}
+
 /// The token without a pasted `Bearer ` prefix, so both forms work; the header adds it back.
 fn bare_token(token: &str) -> &str {
     let token = token.trim();
@@ -51,6 +66,33 @@ fn bare_token(token: &str) -> &str {
 }
 
 impl Connection {
+    /// The display identity. A URL that does not parse gives an empty host rather than echoing the
+    /// raw text, which could carry userinfo that [`crate::Client::new`] would have rejected.
+    pub fn identity(&self) -> Identity {
+        let url = reqwest::Url::parse(self.url.trim()).ok();
+        let host = url
+            .as_ref()
+            .and_then(|u| {
+                let host = u.host_str()?;
+                Some(match u.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_string(),
+                })
+            })
+            .unwrap_or_default();
+        Identity {
+            host,
+            https: url.as_ref().is_some_and(|u| u.scheme() == "https"),
+            insecure: self.insecure,
+            auth: self.auth,
+            user: if self.auth == AuthKind::Basic {
+                self.user.clone()
+            } else {
+                String::new()
+            },
+        }
+    }
+
     /// Builds a client config; `secret` is the password, API key or bearer token, as the auth kind requires.
     pub fn config(&self, secret: Option<String>) -> Result<Config> {
         let mut cfg = Config::new(self.url.clone());
@@ -144,6 +186,71 @@ mod tests {
             user: "elastic".into(),
             ..Connection::default()
         }
+    }
+
+    #[test]
+    fn identity_shows_host_and_who_but_never_userinfo_or_path() {
+        // (url, auth, user, expected host, https)
+        let cases = [
+            (
+                "https://localhost:9200",
+                AuthKind::Basic,
+                "elastic",
+                "localhost:9200",
+                true,
+            ),
+            (
+                "http://es.internal/prefix/",
+                AuthKind::None,
+                "stale",
+                "es.internal",
+                false,
+            ),
+            (
+                "https://es.example.com:443",
+                AuthKind::ApiKey,
+                "",
+                "es.example.com",
+                true,
+            ),
+            // Userinfo must never reach the screen, even from a hand-edited connections file.
+            (
+                "https://u:hunter2@es.example.com:9243/x",
+                AuthKind::Bearer,
+                "",
+                "es.example.com:9243",
+                true,
+            ),
+            ("not a url", AuthKind::None, "", "", false),
+        ];
+        for (url, auth, user, host, https) in cases {
+            let id = Connection {
+                url: url.into(),
+                auth,
+                user: user.into(),
+                ..Connection::default()
+            }
+            .identity();
+            assert_eq!((id.host.as_str(), id.https), (host, https), "{url}");
+            assert!(
+                !id.host.contains("hunter2") && !id.host.contains('@'),
+                "{url}"
+            );
+            // Only Basic keeps a user; any other kind drops a leftover from an earlier edit.
+            assert_eq!(
+                id.user,
+                if auth == AuthKind::Basic { user } else { "" },
+                "{url}"
+            );
+        }
+        assert!(
+            Connection {
+                insecure: true,
+                ..conn("a")
+            }
+            .identity()
+            .insecure
+        );
     }
 
     #[test]

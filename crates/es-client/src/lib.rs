@@ -12,7 +12,7 @@ mod json_tree;
 mod meta;
 pub mod saved;
 mod store;
-pub use connection::{AuthKind, Connection, Keychain, Secrets};
+pub use connection::{AuthKind, Connection, Identity, Keychain, Secrets};
 
 pub use hits::{CellKind, Hits, parse_hits};
 pub use json_tree::{Node, json_tree};

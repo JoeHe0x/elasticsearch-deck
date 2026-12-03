@@ -32,6 +32,8 @@ pub struct Connected {
     pub version: Version,
     pub meta: ClusterMeta,
     pub name: String,
+    /// Who the connection talks to and as whom; no secret.
+    pub identity: es_client::Identity,
 }
 
 impl EventEmitter<Connected> for ConnectPanel {}
@@ -318,6 +320,7 @@ impl ConnectPanel {
                                     version,
                                     meta: ClusterMeta::default(),
                                     name: conn.name.clone(),
+                                    identity: conn.identity(),
                                 },
                                 saved,
                             )

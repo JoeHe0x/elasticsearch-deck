@@ -86,11 +86,11 @@ Windows/Linux: [菜单栏] [DB] dev-cluster ▸ [Table2] logs-2026.11 ▸ …   
 
 ### 2.2 状态栏
 
-状态栏约 22px,左端回答「光标在哪」,右端回答「上次请求结果如何」。已实现:左端是只读徽标(开启时)和光标所在的 JSON 路径——等宽字体,键与数组下标分开着色,下标做成小圆角块,整条路径可点击复制为 `query.bool.must[0]` 这种点号形式(含点或数字开头的键改用 `["…"]`);路径过长时保留末尾几段。右端是上次响应的状态码(2xx 用成功色、4xx/5xx 用危险色)、耗时、大小、命中数与截断提示,以及编辑器的诊断问题数(图标 + 文本)。还缺的是连接身份:连接名、URL 的 host(不含凭据)、认证方式、ES 版本,还没有接线。注意 CLAUDE.md 的凭据规则:URL 只能显示 host,不能带 userinfo 或 API Key。
+状态栏约 22px,左端回答「光标在哪」,右端回答「上次请求结果如何」。已实现:左端是只读徽标(开启时)和光标所在的 JSON 路径——等宽字体,键与数组下标分开着色,下标做成小圆角块,整条路径可点击复制为 `query.bool.must[0]` 这种点号形式(含点或数字开头的键改用 `["…"]`);路径过长时保留末尾几段。右端是上次响应的状态码(2xx 用成功色、4xx/5xx 用危险色)、耗时、大小、命中数与截断提示,以及编辑器的诊断问题数(图标 + 文本)。集群 ES 版本已在状态栏右端显示(取自连接后的 `summary.version`)。连接身份也已接线(`connection-identity`,在版本号左侧):锁图标加 `host[:port] · 身份`——Basic 显示 `用户名 (Basic)`,其余显示 `API key` / `Bearer token` / `No auth`;`https` 用锁,`http` 用开锁,`https` 但证书不校验时用警告三角。图标悬停与无障碍文本补上传输方式(例如 `over HTTPS, certificate not verified`)。数据来自 `es_client::Connection::identity()`,host 经 URL 解析、不含 userinfo 和路径,不含任何密钥;连接名已在标题栏面包屑里,不必重复。真实窗口里的间距与窄窗口下的截断未验证。注意 CLAUDE.md 的凭据规则:URL 只能显示 host,不能带 userinfo 或 API Key。
 
 ### 2.3 Tab 管理
 
-Tab 条可以有 `+ 新建`、拖拽排序、右上角「重开已关闭的 Tab」;右键菜单是 Close / Close Others / Close Tabs to the Right。我们只需要:`+` 新建 console、拖拽排序、重开最近关闭的 Tab。右键菜单目前有 Rename/Delete(`console.rs:1278`),可补 Close Others 和 Close to the Right。
+Tab 条可以有 `+ 新建`、拖拽排序、右上角「重开已关闭的 Tab」;右键菜单是 Close / Close Others / Close Tabs to the Right。我们只需要:`+` 新建 console、拖拽排序、重开最近关闭的 Tab。已实现:`+` 按钮(Tab 条末尾)、File 菜单的 New console 和 `Ctrl+T`;新 console 命名为 `Console N`(N 取第一个空闲数),有文本后才保存,需要已连接。还缺:拖拽排序、重开最近关闭的 Tab。右键菜单目前有 Rename/Delete(`console.rs:1278`),可补 Close Others 和 Close to the Right。
 
 ### 2.4 树
 

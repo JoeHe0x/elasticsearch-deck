@@ -433,6 +433,31 @@ fn announcement(run: &Run, notice: Option<&SharedString>) -> (SharedString, bool
     }
 }
 
+/// The status bar's connection identity: the short text (`host · who`) and a spoken sentence
+/// that adds the transport. Empty text means there is nothing worth showing yet.
+fn identity_text(id: &es_client::Identity) -> (String, String) {
+    use es_client::AuthKind;
+    let who = match (id.auth, id.user.is_empty()) {
+        (AuthKind::None, _) => "No auth".to_string(),
+        (AuthKind::Basic, false) => format!("{} (Basic)", id.user),
+        (AuthKind::Basic, true) => "Basic".to_string(),
+        (AuthKind::ApiKey, _) => "API key".to_string(),
+        (AuthKind::Bearer, _) => "Bearer token".to_string(),
+    };
+    if id.host.is_empty() {
+        return (String::new(), String::new());
+    }
+    let transport = match (id.https, id.insecure) {
+        (true, false) => "HTTPS",
+        (true, true) => "HTTPS, certificate not verified",
+        (false, _) => "HTTP, not encrypted",
+    };
+    (
+        format!("{} · {who}", id.host),
+        format!("Connected to {} over {transport} as {who}", id.host),
+    )
+}
+
 /// The live region that carries [`announcement`] to assistive technology. It is drawn nowhere:
 /// the bar already shows the outcome, and this node only reports it as a change of text. Its id
 /// stays the same from frame to frame, since a new node would not count as a change.
@@ -495,6 +520,7 @@ struct Pane {
 struct Summary {
     name: SharedString,
     version: SharedString,
+    identity: es_client::Identity,
 }
 
 pub struct Console {
@@ -2449,6 +2475,7 @@ impl Console {
         self.summary = Some(Summary {
             name: done.name.clone().into(),
             version: format!("Elasticsearch {a}.{b}.{c}").into(),
+            identity: done.identity.clone(),
         });
         if previous.as_deref() == Some(done.name.as_str()) {
             return None;
@@ -3148,6 +3175,35 @@ impl Console {
         }
         if let Some(problems) = problems.filter(|_| self.http.is_some()) {
             bar = bar.right(problems);
+        }
+        // Who the console is talking to: the host and the identity it signs in as, never a
+        // secret. The lock says whether the link is encrypted and warns when the certificate is
+        // not checked.
+        if let Some(summary) = self.summary.as_ref() {
+            let id = &summary.identity;
+            let (text, spoken) = identity_text(id);
+            if !text.is_empty() {
+                let (icon, color) = match (id.https, id.insecure) {
+                    (true, false) => (IconName::Lock, muted),
+                    (true, true) => (IconName::TriangleAlert, warning),
+                    (false, _) => (IconName::LockOpen, muted),
+                };
+                bar = bar.right(
+                    div()
+                        .id("connection-identity")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(spoken.clone())
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .text_color(muted)
+                        .tooltip(move |window, cx| Tooltip::new(spoken.clone()).build(window, cx))
+                        .child(Icon::new(icon).xsmall().text_color(color))
+                        .child(text),
+                );
+            }
         }
         // The cluster's version is a fact about the connection, not a command, so it sits with
         // the other status text instead of in the title bar's toolbar.
@@ -4425,6 +4481,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
             });
             editor.update(cx, |state, cx| {
@@ -4570,6 +4627,7 @@ mod tests {
             version: [8, 19, 0],
             meta: es_client::ClusterMeta::default(),
             name: name.into(),
+            identity: es_client::Identity::default(),
         }
     }
 
@@ -4613,6 +4671,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.tabs = vec![saved::AUTO_CONSOLE.into(), "logs".into()];
                 this.active = "logs".into();
@@ -4732,6 +4791,7 @@ mod tests {
                     this.summary = Some(Summary {
                         name: "c1".into(),
                         version: "".into(),
+                        identity: Default::default(),
                     });
                     this.http = Some(http.clone());
                 });
@@ -4822,6 +4882,7 @@ mod tests {
                     this.summary = Some(Summary {
                         name: "c1".into(),
                         version: "".into(),
+                        identity: Default::default(),
                     });
                 });
                 cx.new(|cx| DataBrowser::new("logs".into(), http.clone(), None, window, cx))
@@ -4854,6 +4915,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.online = true;
                 this.http = Some(Arc::new(
@@ -4936,6 +4998,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.http = Some(Arc::new(
                     Client::new(es_client::Config::new("http://127.0.0.1:1")).unwrap(),
@@ -4964,6 +5027,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.http = Some(Arc::new(
                     Client::new(es_client::Config::new("http://127.0.0.1:1")).unwrap(),
@@ -5075,6 +5139,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.tabs = vec![saved::AUTO_CONSOLE.into(), "logs".into()];
                 this.active = "logs".into();
@@ -5231,6 +5296,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "8.19.0".into(),
+                    identity: Default::default(),
                 });
                 this.tabs = vec![saved::AUTO_CONSOLE.into(), browser_key("logs")];
                 this.active = browser_key("logs");
@@ -5281,6 +5347,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.tabs = vec![saved::AUTO_CONSOLE.into(), "logs".into()];
                 this.active = "logs".into();
@@ -5320,6 +5387,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.http = Some(Arc::new(
                     Client::new(es_client::Config::new("http://127.0.0.1:1")).unwrap(),
@@ -5381,6 +5449,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.http = Some(Arc::new(
                     Client::new(es_client::Config::new("http://127.0.0.1:1")).unwrap(),
@@ -5472,6 +5541,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.tabs = vec!["ops".into()];
                 this.active = "ops".into();
@@ -5514,6 +5584,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.http = Some(http);
                 this.online = true;
@@ -5564,6 +5635,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.http = Some(http);
             });
@@ -5671,6 +5743,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.tabs = vec!["console".into(), "logs".into(), "metrics".into()];
                 this.active = "console".into();
@@ -5697,6 +5770,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.tabs = vec!["console".into(), "logs".into(), "metrics".into()];
                 this.active = "console".into();
@@ -5728,6 +5802,7 @@ mod tests {
                 this.summary = Some(Summary {
                     name: "c1".into(),
                     version: "".into(),
+                    identity: Default::default(),
                 });
                 this.tabs = vec!["Default".into(), "logs".into(), "metrics".into()];
                 this.active = active.into();
@@ -6412,6 +6487,106 @@ mod tests {
         );
         cx.run_until_parked();
         cx.update(|cx| assert_eq!(console.read(cx).result_layout, ResultLayout::Split));
+    }
+
+    /// The identity line names the host and who signs in, says how the link is protected, and
+    /// never carries a secret or the URL's userinfo.
+    #[test]
+    fn the_identity_text_names_host_who_and_transport() {
+        use es_client::{AuthKind, Identity};
+        let id = |host: &str, https, insecure, auth, user: &str| Identity {
+            host: host.into(),
+            https,
+            insecure,
+            auth,
+            user: user.into(),
+        };
+        let cases = [
+            (
+                id(
+                    "es.example.com:9243",
+                    true,
+                    false,
+                    AuthKind::Basic,
+                    "elastic",
+                ),
+                "es.example.com:9243 · elastic (Basic)",
+                "Connected to es.example.com:9243 over HTTPS as elastic (Basic)",
+            ),
+            (
+                id("localhost:9200", false, false, AuthKind::None, ""),
+                "localhost:9200 · No auth",
+                "Connected to localhost:9200 over HTTP, not encrypted as No auth",
+            ),
+            (
+                id("es.internal", true, true, AuthKind::ApiKey, ""),
+                "es.internal · API key",
+                "Connected to es.internal over HTTPS, certificate not verified as API key",
+            ),
+            (
+                id("es.internal", true, false, AuthKind::Bearer, ""),
+                "es.internal · Bearer token",
+                "",
+            ),
+            (
+                id("es.internal", true, false, AuthKind::Basic, ""),
+                "es.internal · Basic",
+                "",
+            ),
+            (Identity::default(), "", ""),
+        ];
+        for (identity, text, spoken) in cases {
+            let (got_text, got_spoken) = identity_text(&identity);
+            assert_eq!(got_text, text);
+            // Only the cases that pin the sentence are compared; the rest share its template.
+            if !spoken.is_empty() {
+                assert_eq!(got_spoken, spoken);
+            }
+            assert!(text.is_empty() == got_spoken.is_empty());
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_status_bar_shows_the_connection_identity(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                this.summary = Some(Summary {
+                    name: "dev".into(),
+                    version: "Elasticsearch 8.19.0".into(),
+                    identity: es_client::Identity {
+                        host: "localhost:9200".into(),
+                        https: true,
+                        insecure: true,
+                        auth: es_client::AuthKind::Basic,
+                        user: "elastic".into(),
+                    },
+                });
+                cx.notify();
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            let node = window.try_find("connection-identity").unwrap();
+            let said = node.label().unwrap();
+            assert!(said.contains("localhost:9200") && said.contains("elastic (Basic)"));
+            // An unverified certificate is part of what is spoken, not only a colored icon.
+            assert!(said.contains("certificate not verified"));
+        })
+        .unwrap();
+        // Without a connection summary there is no identity to show.
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                this.summary = None;
+                cx.notify();
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("connection-identity").is_none());
+        })
+        .unwrap();
     }
 
     /// The toolbar button is the discoverable control; the status bar repeats the mode while it is
