@@ -24,6 +24,7 @@ pub enum Cmd {
     Format,
     NewConsole,
     CloseTab,
+    ReopenTab,
     History,
     ToggleTree,
     ToggleReadonly,
@@ -84,6 +85,8 @@ pub struct Inputs {
     pub connected: bool,
     pub readonly: bool,
     pub tabs: Vec<String>,
+    /// A tab was closed since the connection was opened and can be brought back.
+    pub can_reopen: bool,
     pub active_tab: String,
     /// Index and alias names, `true` for an alias.
     pub targets: Vec<(String, bool)>,
@@ -130,6 +133,15 @@ pub fn groups(inputs: &Inputs) -> Vec<Group> {
             Some(console::CLOSE_TAB_KEY),
             // The last tab stays, so with one there is nothing to close.
             !live || inputs.tabs.len() < 2,
+        ),
+        (
+            Row::new(
+                "Reopen closed tab",
+                IconName::Undo2,
+                Pick::Command(Cmd::ReopenTab),
+            ),
+            Some(console::REOPEN_TAB_KEY),
+            !live || !inputs.can_reopen,
         ),
         (
             Row::new("History…", IconName::Clock, Pick::Command(Cmd::History)),
@@ -377,6 +389,25 @@ mod tests {
         let g = groups(&inputs);
         assert!(find(&g, &Pick::Command(Cmd::CloseTab)).disabled);
         assert!(!find(&groups(&connected()), &Pick::Command(Cmd::CloseTab)).disabled);
+    }
+
+    #[test]
+    fn reopening_is_offered_only_once_a_tab_was_closed() {
+        let reopen = |can_reopen| {
+            let g = groups(&Inputs {
+                can_reopen,
+                ..connected()
+            });
+            find(&g, &Pick::Command(Cmd::ReopenTab)).disabled
+        };
+        assert!(reopen(false));
+        assert!(!reopen(true));
+        // Without a connection there is nothing to open it on, whatever was closed before.
+        let g = groups(&Inputs {
+            can_reopen: true,
+            ..Inputs::default()
+        });
+        assert!(find(&g, &Pick::Command(Cmd::ReopenTab)).disabled);
     }
 
     #[test]

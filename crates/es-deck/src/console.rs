@@ -104,6 +104,7 @@ actions!(
         PreviousTab,
         NewConsole,
         CloseTab,
+        ReopenTab,
         ShowPalette
     ]
 );
@@ -121,6 +122,7 @@ fn file_menu(desktop: bool) -> Menu {
     let mut items = vec![
         MenuItem::action("New console", NewConsole),
         MenuItem::action("Close tab", CloseTab),
+        MenuItem::action("Reopen closed tab", ReopenTab),
     ];
     if desktop {
         items.push(MenuItem::separator());
@@ -252,6 +254,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
         KeyBinding::new(NEW_CONSOLE_KEY, NewConsole, None),
         KeyBinding::new(CLOSE_TAB_KEY, CloseTab, None),
+        KeyBinding::new(REOPEN_TAB_KEY, ReopenTab, None),
         KeyBinding::new(SETTINGS_KEY, OpenSettings, None),
         KeyBinding::new(PALETTE_KEY, ShowPalette, None),
         #[cfg(target_os = "macos")]
@@ -300,6 +303,14 @@ pub(crate) const NEW_CONSOLE_KEY: &str = "ctrl-t";
 pub(crate) const CLOSE_TAB_KEY: &str = "cmd-w";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const CLOSE_TAB_KEY: &str = "ctrl-w";
+
+#[cfg(target_os = "macos")]
+pub(crate) const REOPEN_TAB_KEY: &str = "cmd-shift-t";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const REOPEN_TAB_KEY: &str = "ctrl-shift-t";
+
+/// How many closed tabs are remembered for reopening.
+const CLOSED_TABS_KEPT: usize = 10;
 
 #[cfg(target_os = "macos")]
 pub(crate) const SETTINGS_KEY: &str = "cmd-,";
@@ -635,6 +646,10 @@ pub struct Console {
     browsers: HashMap<String, Entity<DataBrowser>>,
     /// The consoles shown as tabs above the editor, in opening order; `active` is one of them.
     tabs: Vec<String>,
+    /// Keys of the tabs closed since the connection was opened, the latest last, so a closed tab
+    /// can be brought back. Only the key is kept: a console's text lives in the library and a Data
+    /// Browser is rebuilt from its target.
+    closed_tabs: Vec<String>,
     paint: Paint,
     /// Colors of the response editor's JSON.
     response_paint: Paint,
@@ -947,6 +962,7 @@ impl Console {
             panes: HashMap::new(),
             browsers: HashMap::new(),
             tabs: vec![saved::AUTO_CONSOLE.into()],
+            closed_tabs: Vec::new(),
             paint,
             response_paint,
             menu_bar: AppMenuBar::new(cx),
@@ -1661,15 +1677,70 @@ impl Console {
         let closed_active = self.tabs[ix] == self.active;
         self.save_active(cx);
         let closed = self.tabs.remove(ix);
-        if self.browsers.remove(&closed).is_some() {
+        let browsing = self.browsers.remove(&closed).is_some();
+        if browsing {
             self.panes.remove(&closed);
         }
+        self.remember_closed(closed, browsing, cx);
         if closed_active {
             // The tab is gone: while it is still `active`, the next save would store the editor's
             // text as a console named after it, and a closed Data Browser would show up in the tree.
             self.active.clear();
             self.select_tab(ix.saturating_sub(1), cx);
         } else {
+            cx.notify();
+        }
+    }
+
+    /// Notes a closed tab so it can be reopened. A console is worth bringing back only while its
+    /// text is stored: an empty one is never saved, and reopening it would show nothing the user
+    /// had.
+    fn remember_closed(&mut self, key: String, browser: bool, cx: &Context<Self>) {
+        let stored = browser
+            || key == saved::AUTO_CONSOLE
+            || self
+                .library
+                .read(cx)
+                .console(&self.connection_name(), &key)
+                .is_some();
+        if !stored {
+            return;
+        }
+        self.closed_tabs.retain(|k| *k != key);
+        self.closed_tabs.push(key);
+        if self.closed_tabs.len() > CLOSED_TABS_KEPT {
+            self.closed_tabs.remove(0);
+        }
+    }
+
+    /// Brings back the most recently closed tab that can still be shown. One already open again,
+    /// or a console deleted or renamed since, is passed over rather than reported.
+    fn reopen_closed_tab(&mut self, cx: &mut Context<Self>) {
+        // Consoles are stored per connection, and the list is cleared with it.
+        if self.summary.is_none() {
+            return;
+        }
+        while let Some(key) = self.closed_tabs.pop() {
+            if self.tabs.contains(&key) {
+                continue;
+            }
+            if let Some(target) = key.strip_prefix(BROWSER_PREFIX) {
+                self.open_browser(target.to_string(), cx);
+                return;
+            }
+            let text = self.library.read(cx).console(&self.connection_name(), &key);
+            if text.is_none() && key != saved::AUTO_CONSOLE {
+                continue;
+            }
+            self.open_console(key, text.unwrap_or_default(), cx);
+            return;
+        }
+    }
+
+    /// Moves the tab called `from` to where `to` stands, so a drag reorders the strip. The shown
+    /// tab stays the shown one: only the order changes.
+    fn move_tab(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        if reorder(&mut self.tabs, from, to) {
             cx.notify();
         }
     }
@@ -1834,6 +1905,25 @@ impl Console {
                     .text_color(if active { foreground } else { muted })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.select_tab(ix, cx)))
+                    // Dropping another tab here takes this tab's place; the lookup is by key because
+                    // the strip may have changed since the drag began.
+                    .on_drag(
+                        DragTab {
+                            key: name.clone(),
+                            label: SharedString::from(shown.to_string()),
+                            icon: if browsing {
+                                IconName::Table2
+                            } else {
+                                IconName::SquareTerminal
+                            },
+                        },
+                        |drag, _, _, cx| cx.new(|_| drag.clone()),
+                    )
+                    .drag_over::<DragTab>(|style, _, _, cx| style.bg(cx.theme().tokens.drop_target))
+                    .on_drop(cx.listener({
+                        let to = name.clone();
+                        move |this, drag: &DragTab, _, cx| this.move_tab(&drag.key, &to, cx)
+                    }))
                     .child(
                         Icon::new(if browsing {
                             IconName::Table2
@@ -2285,6 +2375,7 @@ impl Console {
         // remains, so a click cannot load an empty console over the draft; the old response must
         // not linger either.
         self.tabs = vec![saved::AUTO_CONSOLE.into()];
+        self.closed_tabs.clear();
         self.active = saved::AUTO_CONSOLE.into();
         self.tree_crumb = None;
         self.panes.clear();
@@ -2349,6 +2440,7 @@ impl Console {
             connected,
             readonly: self.readonly,
             tabs: self.tabs.clone(),
+            can_reopen: !self.closed_tabs.is_empty(),
             active_tab: self.active.clone(),
             targets: indices.into_iter().chain(aliases).collect(),
             connections: self.panel.read(cx).names(),
@@ -2399,6 +2491,7 @@ impl Console {
                 Cmd::Format => self.format(window, cx),
                 Cmd::NewConsole => self.new_console(cx),
                 Cmd::CloseTab => self.close_active_tab(cx),
+                Cmd::ReopenTab => self.reopen_closed_tab(cx),
                 Cmd::History => self.show_history(window, cx),
                 Cmd::ToggleTree => {
                     self.sidebar_open = !self.sidebar_open;
@@ -2459,6 +2552,7 @@ impl Console {
                     .child(line(SEND_KEY, "Send the request at the cursor"))
                     .child(line(FORMAT_KEY, "Re-indent the request body"))
                     .child(line(NEW_CONSOLE_KEY, "Open a new console in a tab"))
+                    .child(line(REOPEN_TAB_KEY, "Reopen the tab closed last"))
                     .child(line(PALETTE_KEY, "Open the command palette"))
                     .child(line(
                         HOVER_KEY,
@@ -2583,6 +2677,7 @@ impl Console {
             return None;
         }
         self.tabs = vec![saved::AUTO_CONSOLE.into()];
+        self.closed_tabs.clear();
         self.panes.clear();
         self.browsers.clear();
         self.tree_crumb = None;
@@ -2742,6 +2837,56 @@ fn next_console_name(taken: impl Fn(&str) -> bool) -> String {
         .map(|n| format!("Console {n}"))
         .find(|name| !taken(name))
         .unwrap_or_default()
+}
+
+/// Moves `from` to the position `to` holds, which pushes `to` one step towards where `from` was:
+/// dragging a tab right past a neighbour puts it after, dragging left puts it before. Returns
+/// whether the order changed; a name that is not in the list, or the same name twice, changes
+/// nothing.
+fn reorder(tabs: &mut Vec<String>, from: &str, to: &str) -> bool {
+    let (Some(a), Some(b)) = (
+        tabs.iter().position(|t| t == from),
+        tabs.iter().position(|t| t == to),
+    ) else {
+        return false;
+    };
+    if a == b {
+        return false;
+    }
+    let tab = tabs.remove(a);
+    tabs.insert(b, tab);
+    true
+}
+
+/// A tab being dragged along the strip. It is both what a drop receives and the ghost that follows
+/// the pointer, so the ghost looks like the tab it was picked up from.
+#[derive(Clone)]
+struct DragTab {
+    /// The tab key, which a drop looks up again: an index could have moved by then.
+    key: String,
+    label: SharedString,
+    icon: IconName,
+}
+
+impl Render for DragTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .h(rems(1.75))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_sm()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_color(theme.foreground)
+            .shadow_md()
+            .child(Icon::new(self.icon).small())
+            .child(self.label.clone())
+    }
 }
 
 /// The first line of `block`, which is the request line a run would send.
@@ -4036,6 +4181,7 @@ impl Render for Console {
             .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.cycle_tab(-1, cx)))
             .on_action(cx.listener(|this, _: &NewConsole, _, cx| this.new_console(cx)))
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.close_active_tab(cx)))
+            .on_action(cx.listener(|this, _: &ReopenTab, _, cx| this.reopen_closed_tab(cx)))
             .on_action(cx.listener(|this, _: &ToggleTree, _, cx| {
                 this.sidebar_open = !this.sidebar_open;
                 cx.notify();
@@ -6021,6 +6167,142 @@ mod tests {
         let _ = window;
     }
 
+    /// A tab takes the place of the one it is dropped on, from either direction; a name that is not
+    /// there, or the same tab twice, leaves the order alone.
+    #[test]
+    fn reordering_moves_a_tab_to_where_another_stands() {
+        let tabs = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let cases = [
+            (["a", "b", "c"], "a", "c", ["b", "c", "a"], true),
+            (["a", "b", "c"], "c", "a", ["c", "a", "b"], true),
+            (["a", "b", "c"], "a", "b", ["b", "a", "c"], true),
+            (["a", "b", "c"], "b", "b", ["a", "b", "c"], false),
+            (["a", "b", "c"], "x", "b", ["a", "b", "c"], false),
+            (["a", "b", "c"], "a", "x", ["a", "b", "c"], false),
+        ];
+        for (before, from, to, after, moved) in cases {
+            let mut list = tabs(&before);
+            assert_eq!(reorder(&mut list, from, to), moved, "{from} -> {to}");
+            assert_eq!(list, tabs(&after), "{from} -> {to}");
+        }
+    }
+
+    /// Dragging a tab across another reorders the strip and leaves the shown tab where it was: the
+    /// drag is not a click, so it must not switch tabs.
+    #[gpui_kit::test]
+    fn dragging_a_tab_onto_another_reorders_the_strip(cx: &mut TestAppContext) {
+        let (window, console) = three_tabs(cx, "Default");
+        cx.update_window(window, |_, window, cx| {
+            window.drag_to(
+                ("console-tab", row_id("metrics")),
+                ("console-tab", row_id("Default")),
+                cx,
+            )
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(
+                console.tabs,
+                vec!["metrics".to_string(), "Default".into(), "logs".into()]
+            );
+            assert_eq!(console.active, "Default");
+        });
+    }
+
+    /// Stores `text` as the console `name` on `c1`, the connection `three_tabs` is on.
+    fn store_console(cx: &mut TestAppContext, console: &Entity<Console>, name: &str) {
+        cx.update(|cx| {
+            let library = console.read(cx).library.clone();
+            library.update(cx, |library, cx| {
+                library.set_console("c1", name, "GET _cat/indices", cx)
+            });
+        });
+    }
+
+    /// The tab closed last comes back, shown, and a second press brings back the one before it.
+    #[gpui_kit::test]
+    fn the_reopen_command_brings_back_the_tab_closed_last(cx: &mut TestAppContext) {
+        let (_window, console) = three_tabs(cx, "Default");
+        store_console(cx, &console, "logs");
+        store_console(cx, &console, "metrics");
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                this.close_named_tab("logs", cx);
+                this.close_named_tab("metrics", cx);
+            })
+        });
+        cx.update(|cx| assert_eq!(console.read(cx).tabs, vec!["Default".to_string()]));
+
+        cx.update(|cx| console.update(cx, |this, cx| this.reopen_closed_tab(cx)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(console.tabs, vec!["Default".to_string(), "metrics".into()]);
+            assert_eq!(console.active, "metrics");
+        });
+        cx.update(|cx| console.update(cx, |this, cx| this.reopen_closed_tab(cx)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(console.active, "logs");
+            assert!(console.closed_tabs.is_empty());
+        });
+    }
+
+    /// A console that was never saved holds nothing to bring back, so closing it is not remembered;
+    /// one deleted after it was closed is passed over rather than reopened empty.
+    #[gpui_kit::test]
+    fn the_reopen_command_skips_what_is_no_longer_there(cx: &mut TestAppContext) {
+        let (_window, console) = three_tabs(cx, "Default");
+        store_console(cx, &console, "logs");
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                this.close_named_tab("metrics", cx);
+                assert!(this.closed_tabs.is_empty(), "never saved");
+                this.close_named_tab("logs", cx);
+                assert_eq!(this.closed_tabs, vec!["logs".to_string()]);
+                let library = this.library.clone();
+                library.update(cx, |library, cx| {
+                    library.remove_saved("c1", Kind::Console, "logs", cx)
+                });
+                this.reopen_closed_tab(cx);
+                assert!(this.closed_tabs.is_empty());
+                assert_eq!(this.tabs, vec!["Default".to_string()]);
+            })
+        });
+    }
+
+    /// A tab that is open again by other means is not opened twice.
+    #[gpui_kit::test]
+    fn the_reopen_command_does_not_duplicate_an_open_tab(cx: &mut TestAppContext) {
+        let (_window, console) = three_tabs(cx, "Default");
+        store_console(cx, &console, "logs");
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                this.close_named_tab("logs", cx);
+                this.tabs.push("logs".into());
+                this.reopen_closed_tab(cx);
+                assert_eq!(this.tabs.iter().filter(|t| *t == "logs").count(), 1);
+                assert!(this.closed_tabs.is_empty());
+            })
+        });
+    }
+
+    /// The closed tabs belong to the connection they were closed on.
+    #[gpui_kit::test]
+    fn dropping_the_connection_forgets_the_closed_tabs(cx: &mut TestAppContext) {
+        let (_window, console) = three_tabs(cx, "Default");
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                this.closed_tabs.push("logs".into());
+                this.disconnect(cx);
+                assert!(this.closed_tabs.is_empty());
+            })
+        });
+    }
+
     /// The default console and a lone tab have no rename or delete, and a tab that cannot close
     /// shows its closing commands as unavailable instead of hiding them.
     #[gpui_kit::test]
@@ -6171,6 +6453,7 @@ mod tests {
             UNFOLD_KEY,
             NEW_CONSOLE_KEY,
             CLOSE_TAB_KEY,
+            REOPEN_TAB_KEY,
         ];
         for keys in keys {
             for stroke in keys.split_whitespace() {
@@ -6924,7 +7207,7 @@ mod tests {
 
         let by_menu: Vec<Vec<String>> = menus.iter().map(menu_actions).collect();
         let expected: [&[&str]; 4] = [
-            &["New console", "Close tab", "Settings…"],
+            &["New console", "Close tab", "Reopen closed tab", "Settings…"],
             &[
                 "Send",
                 "Cancel",

@@ -63,7 +63,7 @@ Windows/Linux: [菜单栏] [DB] dev-cluster ▸ [Table2] logs-2026.11 ▸ …   
 | 1 | 标题栏面包屑 | 标题栏 | 位置感、少一层点击 | S | **做**(§1) |
 | 2 | 命令面板 `⌘/Ctrl+K` | U3(键盘优先) | 索引/命令/连接统一入口 | M | **做**,0.12.0 自带 `Command` |
 | 3 | 状态栏连接信息 | V2 / U3 | 一眼看到连的是谁、什么身份、是否加密 | S | **做** |
-| 4 | Tab 管理 | E5 / 5.9 | 关闭其他/右侧、重开、拖拽排序 | M | 做 |
+| 4 | Tab 管理 | E5 / 5.9 | 关闭其他/右侧、重开、拖拽排序 | M | 做(已完成,见 §2.3) |
 | 5 | 树行元信息 | B1 | 索引的文档数/大小/健康 | M | 做(需要扩 `_cat/indices` 字段) |
 | 6 | 树的加载/失败/空态行 | B1 / U4 | 连接慢或失败时不是空白 | S | 做 |
 | 7 | 结果表格右键菜单 | V3 / V6 | 复制单元格、列名、所选行为 CSV/JSON | S–M | 做(复制),导出属 V6 另行确认 |
@@ -90,7 +90,7 @@ Windows/Linux: [菜单栏] [DB] dev-cluster ▸ [Table2] logs-2026.11 ▸ …   
 
 0.12.0 自带 `gpui_component::command::{Command, CommandState, CommandGroup, CommandItem}`,条目可以绑 `Action` 并自动显示键位提示;`on_confirm(IndexPath)` 能拿到条目坐标,按坐标路由即可。宿主放进现有 `window.open_dialog` 或一个自绘 `occlude` 覆盖层;`Command` 的 `on_cancel` 文档写明应由宿主 Dialog 负责关闭。入口:标题栏中央或工具栏按钮 + `Cmd/Ctrl+K`,菜单里也加一项。
 
-**实现状态**(`palette.rs`,`Console::show_palette` / `run_pick`):已做 `Ctrl/Cmd+Shift+P` 和 View › Command palette…,面板是一个 `open_dialog` 里的 `Command`,打开时对控制台取一次快照,分四组:Commands(发送、取消、格式化、新建 console、关闭 Tab、History、切换树、只读开关——按当前状态写成 `Turn readonly on/off`、Settings、快捷键;需要连接的在无连接时置灰,最后一个 Tab 不能关)、Tabs(当前的带勾)、Indices and aliases(回车开 Data Browser)、Connections(当前的带勾,回车切换)。空的组不显示。无头测试覆盖了按键打开、输入过滤、回车执行并关闭、置灰项不执行,以及分组、坐标映射的表驱动断言。**还没做**:`Cmd+Enter` 在 REST Console 打开索引(`Command` 的确认只给坐标,不区分 `secondary`,要自己处理)、已保存 console 条目、最近历史条目、标题栏上的入口按钮;焦点在关闭后是否回到编辑器、面板在真实窗口里的观感都未验证。置灰项上按回车会让面板关闭(没有命令执行),是 Kit 在没有可选行时的行为,没有追究具体是哪一层关的。
+**实现状态**(`palette.rs`,`Console::show_palette` / `run_pick`):已做 `Ctrl/Cmd+Shift+P` 和 View › Command palette…,面板是一个 `open_dialog` 里的 `Command`,打开时对控制台取一次快照,分四组:Commands(发送、取消、格式化、新建 console、关闭 Tab、重开已关闭的 Tab、History、切换树、只读开关——按当前状态写成 `Turn readonly on/off`、Settings、快捷键;需要连接的在无连接时置灰,最后一个 Tab 不能关)、Tabs(当前的带勾)、Indices and aliases(回车开 Data Browser)、Connections(当前的带勾,回车切换)。空的组不显示。无头测试覆盖了按键打开、输入过滤、回车执行并关闭、置灰项不执行,以及分组、坐标映射的表驱动断言。**还没做**:`Cmd+Enter` 在 REST Console 打开索引(`Command` 的确认只给坐标,不区分 `secondary`,要自己处理)、已保存 console 条目、最近历史条目、标题栏上的入口按钮;焦点在关闭后是否回到编辑器、面板在真实窗口里的观感都未验证。置灰项上按回车会让面板关闭(没有命令执行),是 Kit 在没有可选行时的行为,没有追究具体是哪一层关的。
 
 ### 2.2 状态栏
 
@@ -98,7 +98,12 @@ Windows/Linux: [菜单栏] [DB] dev-cluster ▸ [Table2] logs-2026.11 ▸ …   
 
 ### 2.3 Tab 管理
 
-Tab 条可以有 `+ 新建`、拖拽排序、右上角「重开已关闭的 Tab」;右键菜单是 Close / Close Others / Close Tabs to the Right。我们只需要:`+` 新建 console、拖拽排序、重开最近关闭的 Tab。已实现:`+` 按钮(Tab 条末尾)、File 菜单的 New console 和 `Ctrl+T`;新 console 命名为 `Console N`(N 取第一个空闲数),有文本后才保存,需要已连接。还缺:拖拽排序、重开最近关闭的 Tab。右键菜单目前有 Rename/Delete(`console.rs:1278`),可补 Close Others 和 Close to the Right。
+Tab 条可以有 `+ 新建`、拖拽排序、右上角「重开已关闭的 Tab」;右键菜单是 Close / Close Others / Close Tabs to the Right。我们只需要:`+` 新建 console、拖拽排序、重开最近关闭的 Tab。已实现:
+- `+` 按钮(Tab 条末尾)、File 菜单的 New console 和 `Ctrl/Cmd+T`;新 console 命名为 `Console N`(N 取第一个空闲数),有文本后才保存,需要已连接。
+- 右键菜单:Close / Close others / Close tabs to the right,已保存的 console 另有 Rename/Delete(最后一个 Tab 与没有右邻时置灰)。
+- 拖拽排序(2026-12-03):Tab 上用 GPUI 的 `on_drag` / `on_drop`,拖到另一个 Tab 上就占它的位置(向右拖落在其后,向左拖落在其前);悬停目标用 Kit 的 `drop_target` 色高亮,拖动时跟手的是一个同样图标与名字的小卡片。落点按 Tab 的名字而不是下标查,拖动期间条目变了也不会错位。只改顺序,不切换当前 Tab。顺序不持久化,重启回到打开顺序(会话恢复见 §2.6)。
+- 重开最近关闭的 Tab(2026-12-03):`Ctrl/Cmd+Shift+T`、File › Reopen closed tab、命令面板里的同名命令(没有可重开的 Tab 时置灰)。只记 Tab 的键,最多 10 个,换连接或断开即清空;文本在 `Library` 里,Data Browser 按目标重建。从未保存过的空 console 关闭时不记;重开时若 console 已被删除或改名则跳过,已经又被打开的也跳过,不会弹提示。重开的 Tab 放在条尾,不回到原位。
+- 无头测试覆盖:`reorder` 的表驱动、真实拖放(`drag_to`)后顺序变化且当前 Tab 不变、重开顺序(后关先开)、跳过已删除与已重复的、断开连接清空、命令面板置灰条件。**未验证**:真实窗口里的拖动手感、拖动卡片的位置与观感、Tab 超出宽度滚动时拖到可视区之外。
 
 ### 2.4 树
 
@@ -139,7 +144,7 @@ Tab 条可以有 `+ 新建`、拖拽排序、右上角「重开已关闭的 Tab�
 
 1. 标题栏面包屑(§1)+ 状态栏连接信息(§2.2):改动小、和现有标题栏/状态栏同一处。
 2. 命令面板(§2.1)和键帽提示(表格第 11 项):U3 的核心;面板入口放标题栏。
-3. Tab 管理(§2.3)、会话恢复(§2.6)。
+3. Tab 管理(§2.3,已完成)、会话恢复(§2.6,下一项)。
 4. 树行元信息(§2.4,需要动 `es-client`)、表格复制菜单(§2.5)。
 5. 生产标记(§2.7)先确认范围再动。
 
