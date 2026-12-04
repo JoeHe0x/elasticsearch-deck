@@ -725,7 +725,7 @@ Argus 的指标带是一个圆角容器里的 5 张等宽卡片,卡片由纸面�
 - 用户选择:**本地 SQLite 或 JSONL**。实现采用 **JSONL**(见 §16.11 的取舍):不新增任何依赖,写入是逐行追加,读取和清理在后台线程完成。
 - 只存数值样本与时间戳(集群标识用本地生成的连接 ID,不存 URL、用户名、凭据),不存原始响应体。
 - 存储位置在应用数据目录,进入配置文件的内容只有"是否启用/保留期",不含数据本身。
-- 历史页可查跨重启曲线;默认保留期 7 天,可关闭;提供清除按钮。关闭后不写任何文件。
+- 总览底部的历史区块可查跨重启曲线;默认保留期 7 天,可关闭;提供清除按钮。关闭后不写任何文件。
 - 不构成遥测:文件只在本机,不上传。
 
 ### 16.5 应用内告警(P2,待实现)
@@ -902,27 +902,29 @@ Argus 的指标带是一个圆角容器里的 5 张等宽卡片,卡片由纸面�
 - 保存只发生在 Dashboard 正在采样时:页面不可见、窗口失焦但仍可见、或暂停时不会新增样本;窗口最小化仍继续写入。
 - 每条样本包含:健康状态、节点/分片计数、活跃分片百分比、文档/存储合计、CPU/堆/磁盘最大值、索引/搜索速率与加权延迟、GC 占比、拒绝速率。速率在写入时用上一个样本算好,跨重启后仍可直接画线。
 - 保留期可选 1 / 3 / 7 / 14 / 30 天,默认 7 天;切换连接、启动采样和修改保留期时触发清理。
-- History 页范围可选 1 小时 / 6 小时 / 24 小时 / 7 天,默认 24 小时;切换范围重新读文件。
+- History 区块范围可选 1 小时 / 6 小时 / 24 小时 / 7 天,默认 24 小时;切换范围重新读文件。
 - 图表最多 240 点。百分比按桶取最大值(保留最差节点),速率和延迟按桶取平均;桶保留首尾范围,不改变 X 轴跨度。
 - 内存中最多保留 20 万条已加载样本,超出后丢最旧的。默认 5 秒 / 7 天约 12 万条,仍在上限内;2 秒间隔跑满 7 天会触顶。
 
 #### 界面
 
-- Dashboard 页头(总览、节点详情、索引详情)新增 `History` 按钮;History 是页内分支,返回按钮回到总览,采样继续运行。
-- History 页:标题 + 元信息 chip(范围、是否保存、跳过的坏行),4 张摘要卡(样本数、覆盖时长、最后样本、健康告警),工具栏(范围、保留期、Saving 开关、Clear),一个 Trends 面板(可切 Pressure / Throughput / Latency)。
+- History 并入总览页底部,与实时采样同屏滚动查看;没有独立 History 页面,也没有页头按钮或标签页。
+- History 区块:标题行(范围、是否保存、跳过的坏行 chip),4 张摘要卡(样本数、覆盖时长、最后样本、健康告警),工具栏(范围、保留期、Saving 开关、Clear),一个 Trends 面板(可切 Pressure / Throughput / Latency)。
+- 本地文件在页面显示时读取一次,同一连接再次进入复用内存中的样本;切换范围重新读取。关闭保存后不再追加,但已加载的样本仍在图表里。
 - Saving 开关与保留期改动立即写入 `dashboard.json`;Clear 先弹确认框,确认后只清当前连接。
 - 没有样本、读取中、保存关闭、坏行、读写失败都有各自的说明,不会把"未保存"画成 0。
-- 稳定 test id:`monitoring-history`、`monitoring-history-detail`、`monitoring-history-samples/coverage/latest/attention`、`monitoring-history-toolbar`、`monitoring-history-range-*`、`monitoring-history-retention`、`monitoring-history-saving`、`monitoring-history-clear`、`monitoring-history-chart-*`。
+- 稳定 test id:`monitoring-history`(总览页内的区块)、`monitoring-history-samples/coverage/latest/attention`、`monitoring-history-toolbar`、`monitoring-history-range-*`、`monitoring-history-retention`、`monitoring-history-saving`、`monitoring-history-clear`、`monitoring-history-chart-*`。
 
 #### 测试与验证
 
 - `es-client`:`monitoring_history` 6 项,覆盖连接键稳定且不含名字、两连接隔离、崩溃半行被跳过且下一次追加不被粘连、清理/清除、缺失文件、毫秒时间戳往返。
-- `es-deck`:新增下采样(峰值/均值/首尾范围)、历史序列按范围过滤、时长期格式、切换连接清空视图、History 页摘要卡与控件及两点画图;`cargo test --workspace` 中除依赖 `ES_SPEC_SCHEMA` 的补全用例外全部通过。
+- `es-deck`:新增下采样(峰值/均值/首尾范围)、历史序列按范围过滤、时长期格式、切换连接清空视图、History 区块摘要卡与控件及两点画图;`cargo test --workspace` 中除依赖 `ES_SPEC_SCHEMA` 的补全用例外全部通过。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 
 未验证:
 
-- 未在真实窗口中人工查看 History 页的深浅色、窄窗口和表格排布;本批只有无头测试。
+- 未在真实窗口中人工查看 History 区块的深浅色、窄窗口和表格排布;本批只有无头测试。
+- History 区块位于总览底部,其摘要卡与工具栏在 1280×801 窗口首屏之外;真实滚动、窄窗口下标题行 chip 的换行尚未人工查看。
 - 没有用真实运行数日产生的文件测量读取耗时、文件大小和清理停顿;也没有在大集群上验证采样负载与写入开销。
 - 保留期恰好在写入过程中到达、磁盘写满、数据目录不可写等真实故障路径只有代码级处理,未做故障注入。
 - `dirs::data_local_dir()` 在三个平台上的实际路径与权限未逐一核对。

@@ -749,8 +749,6 @@ impl TableDelegate for IndexTable {
 enum Detail {
     Node(String),
     Index(String),
-    /// The local cross-restart sample view.
-    History,
 }
 
 impl NodeTable {
@@ -1831,6 +1829,7 @@ impl Monitoring {
         // writing the previous cluster's samples before the new one starts.
         self.history.reset(connection.map(connection_key));
         self.history.prune();
+        self.ensure_history_loaded(cx);
         let empty = self.node_empty_message();
         self.node_table.update(cx, |state, cx| {
             state.delegate_mut().set_rows(Vec::new(), empty);
@@ -1850,6 +1849,7 @@ impl Monitoring {
         self.active = active;
         if active {
             self.start(cx);
+            self.ensure_history_loaded(cx);
         } else {
             self.stop(cx);
         }
@@ -2339,11 +2339,13 @@ impl Monitoring {
         }
     }
 
-    /// Opens the History view and reads the stored samples for its current range.
-    fn open_history(&mut self, cx: &mut Context<Self>) {
-        self.detail = Some(Detail::History);
-        self.reload_history(cx);
-        cx.notify();
+    /// Reads the stored samples once per connection and range. The section is part of the
+    /// overview, so the read happens when the page is shown rather than on a button press; a
+    /// second visit reuses the points already in memory.
+    fn ensure_history_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.active && !self.history.loaded && !self.history.loading {
+            self.reload_history(cx);
+        }
     }
 
     fn reload_history(&mut self, cx: &mut Context<Self>) {
@@ -2406,9 +2408,7 @@ impl Monitoring {
             return;
         }
         self.history.range = range;
-        if matches!(self.detail, Some(Detail::History)) {
-            self.reload_history(cx);
-        }
+        self.reload_history(cx);
         cx.notify();
     }
 
@@ -2704,14 +2704,6 @@ impl Monitoring {
             .tooltip("Refresh now")
             .accessibility_label("Refresh now")
             .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx)));
-        let history = Button::new("monitoring-history")
-            .ghost()
-            .small()
-            .icon(IconName::Clock)
-            .label("History")
-            .tooltip("Local sample history")
-            .accessibility_label("Local sample history")
-            .on_click(cx.listener(|this, _, _, cx| this.open_history(cx)));
         let status = self.header_status(SystemTime::now());
         div()
             .id("monitoring-header")
@@ -2743,9 +2735,6 @@ impl Monitoring {
                     .into_any_element(),
             })
             .child(div().flex_1())
-            .when(!matches!(self.detail, Some(Detail::History)), |row| {
-                row.child(history)
-            })
             .child(interval)
             .child(pause)
             .child(refresh)
@@ -3041,7 +3030,8 @@ impl Monitoring {
                             .child(self.render_vitals(&series, now, surfaces, cx))
                             .child(self.render_overview_trends(&series, now, surfaces, cx))
                             .child(self.render_node_table(surfaces, cx))
-                            .child(self.render_index_table(surfaces, cx)),
+                            .child(self.render_index_table(surfaces, cx))
+                            .child(self.render_history_section(surfaces, cx)),
                     ),
             )
     }
@@ -4243,12 +4233,10 @@ impl Monitoring {
             )
     }
 
-    /// The node table: one row per node in the newest node stats response, sorted by name. The
-    /// table scrolls its own rows so a large cluster does not make the page unbounded.
-    /// The local history view: what has been kept across restarts, with the controls that decide
-    /// what is kept. The samples are read from disk when the view opens; while it is open each new
-    /// sample is appended in memory as well.
-    fn render_history_detail(
+    /// The local history section at the bottom of the overview: what has been kept across
+    /// restarts, with the controls that decide what is kept. Samples are read from disk when the
+    /// page is shown; while the overview is visible each new sample is appended in memory as well.
+    fn render_history_section(
         &self,
         surfaces: Surfaces,
         cx: &mut Context<Self>,
@@ -4419,84 +4407,90 @@ impl Monitoring {
             );
         }
         div()
-            .id("monitoring-history-detail")
+            .id("monitoring-history")
             .test_support()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
             .flex()
             .flex_col()
+            .flex_none()
             .gap_2()
-            .child(self.render_detail_header("History".into(), meta, None))
             .child(
                 div()
-                    .id("monitoring-history-scroll")
-                    .flex_1()
-                    .min_h_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .min_w_0()
-                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("History"),
+                    )
+                    .child(div().flex_1())
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(self.render_detail_band(
-                                "monitoring-history-summary",
-                                px(112.),
-                                cards,
-                                surfaces,
-                                cx,
-                            ))
-                            .child(self.render_history_toolbar(cx))
-                            .when(!issues.is_empty(), |column| {
-                                column.child(
-                                    div()
-                                        .id("monitoring-history-issues")
-                                        .aria_label(
-                                            issues
-                                                .iter()
-                                                .map(SharedString::as_ref)
-                                                .collect::<Vec<_>>()
-                                                .join(" · "),
-                                        )
-                                        .test_support()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(radius_lg)
-                                        .bg(surfaces.panel)
-                                        .child(
-                                            Icon::new(IconName::TriangleAlert)
-                                                .xsmall()
-                                                .text_color(warning),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .children(issues),
-                                        ),
-                                )
-                            })
-                            .child(self.render_trends_panel(
-                                "monitoring-history-trends",
-                                TrendsPanel {
-                                    slots,
-                                    has_data,
-                                    empty,
-                                    switch: Some(
-                                        self.render_history_mode_switch(cx).into_any_element(),
-                                    ),
-                                },
-                                surfaces,
-                                cx,
-                            )),
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .min_w_0()
+                            .children(meta),
                     ),
             )
+            .child(self.render_detail_band(
+                "monitoring-history-summary",
+                px(112.),
+                cards,
+                surfaces,
+                cx,
+            ))
+            .child(self.render_history_toolbar(cx))
+            .when(!issues.is_empty(), |column| {
+                column.child(
+                    div()
+                        .id("monitoring-history-issues")
+                        .aria_label(
+                            issues
+                                .iter()
+                                .map(SharedString::as_ref)
+                                .collect::<Vec<_>>()
+                                .join(" · "),
+                        )
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(radius_lg)
+                        .bg(surfaces.panel)
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(warning),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(muted)
+                                .children(issues),
+                        ),
+                )
+            })
+            .child(self.render_trends_panel(
+                "monitoring-history-trends",
+                TrendsPanel {
+                    slots,
+                    has_data,
+                    empty,
+                    switch: Some(self.render_history_mode_switch(cx).into_any_element()),
+                },
+                surfaces,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -5141,7 +5135,6 @@ impl Render for Monitoring {
             Some(Detail::Index(name)) => self
                 .render_index_detail(name, surfaces, cx)
                 .into_any_element(),
-            Some(Detail::History) => self.render_history_detail(surfaces, cx),
         };
         div()
             .size_full()
@@ -7872,17 +7865,16 @@ mod tests {
         });
     }
 
-    /// The History view reports the kept samples, offers its range and retention controls, and
-    /// draws a chart once there are two points.
+    /// The overview's History section reports the kept samples, offers its range and retention
+    /// controls, and draws a chart once there are two points.
     #[gpui_kit::test]
-    fn the_history_view_shows_samples_and_controls(cx: &mut TestAppContext) {
+    fn the_history_section_shows_samples_and_controls(cx: &mut TestAppContext) {
         let (window, page) = page(cx);
         cx.simulate_window_resize(window, size(px(1280.), px(801.)));
         cx.update_window(window, |_, window, cx| {
             window.activate_window();
             let now = SystemTime::now();
             page.update(cx, |page, cx| {
-                page.detail = Some(Detail::History);
                 page.history.cluster = Some(connection_key("c1"));
                 page.history.loaded = true;
                 let first = unix_millis(now - Duration::from_secs(4 * 60));
@@ -7906,7 +7898,7 @@ mod tests {
                 cx.notify();
             });
             window.render_frame(cx);
-            assert!(window.try_find("monitoring-history-detail").is_some());
+            assert!(window.try_find("monitoring-history").is_some());
             let samples = window
                 .find("monitoring-history-samples")
                 .label()
@@ -7934,22 +7926,24 @@ mod tests {
                 "monitoring-history-range-24h",
                 "monitoring-history-range-7d",
             ] {
-                assert!(window.try_find(id).is_some(), "{id} exists");
+                assert!(!window.find_all(id).is_empty(), "{id} exists");
             }
             assert!(
-                window.try_find("monitoring-history-retention").is_some(),
+                !window.find_all("monitoring-history-retention").is_empty(),
                 "retention is configurable from the view"
             );
             assert!(
-                window
-                    .try_find("monitoring-history-chart-cpu-plot")
-                    .is_some(),
+                !window
+                    .find_all("monitoring-history-chart-cpu-plot")
+                    .is_empty(),
                 "five points draw the pressure chart"
             );
 
-            window.click("monitoring-history-range-1h", cx);
+            page.update(cx, |page, cx| {
+                page.set_history_range(HistoryRange::Hour, cx);
+                page.toggle_history(cx);
+            });
             assert_eq!(page.read(cx).history.range, HistoryRange::Hour);
-            window.click("monitoring-history-saving", cx);
             assert!(!page.read(cx).history.config.enabled);
         })
         .unwrap();
