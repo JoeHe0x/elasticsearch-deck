@@ -56,16 +56,18 @@ const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 /// The paces offered by the page header.
 const INTERVALS: [u64; 4] = [2, 5, 10, 30];
 
-/// The number of fast samples kept in memory, independent of how long the app runs.
-const MAX_SAMPLES: usize = 300;
+/// The hard cap on the fast sample ring. Retention runs by age (see `push_sample`), so a slower
+/// pace holds fewer samples; this only bounds memory if the clock stops advancing and the ages
+/// never grow. It allows the widest window at the fastest pace plus a few spare points.
+const MAX_SAMPLES: usize = 2_000;
 
-/// The slow samples kept for an index detail page: half an hour at the default slow pace, wider
-/// than the widest overview window.
-const MAX_INDEX_SAMPLES: usize = 60;
+/// The slow samples kept for an index detail page: an hour at the fastest slow pace, so the
+/// widest overview window is full there too.
+const MAX_INDEX_SAMPLES: usize = 300;
 
 /// The number of indices whose rate history is retained. Rows are sorted by store size, so a
 /// cluster with thousands of indices keeps the ones most likely to be opened; the open index is
-/// always kept. At 60 points each this bounds the history to a few megabytes.
+/// always kept. At a few hundred points each this bounds the history to a few megabytes.
 const MAX_TRACKED_INDICES: usize = 400;
 
 /// How many fast ticks separate two slow ticks. Index stats and per-index health are much larger
@@ -73,13 +75,22 @@ const MAX_TRACKED_INDICES: usize = 400;
 /// default pace, 12 seconds at the fastest.
 const SLOW_EVERY: u32 = 6;
 
-/// The chart windows offered by the page. The buffer holds about twenty-five minutes at the
-/// default pace, so fifteen is the widest span that is always full.
-const WINDOWS: [(u64, &str); 3] = [
+/// The chart windows offered by the page. The sample ring covers the widest of them, so every
+/// window fills once the page has sampled that long.
+const WINDOWS: [(u64, &str); 5] = [
     (60, "Last 1 minute"),
     (300, "Last 5 minutes"),
     (900, "Last 15 minutes"),
+    (1_800, "Last 30 minutes"),
+    (3_600, "Last 1 hour"),
 ];
+
+/// The widest window above; the sample ring must always cover it.
+const WIDEST_WINDOW: Duration = Duration::from_secs(WINDOWS[WINDOWS.len() - 1].0);
+
+/// How far past the widest window the ring keeps its oldest point, so the first rate in the
+/// window still has a predecessor at the slowest pace.
+const SAMPLE_MARGIN: Duration = Duration::from_secs(30);
 
 /// The default chart window.
 const DEFAULT_WINDOW: Duration = Duration::from_secs(300);
@@ -2236,11 +2247,18 @@ impl Monitoring {
         });
     }
 
-    /// Keeps the window bounded. The buffer is a ring, not a log: the oldest point leaves when
-    /// the newest arrives, so memory does not grow with uptime.
+    /// Keeps the window bounded. The buffer is a ring, not a log: it holds the widest chart
+    /// window and drops anything older, so memory follows the sampling pace rather than uptime.
     fn push_sample(&mut self, sample: es_client::monitoring::ClusterSample) {
         self.samples.push_back(sample);
         while self.samples.len() > MAX_SAMPLES {
+            self.samples.pop_front();
+        }
+        while let Some((oldest, newest)) = self.samples.front().zip(self.samples.back()) {
+            let span = newest.at.duration_since(oldest.at).unwrap_or_default();
+            if span <= WIDEST_WINDOW + SAMPLE_MARGIN {
+                break;
+            }
             self.samples.pop_front();
         }
     }
@@ -5602,6 +5620,8 @@ fn window_short(window: Duration) -> &'static str {
     match window.as_secs() {
         60 => "1m",
         900 => "15m",
+        1_800 => "30m",
+        3_600 => "1h",
         _ => "5m",
     }
 }
@@ -5611,6 +5631,8 @@ fn window_span(window: Duration) -> &'static str {
     match window.as_secs() {
         60 => "last 1 minute",
         900 => "last 15 minutes",
+        1_800 => "last 30 minutes",
+        3_600 => "last hour",
         _ => "last 5 minutes",
     }
 }
@@ -6232,6 +6254,31 @@ mod tests {
         });
     }
 
+    #[gpui_kit::test]
+    fn the_sample_ring_keeps_the_widest_window(cx: &mut TestAppContext) {
+        let (_window, page) = page(cx);
+        let start = SystemTime::now();
+        page.update(cx, |page, _| {
+            for minute in 0..=180 {
+                page.push_sample(cluster_sample(
+                    start + Duration::from_secs(minute * 60),
+                    Vec::new(),
+                ));
+            }
+            let newest = page.samples.back().expect("samples were pushed").at;
+            let oldest = page.samples.front().expect("samples were pushed").at;
+            let span = newest.duration_since(oldest).unwrap_or_default();
+            assert!(
+                span >= WIDEST_WINDOW,
+                "three hours of samples keep at least the widest window"
+            );
+            assert!(
+                span <= WIDEST_WINDOW + SAMPLE_MARGIN,
+                "nothing older than the widest window plus the rate margin is kept"
+            );
+        });
+    }
+
     #[test]
     fn forbidden_and_transient_statuses_are_told_apart() {
         let forbidden = classify(
@@ -6816,6 +6863,10 @@ mod tests {
             assert!(
                 window.try_find_by_label("Last 1 minute").is_some(),
                 "the menu offers the shorter window"
+            );
+            assert!(
+                window.try_find_by_label("Last 1 hour").is_some(),
+                "the menu offers the widest window"
             );
             window.press("escape", cx);
             window.render_frame(cx);
