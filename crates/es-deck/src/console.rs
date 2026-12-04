@@ -1735,25 +1735,39 @@ impl Console {
                 }
             }),
         );
-        let table = cx.new(|cx| TableState::new(table, window, cx));
+        let table = cx.new(|cx| {
+            TableState::new(table, window, cx)
+                // Field cells select themselves; the `#` column selects the whole row.
+                .cell_selectable(true)
+                .row_selectable(false)
+                .row_header(false)
+        });
         cx.subscribe_in(
             &table,
             window,
             |this, table, ev: &TableEvent, window, cx| {
-                if let TableEvent::SelectRow(ix) = ev {
-                    this.detail = Some(*ix);
-                    let text = table
-                        .read(cx)
-                        .delegate()
-                        .doc(*ix)
-                        .unwrap_or_default()
-                        .to_string();
-                    // `set_value` emits no change event, so the colors are refreshed by hand.
-                    this.detail_view
-                        .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
-                    this.detail_paint.refresh(&text, cx);
-                    cx.notify();
+                // Only the row-number column opens the document; selecting a field cell leaves
+                // the side panel as it is.
+                let TableEvent::SelectRow(row) = ev else {
+                    return;
+                };
+                let row = *row;
+                // Selecting the same row again keeps the panel's selection and scroll position.
+                if this.detail == Some(row) {
+                    return;
                 }
+                this.detail = Some(row);
+                let text = table
+                    .read(cx)
+                    .delegate()
+                    .doc(row)
+                    .unwrap_or_default()
+                    .to_string();
+                // `set_value` emits no change event, so the colors are refreshed by hand.
+                this.detail_view
+                    .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+                this.detail_paint.refresh(&text, cx);
+                cx.notify();
             },
         )
         .detach();

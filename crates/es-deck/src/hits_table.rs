@@ -11,9 +11,9 @@ use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, T
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    App, ClickEvent, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
 /// The table as the Console result and the Data Browser both show it.
@@ -66,6 +66,7 @@ pub type OnSort = Rc<dyn Fn(&str, ColumnSort, &mut Window, &mut App)>;
 
 pub struct HitsTable {
     names: Vec<String>,
+    /// The row-number column, then one column per name.
     columns: Vec<Column>,
     rows: Vec<Vec<SharedString>>,
     kinds: Vec<Vec<CellKind>>,
@@ -75,24 +76,37 @@ pub struct HitsTable {
     on_sort: Option<OnSort>,
 }
 
+/// Width of the row-number column: enough for four digits and their padding.
+const ROW_NUMBER_WIDTH: f32 = 56.;
+
 impl HitsTable {
     pub fn new(hits: Hits) -> Self {
         let names = hits.columns;
-        let columns = names
-            .iter()
-            .enumerate()
-            .map(|(ix, name)| {
-                let column = Column::new(name.clone(), name.clone())
-                    .resizable(true)
-                    .movable(true)
-                    .width(width_for(name, ix, &hits.rows));
-                if is_numeric(ix, &hits.kinds) {
-                    column.text_right()
-                } else {
-                    column
-                }
-            })
-            .collect();
+        let mut columns = Vec::with_capacity(names.len() + 1);
+        // The numbers stay put while the fields scroll: they answer "which row", which does not
+        // depend on which field is in view.
+        columns.push(
+            Column::new("#", "#")
+                .width(px(ROW_NUMBER_WIDTH))
+                .fixed_left()
+                .resizable(false)
+                .movable(false)
+                // A row number is not a field: its header does not select a column, and its cells
+                // select the row rather than themselves.
+                .selectable(false)
+                .p_0(),
+        );
+        columns.extend(names.iter().enumerate().map(|(ix, name)| {
+            let column = Column::new(name.clone(), name.clone())
+                .resizable(true)
+                .movable(true)
+                .width(width_for(name, ix, &hits.rows));
+            if is_numeric(ix, &hits.kinds) {
+                column.text_right()
+            } else {
+                column
+            }
+        }));
         let kinds = hits.kinds;
         let docs = hits.docs;
         let rows = hits
@@ -134,7 +148,7 @@ impl HitsTable {
         current: Option<(&str, ColumnSort)>,
         on_sort: OnSort,
     ) -> Self {
-        for (name, column) in self.names.iter().zip(&mut self.columns) {
+        for (name, column) in self.names.iter().zip(self.columns.iter_mut().skip(1)) {
             if !sortable(name) {
                 continue;
             }
@@ -198,7 +212,10 @@ impl TableDelegate for HitsTable {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        if let (Some(on_sort), Some(name)) = (&self.on_sort, self.names.get(col_ix)) {
+        if col_ix == 0 {
+            return;
+        }
+        if let (Some(on_sort), Some(name)) = (&self.on_sort, self.names.get(col_ix - 1)) {
             on_sort(name, sort, window, cx);
         }
     }
@@ -224,10 +241,23 @@ impl TableDelegate for HitsTable {
         &mut self,
         col_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let name = SharedString::from(self.names[col_ix].clone());
-        let tip = self.types[col_ix]
+        if col_ix == 0 {
+            return div()
+                .id("th-row-number")
+                .w_full()
+                .h_full()
+                .flex()
+                .items_center()
+                .px(px(8.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().muted_foreground)
+                .child("#");
+        }
+        let data_ix = col_ix - 1;
+        let name = SharedString::from(self.names[data_ix].clone());
+        let tip = self.types[data_ix]
             .as_ref()
             .map(|ty| SharedString::from(format!("{name} · {ty}")));
         div()
@@ -250,12 +280,40 @@ impl TableDelegate for HitsTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let text = self.rows[row_ix][col_ix].clone();
-        let kind = self.kinds[row_ix][col_ix];
+        // The row-number cell is the row selector: a click there takes the whole row, while a
+        // click on a field's cell takes only that cell.
+        if col_ix == 0 {
+            let number = (row_ix + 1).to_string();
+            let muted = cx.theme().muted_foreground;
+            return div()
+                .id(("row-number", row_ix))
+                .size_full()
+                .flex()
+                .items_center()
+                .px(px(8.))
+                .text_color(muted)
+                .child(SharedString::from(number))
+                .on_click(cx.listener(move |table, _: &ClickEvent, _window, cx| {
+                    cx.stop_propagation();
+                    table.set_selected_row(row_ix, cx);
+                }))
+                // Cell selection otherwise swallows the right click that opens the row menu.
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |table, _: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        table.set_right_clicked_row(Some(row_ix), cx);
+                    }),
+                )
+                .test_support();
+        }
+        let data_ix = col_ix - 1;
+        let text = self.rows[row_ix][data_ix].clone();
+        let kind = self.kinds[row_ix][data_ix];
         let theme = cx.theme();
         // Values that line up by character (ids, numbers, structures) read better in mono. Words
         // do not: a whole column of long names in a wide mono face is a wall of grey.
-        let name = self.names[col_ix].as_str();
+        let name = self.names[data_ix].as_str();
         let mono = matches!(
             kind,
             CellKind::Number | CellKind::Array(_) | CellKind::Object
@@ -303,9 +361,81 @@ impl TableDelegate for HitsTable {
         cell.when(cut, |c| {
             c.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
         })
+        // Cell selection otherwise swallows the right click that opens the row menu.
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |table, _: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                table.set_right_clicked_row(Some(row_ix), cx);
+            }),
+        )
+        .test_support()
     }
 
     fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
-        self.rows[row_ix][col_ix].to_string()
+        if col_ix == 0 {
+            return (row_ix + 1).to_string();
+        }
+        self.rows[row_ix][col_ix - 1].to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use gpui_kit::component::table::ColumnFixed;
+
+    fn hits() -> Hits {
+        Hits {
+            columns: vec!["a".into(), "n".into()],
+            rows: vec![vec!["x".into(), "1".into()], vec!["y".into(), "2".into()]],
+            kinds: vec![
+                vec![CellKind::Text, CellKind::Number],
+                vec![CellKind::Text, CellKind::Number],
+            ],
+            total: None,
+            took_ms: None,
+            docs: vec!["{}".into(), "{}".into()],
+        }
+    }
+
+    /// The `#` column leads, stays put while the fields scroll, and counts from one; the field
+    /// columns keep their data and indices behind it.
+    #[gpui_kit::test]
+    fn the_row_number_column_leads_and_counts_from_one(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let table = HitsTable::new(hits());
+        cx.update(|cx| {
+            assert_eq!(table.columns_count(cx), 3);
+            let number = table.column(0, cx);
+            assert_eq!(number.name, "#");
+            assert_eq!(number.fixed, Some(ColumnFixed::Left));
+            assert!(!number.resizable, "a row number has nothing to resize");
+            assert!(!number.movable, "the numbers stay left of the fields");
+            assert!(!number.selectable, "the header does not select a column");
+            assert_eq!(number.sort, None, "there is nothing to sort by");
+
+            assert_eq!(table.cell_text(0, 0, cx), "1");
+            assert_eq!(table.cell_text(1, 0, cx), "2");
+            assert_eq!(table.cell_text(0, 1, cx), "x", "field cells shift by one");
+            assert_eq!(table.cell_text(1, 2, cx), "2");
+        });
+    }
+
+    /// Sorting marks only field columns; the row-number column never grows a sort arrow.
+    #[gpui_kit::test]
+    fn only_field_columns_are_sortable(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let table = HitsTable::new(hits()).sorting(
+            |name| name == "n",
+            None,
+            Rc::new(|_: &str, _: ColumnSort, _: &mut Window, _: &mut App| {}),
+        );
+        cx.update(|cx| {
+            assert_eq!(table.column(0, cx).sort, None);
+            assert_eq!(table.column(1, cx).sort, None, "a is not sortable");
+            assert_eq!(table.column(2, cx).sort, Some(ColumnSort::Default));
+        });
     }
 }

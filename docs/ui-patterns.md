@@ -114,9 +114,9 @@ Tab 条可以有 `+ 新建`、拖拽排序、右上角「重开已关闭的 Tab�
 
 ### 2.5 结果表格
 
-- 表头右键:`Copy column name`、按该列排序、隐藏列。我们的 `HitsTable::context_menu`(`hits_table.rs:206`)只给了整行 `Copy row as JSON`,因为 0.12.0 的 `TableDelegate::context_menu` 只给 `row_ix`。要复制单元格,需要在 `render_td` 里给单元格自己挂 `context_menu`(或先做单元格选中),工作量 S–M。
+- 表头右键:`Copy column name`、按该列排序、隐藏列。我们的 `HitsTable::context_menu`(`hits_table.rs:206`)只给了整行 `Copy row as JSON`,因为 0.12.0 的 `TableDelegate::context_menu` 只给 `row_ix`。单元格选中已经做了,复制单元格值还差在 `render_td` 里给单元格挂一个复制动作(或把 `selected_cell` 暴露到工具栏),工作量 S。
 - 行/选区导出 CSV/JSON:右键菜单和底栏都可以有,我们按 PRD V6 属 P1、不在本期,先把「复制」做好。
-- 已实现(两个表格共用 `hits_table`):点击表头排序;右上角列菜单逐列显隐,隐藏过列时提供 `Show all`;点击行在表格右侧打开完整文档,可复制、关闭;表头 tooltip 显示 mapping 类型(缓存里有才有)。Data Browser 的排序是服务端 `_search` 的 `sort`,改的是它自己生成的请求;REST Console 的排序只排已经返回的行,不重写用户的 DSL,所以不会把整个索引排好——要全局排序得自己在请求里加 `sort`。Console 的隐藏列、排序方向与打开的文档按 Tab 保存,切换 Tab 后回来仍在。
+- 已实现(两个表格共用 `hits_table`):点击表头排序;右上角列菜单逐列显隐,隐藏过列时提供 `Show all`;最左固定 `#` 行号列,点 `#` 选中整行并在右侧打开该行完整文档(可复制、关闭),点字段单元格只选中单元格、不改变右侧文档;表头 tooltip 显示 mapping 类型(缓存里有才有)。Data Browser 的排序是服务端 `_search` 的 `sort`,改的是它自己生成的请求;REST Console 的排序只排已经返回的行,不重写用户的 DSL,所以不会把整个索引排好——要全局排序得自己在请求里加 `sort`。Console 的隐藏列、排序方向与打开的文档按 Tab 保存,切换 Tab 后回来仍在。
 - 响应保存:对话框保留输入的名字;没写扩展名时补 `.json`,用户自己写的扩展名(含 `.txt`)保持原样。
 
 ### 2.6 会话恢复

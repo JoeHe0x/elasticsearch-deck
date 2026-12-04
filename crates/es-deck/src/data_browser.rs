@@ -325,25 +325,39 @@ impl DataBrowser {
                 let _ = this_entity.update(cx, |this, cx| this.sort_by(name, sort, window, cx));
             }),
         );
-        let table = cx.new(|cx| TableState::new(table, window, cx));
+        let table = cx.new(|cx| {
+            TableState::new(table, window, cx)
+                // Field cells select themselves; the `#` column selects the whole row.
+                .cell_selectable(true)
+                .row_selectable(false)
+                .row_header(false)
+        });
         cx.subscribe_in(
             &table,
             window,
             |this, table, ev: &TableEvent, window, cx| {
-                if let TableEvent::SelectRow(ix) = ev {
-                    this.detail = Some(*ix);
-                    let text = table
-                        .read(cx)
-                        .delegate()
-                        .doc(*ix)
-                        .unwrap_or_default()
-                        .to_string();
-                    // `set_value` emits no change event, so the colors are refreshed by hand.
-                    this.doc_view
-                        .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
-                    this.doc_paint.refresh(&text, cx);
-                    cx.notify();
+                // Only the row-number column opens the document; selecting a field cell leaves
+                // the side panel as it is.
+                let TableEvent::SelectRow(row) = ev else {
+                    return;
+                };
+                let row = *row;
+                // Selecting the same row again keeps the panel's selection and scroll position.
+                if this.detail == Some(row) {
+                    return;
                 }
+                this.detail = Some(row);
+                let text = table
+                    .read(cx)
+                    .delegate()
+                    .doc(row)
+                    .unwrap_or_default()
+                    .to_string();
+                // `set_value` emits no change event, so the colors are refreshed by hand.
+                this.doc_view
+                    .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+                this.doc_paint.refresh(&text, cx);
+                cx.notify();
             },
         )
         .detach();
@@ -636,8 +650,10 @@ impl Render for DataBrowser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::ElementId;
     use gpui_kit::TestAppContext;
     use gpui_kit::component::table::TableDelegate as _;
+    use gpui_kit::test::TestWindowExt as _;
     use httpmock::prelude::*;
 
     const HITS: &str = r#"{"hits":{"total":{"value":500,"relation":"eq"},"hits":[
@@ -707,6 +723,39 @@ mod tests {
             assert!(doc.is_some());
             // The side panel's editor holds the selected row's whole document.
             assert_eq!(b.doc_view.read(cx).value().as_ref(), doc.unwrap());
+        });
+        // The `#` cell takes the whole row and opens its document; a field cell takes only that
+        // cell and leaves the document alone.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("row-number", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let b = browser.read(cx);
+            let table = b.table.as_ref().unwrap().read(cx);
+            assert_eq!(table.selected_row(), Some(0));
+            assert_eq!(table.selected_cell(), None);
+            assert_eq!(b.detail, Some(0), "the row opens its document");
+        });
+        cx.update_window(window, |_, window, cx| {
+            // Row 1, the `_index` column: the row-number column shifts every field by one.
+            let cell = ElementId::from(("table-cell", (1u64 << 32) | 2));
+            window.click(cell, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let b = browser.read(cx);
+            let table = b.table.as_ref().unwrap().read(cx);
+            assert_eq!(table.selected_row(), None);
+            assert_eq!(table.selected_cell(), Some((1, 2)));
+            assert_eq!(
+                b.detail,
+                Some(0),
+                "a field cell does not change the open document"
+            );
         });
         cx.update_window(window, |_, window, cx| {
             browser.update(cx, |b, cx| {
