@@ -7,6 +7,7 @@ mod assets;
 mod completion;
 mod connect;
 mod console;
+mod dashboard_history;
 mod data_browser;
 mod docs_page;
 mod flagged_lines;

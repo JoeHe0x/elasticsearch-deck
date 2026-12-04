@@ -2984,8 +2984,10 @@ impl Console {
         // The page owns its sampling clock. Hand it the current connection on every switch (a
         // test or a reconnect may have changed it) and tell it whether it is now visible.
         let (page, http) = (self.page, self.http.clone());
+        let name = self.connection_name();
+        let connection = (!name.is_empty()).then_some(name.as_str());
         self.monitoring.update(cx, |monitoring, cx| {
-            monitoring.set_client(http, cx);
+            monitoring.set_client(http, connection, cx);
             monitoring.set_active(page == Page::Monitoring, window, cx);
         });
         window.focus(self.rail_focus.page(page), cx);
@@ -3235,7 +3237,7 @@ impl Console {
         self.cluster_version = Some(done.version);
         self.http = Some(done.client.clone());
         self.monitoring.update(cx, |monitoring, cx| {
-            monitoring.set_client(Some(done.client.clone()), cx)
+            monitoring.set_client(Some(done.client.clone()), Some(done.name.as_str()), cx)
         });
         self.online = true;
         self.refresh_history(cx);

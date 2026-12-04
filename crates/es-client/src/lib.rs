@@ -11,6 +11,7 @@ mod hits;
 mod json_tree;
 mod meta;
 pub mod monitoring;
+pub mod monitoring_history;
 pub mod saved;
 mod store;
 pub use connection::{AuthKind, Connection, Identity, Keychain, Secrets};

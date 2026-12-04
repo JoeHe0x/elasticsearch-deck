@@ -9,7 +9,8 @@
 //! well as the timer.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use es_client::monitoring::{
@@ -20,10 +21,13 @@ use es_client::monitoring::{
     parse_shard_health, parse_shard_stats, parse_stats, rates, shard_health_request,
     shard_stats_request, stats_request,
 };
+use es_client::monitoring_history::{HistoryPoint, connection_key, from_unix_millis, unix_millis};
 use es_client::{Client, Request, Response};
+use futures::StreamExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::{AreaChart, LineChart};
+use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
@@ -31,7 +35,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Side, Sizable as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Side, Sizable as _, WindowExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FontWeight, Hsla,
@@ -40,6 +46,7 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, px, rems,
 };
 
+use crate::dashboard_history::{self, Range as HistoryRange};
 use crate::surface::Surfaces;
 
 /// The default sampling pace. The cluster and node endpoints are cheap enough to poll this often
@@ -730,6 +737,8 @@ impl TableDelegate for IndexTable {
 enum Detail {
     Node(String),
     Index(String),
+    /// The local cross-restart sample view.
+    History,
 }
 
 impl NodeTable {
@@ -981,6 +990,16 @@ struct DetailChart<'a> {
     color: Hsla,
     reading: SharedString,
     empty: SharedString,
+}
+
+/// The contents of one Trends card. Grouped because the card is built the same way on the
+/// overview, both detail pages and the History view, and passing the pieces separately made the
+/// builder easy to call with the wrong pairing of empty text and data.
+struct TrendsPanel {
+    slots: Vec<gpui_kit::AnyElement>,
+    has_data: bool,
+    empty: SharedString,
+    switch: Option<gpui_kit::AnyElement>,
 }
 
 /// The active-shard cell's one line. States that are usually zero are shown only when they are
@@ -1382,11 +1401,164 @@ struct Wants {
     index_health: bool,
 }
 
+/// The most points the History charts keep after downsampling. A week at the default pace is far
+/// more than a chart can draw distinguishably; bucketing keeps the line readable and the redraw
+/// cheap.
+const MAX_HISTORY_CHART_POINTS: usize = 240;
+
+/// The raw samples held for the open History view. Beyond this the oldest are dropped; reaching it
+/// needs a 2-second interval across the full seven-day retention, which is already an unusual
+/// setup.
+const MAX_HISTORY_POINTS: usize = 200_000;
+
+/// One file operation for the history writer. Sending commands through one task keeps a prune or
+/// clear from rewriting the file underneath an append.
+enum HistoryCommand {
+    Append(Box<HistoryPoint>),
+    Prune(Duration),
+    Clear(String),
+}
+
+/// Owns the history file's writer task. `_task` is kept alive with the page; dropping it ends the
+/// task and any commands still queued.
+struct HistoryWriter {
+    tx: futures::channel::mpsc::UnboundedSender<HistoryCommand>,
+    _task: gpui_kit::Task<()>,
+    error: Arc<Mutex<Option<SharedString>>>,
+}
+
+impl HistoryWriter {
+    fn send(&self, command: HistoryCommand) {
+        // A closed channel means the page is going away; losing the write is acceptable.
+        let _ = self.tx.unbounded_send(command);
+    }
+
+    fn error(&self) -> Option<SharedString> {
+        self.error.lock().ok().and_then(|error| error.clone())
+    }
+}
+
+fn start_history_writer(path: PathBuf, cx: &mut Context<Monitoring>) -> HistoryWriter {
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let error = Arc::new(Mutex::new(None));
+    let seen = error.clone();
+    let task = cx.background_spawn(async move {
+        while let Some(command) = rx.next().await {
+            let outcome = match command {
+                HistoryCommand::Append(point) => {
+                    es_client::monitoring_history::append(&path, &point)
+                }
+                HistoryCommand::Prune(retention) => {
+                    let before = SystemTime::now()
+                        .checked_sub(retention)
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    es_client::monitoring_history::prune(&path, before)
+                }
+                HistoryCommand::Clear(cluster) => {
+                    es_client::monitoring_history::clear(&path, &cluster)
+                }
+            };
+            if let Ok(mut slot) = seen.lock() {
+                *slot = outcome
+                    .err()
+                    .map(|error| SharedString::from(error.to_string()));
+            }
+        }
+    });
+    HistoryWriter {
+        tx,
+        _task: task,
+        error,
+    }
+}
+
+/// The History view's state: settings, the samples loaded from disk, and the background work that
+/// reads and writes them. The samples are kept as they were written; downsampling happens when the
+/// charts are built.
+struct HistoryState {
+    paths: Option<dashboard_history::Paths>,
+    config: dashboard_history::Config,
+    writer: Option<HistoryWriter>,
+    /// The key of the connection whose samples this view shows.
+    cluster: Option<String>,
+    points: Vec<HistoryPoint>,
+    range: HistoryRange,
+    mode: dashboard_history::Mode,
+    loaded: bool,
+    loading: bool,
+    skipped: usize,
+    /// Guards a late read from a previous range or connection from replacing fresher data.
+    load_id: u64,
+    load_task: Option<gpui_kit::Task<()>>,
+    error: Option<SharedString>,
+}
+
+impl HistoryState {
+    fn new(cx: &mut Context<Monitoring>) -> Self {
+        let paths = dashboard_history::Paths::platform();
+        let config = paths
+            .as_ref()
+            .map_or_else(dashboard_history::Config::default, |paths| {
+                dashboard_history::Config::load(&paths.config)
+            });
+        let writer = paths
+            .as_ref()
+            .map(|paths| start_history_writer(paths.samples.clone(), cx));
+        Self {
+            paths,
+            config,
+            writer,
+            cluster: None,
+            points: Vec::new(),
+            range: HistoryRange::default(),
+            mode: dashboard_history::Mode::default(),
+            loaded: false,
+            loading: false,
+            skipped: 0,
+            load_id: 0,
+            load_task: None,
+            error: None,
+        }
+    }
+
+    fn save_config(&self) {
+        if let Some(paths) = &self.paths {
+            let config = self.config;
+            let path = paths.config.clone();
+            // Small file; doing it inline keeps the change durable before the next sample.
+            config.save(&path);
+        }
+    }
+
+    fn prune(&self) {
+        if let (Some(writer), true) = (&self.writer, self.config.enabled) {
+            writer.send(HistoryCommand::Prune(self.config.retention()));
+        }
+    }
+
+    fn writer_error(&self) -> Option<SharedString> {
+        self.writer.as_ref().and_then(HistoryWriter::error)
+    }
+
+    fn reset(&mut self, cluster: Option<String>) {
+        self.cluster = cluster;
+        self.points.clear();
+        self.loaded = false;
+        self.loading = false;
+        self.skipped = 0;
+        self.load_id = self.load_id.wrapping_add(1);
+        self.load_task = None;
+        self.error = None;
+    }
+}
+
 /// The Monitoring page state. It owns the sampling task, the last values from each endpoint, the
 /// in-memory sample window and the index table's rows. Rendering reads only already-computed
 /// values.
 pub struct Monitoring {
     http: Option<Arc<Client>>,
+    /// The connected connection's local name, the identity under which history is filed.
+    connection: Option<String>,
     /// Whether Monitoring is the page on screen.
     active: bool,
     /// Whether the window is active. Kept beside `active` so a page switch can decide without
@@ -1441,6 +1613,8 @@ pub struct Monitoring {
     shards_in_flight: bool,
     shard_task: Option<gpui_kit::Task<()>>,
     shard_table: Entity<TableState<ShardTable>>,
+    /// Local, cross-restart samples and the history view's controls.
+    history: HistoryState,
 }
 
 impl Monitoring {
@@ -1495,8 +1669,10 @@ impl Monitoring {
             .col_movable(false)
             .col_resizable(false)
         });
+        let history = HistoryState::new(cx);
         let this = Self {
             http: None,
+            connection: None,
             active: false,
             window_active: window.is_window_active(),
             paused: false,
@@ -1526,6 +1702,7 @@ impl Monitoring {
             shards_in_flight: false,
             shard_task: None,
             shard_table,
+            history,
         };
         // The window is the authority on foreground/background; the page cannot sample while it
         // is inactive, and comes back with one immediate tick when it returns.
@@ -1599,18 +1776,27 @@ impl Monitoring {
         this
     }
 
-    /// Points the page at a connection. Switching to a different client clears every sample and
-    /// error so data from two clusters never share a chart; the same client is left untouched.
-    pub(crate) fn set_client(&mut self, http: Option<Arc<Client>>, cx: &mut Context<Self>) {
-        let unchanged = match (&self.http, &http) {
-            (None, None) => true,
-            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+    /// Points the page at a connection. Switching to a different client or connection clears
+    /// every sample and error so data from two clusters never share a chart; the same pair is left
+    /// untouched.
+    pub(crate) fn set_client(
+        &mut self,
+        http: Option<Arc<Client>>,
+        connection: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let unchanged = match (&self.http, &http, &self.connection) {
+            (None, None, existing) => existing.as_deref() == connection,
+            (Some(old), Some(new), existing) => {
+                Arc::ptr_eq(old, new) && existing.as_deref() == connection
+            }
             _ => false,
         };
         if unchanged {
             return;
         }
         self.http = http;
+        self.connection = connection.map(str::to_string);
         self.task = None;
         self.in_flight = false;
         self.paused = false;
@@ -1631,6 +1817,10 @@ impl Monitoring {
         self.shards_for = None;
         self.shards_in_flight = false;
         self.shard_task = None;
+        // The history file is keyed by the local connection name, so a switch stops showing and
+        // writing the previous cluster's samples before the new one starts.
+        self.history.reset(connection.map(connection_key));
+        self.history.prune();
         let empty = self.node_empty_message();
         self.node_table.update(cx, |state, cx| {
             state.delegate_mut().set_rows(Vec::new(), empty);
@@ -1656,7 +1846,7 @@ impl Monitoring {
 
     /// Drops the connection and all data. Used when the console disconnects.
     pub(crate) fn reset(&mut self, cx: &mut Context<Self>) {
-        self.set_client(None, cx);
+        self.set_client(None, None, cx);
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -1775,7 +1965,9 @@ impl Monitoring {
         // A sample is one instant where both fast endpoints agreed. Partial ticks update their own
         // endpoint but do not invent a sample with a value left over from an older response.
         if let Some((health, nodes)) = fresh {
-            self.push_sample(es_client::monitoring::ClusterSample { at, health, nodes });
+            let sample = es_client::monitoring::ClusterSample { at, health, nodes };
+            self.record_history(&sample);
+            self.push_sample(sample);
         }
         if nodes_arrived {
             self.sync_nodes(previous_nodes.as_deref(), previous_at, at, cx);
@@ -2053,6 +2245,197 @@ impl Monitoring {
         }
     }
 
+    /// Writes one cluster-level sample to the local history, when it is enabled and the page knows
+    /// which connection produced it. The point is also added to the open History view so the chart
+    /// does not wait for a reload after every tick.
+    fn record_history(&mut self, sample: &ClusterSample) {
+        if !self.history.config.enabled {
+            return;
+        }
+        let Some(cluster) = self.history.cluster.clone() else {
+            return;
+        };
+        let elapsed = self
+            .samples
+            .back()
+            .map(|previous| sample.at.duration_since(previous.at).unwrap_or_default());
+        let cluster_rates = self
+            .samples
+            .back()
+            .zip(elapsed)
+            .map(|(previous, elapsed)| rates(&previous.nodes, &sample.nodes, elapsed));
+        let totals = self.stats.data.as_ref();
+        let point = HistoryPoint {
+            at: unix_millis(sample.at),
+            cluster,
+            status: sample.health.status,
+            nodes: sample.health.nodes,
+            active_shards: sample.health.active_shards,
+            unassigned_shards: sample.health.unassigned_shards,
+            active_shards_percent: sample.health.active_shards_percent,
+            docs: totals.and_then(|stats| stats.total_docs),
+            store_bytes: totals.and_then(|stats| stats.total_store_bytes),
+            cpu_percent: max_cpu_percent(&sample.nodes),
+            heap_percent: max_heap_used_percent(&sample.nodes),
+            disk_percent: max_disk_used_percent(&sample.nodes),
+            indexing_per_sec: cluster_rates.and_then(|rates| rates.indexing_per_sec),
+            search_per_sec: cluster_rates.and_then(|rates| rates.search_per_sec),
+            indexing_latency_ms: cluster_rates.and_then(|rates| rates.indexing_latency_ms),
+            search_latency_ms: cluster_rates.and_then(|rates| rates.search_latency_ms),
+            gc_percent: cluster_rates.and_then(|rates| rates.gc_percent),
+            rejected_per_sec: cluster_rates.and_then(|rates| rates.rejected_per_sec),
+        };
+        if let Some(writer) = &self.history.writer {
+            writer.send(HistoryCommand::Append(Box::new(point.clone())));
+        }
+        // While the view is open, the sample belongs there immediately. A sample that arrives
+        // while a read is in flight is left to the next tick's read instead of being shown twice.
+        if self.history.loaded {
+            let since = SystemTime::now()
+                .checked_sub(self.history.range.duration())
+                .map_or(0, unix_millis);
+            if point.at >= since {
+                self.history.points.push(point);
+                if self.history.points.len() > MAX_HISTORY_POINTS {
+                    let excess = self.history.points.len() - MAX_HISTORY_POINTS;
+                    self.history.points.drain(..excess);
+                }
+            }
+        }
+    }
+
+    /// Opens the History view and reads the stored samples for its current range.
+    fn open_history(&mut self, cx: &mut Context<Self>) {
+        self.detail = Some(Detail::History);
+        self.reload_history(cx);
+        cx.notify();
+    }
+
+    fn reload_history(&mut self, cx: &mut Context<Self>) {
+        let Some(paths) = self.history.paths.clone() else {
+            self.history.points.clear();
+            self.history.loaded = true;
+            self.history.loading = false;
+            cx.notify();
+            return;
+        };
+        let Some(cluster) = self.history.cluster.clone() else {
+            self.history.points.clear();
+            self.history.loaded = true;
+            self.history.loading = false;
+            cx.notify();
+            return;
+        };
+        let since = SystemTime::now()
+            .checked_sub(self.history.range.duration())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let path = paths.samples;
+        self.history.load_id = self.history.load_id.wrapping_add(1);
+        let id = self.history.load_id;
+        self.history.loading = true;
+        self.history.loaded = false;
+        self.history.error = None;
+        self.history.load_task = Some(cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move {
+                    es_client::monitoring_history::load(&path, &cluster, since)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.history.load_id != id {
+                    return;
+                }
+                this.history.loading = false;
+                this.history.loaded = true;
+                match loaded {
+                    Ok(loaded) => {
+                        let mut points = loaded.points;
+                        if points.len() > MAX_HISTORY_POINTS {
+                            let excess = points.len() - MAX_HISTORY_POINTS;
+                            points.drain(..excess);
+                        }
+                        this.history.points = points;
+                        this.history.skipped = loaded.skipped;
+                        this.history.error = None;
+                    }
+                    Err(error) => this.history.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn set_history_range(&mut self, range: HistoryRange, cx: &mut Context<Self>) {
+        if self.history.range == range {
+            return;
+        }
+        self.history.range = range;
+        if matches!(self.detail, Some(Detail::History)) {
+            self.reload_history(cx);
+        }
+        cx.notify();
+    }
+
+    fn set_history_mode(&mut self, mode: dashboard_history::Mode, cx: &mut Context<Self>) {
+        if self.history.mode == mode {
+            return;
+        }
+        self.history.mode = mode;
+        cx.notify();
+    }
+
+    fn toggle_history(&mut self, cx: &mut Context<Self>) {
+        self.history.config.enabled = !self.history.config.enabled;
+        self.history.save_config();
+        self.history.prune();
+        cx.notify();
+    }
+
+    fn set_history_retention(&mut self, days: u64, cx: &mut Context<Self>) {
+        if !dashboard_history::RETENTIONS.contains(&days)
+            || self.history.config.retention_days == days
+        {
+            return;
+        }
+        self.history.config.retention_days = days;
+        self.history.save_config();
+        self.history.prune();
+        cx.notify();
+    }
+
+    /// Clears only this connection's samples, after asking. Other connections' histories are
+    /// untouched; the settings stay as they are.
+    fn confirm_clear_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+            let this = this.clone();
+            alert
+                .title("Clear local history?")
+                .description(
+                    "The samples stored on this computer for this connection are removed. \
+                     Other connections are kept.",
+                )
+                .ok_text("Clear history")
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    this.update(cx, |this, cx| this.clear_history(cx));
+                    true
+                })
+        });
+    }
+
+    fn clear_history(&mut self, cx: &mut Context<Self>) {
+        if let (Some(writer), Some(cluster)) = (&self.history.writer, &self.history.cluster) {
+            writer.send(HistoryCommand::Clear(cluster.clone()));
+        }
+        self.history.points.clear();
+        self.history.skipped = 0;
+        self.history.loaded = true;
+        self.history.error = None;
+        cx.notify();
+    }
+
     fn toggle_paused(&mut self, cx: &mut Context<Self>) {
         self.paused = !self.paused;
         if self.paused {
@@ -2286,6 +2669,14 @@ impl Monitoring {
             .tooltip("Refresh now")
             .accessibility_label("Refresh now")
             .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx)));
+        let history = Button::new("monitoring-history")
+            .ghost()
+            .small()
+            .icon(IconName::Clock)
+            .label("History")
+            .tooltip("Local sample history")
+            .accessibility_label("Local sample history")
+            .on_click(cx.listener(|this, _, _, cx| this.open_history(cx)));
         let status = self.header_status(SystemTime::now());
         div()
             .id("monitoring-header")
@@ -2317,6 +2708,9 @@ impl Monitoring {
                     .into_any_element(),
             })
             .child(div().flex_1())
+            .when(!matches!(self.detail, Some(Detail::History)), |row| {
+                row.child(history)
+            })
             .child(interval)
             .child(pause)
             .child(refresh)
@@ -2567,7 +2961,17 @@ impl Monitoring {
             .into_iter()
             .map(|chart| self.render_trend_slot(chart, now, cx))
             .collect();
-        self.render_trends_panel("monitoring-trends", slots, has_data, empty, surfaces, cx)
+        self.render_trends_panel(
+            "monitoring-trends",
+            TrendsPanel {
+                slots,
+                has_data,
+                empty,
+                switch: Some(self.render_chart_mode_switch(cx).into_any_element()),
+            },
+            surfaces,
+            cx,
+        )
     }
 
     fn render_details(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2751,12 +3155,16 @@ impl Monitoring {
     fn render_trends_panel(
         &self,
         id: &'static str,
-        slots: Vec<gpui_kit::AnyElement>,
-        has_data: bool,
-        empty: SharedString,
+        panel: TrendsPanel,
         surfaces: Surfaces,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
+        let TrendsPanel {
+            slots,
+            has_data,
+            empty,
+            switch,
+        } = panel;
         let theme = cx.theme();
         let border = theme.border;
         let radius = theme.radius_lg;
@@ -2782,7 +3190,7 @@ impl Monitoring {
                             .child("Trends"),
                     )
                     .child(div().flex_1())
-                    .child(self.render_chart_mode_switch(cx)),
+                    .when_some(switch, |row, switch| row.child(switch)),
             )
             .when(has_data, |panel| {
                 panel.child(div().flex().w_full().h(px(136.)).children(
@@ -2839,6 +3247,26 @@ impl Monitoring {
                 "Latency",
                 ChartMode::Latency,
             ))
+    }
+
+    /// The History view's switch between the three groups of stored metrics.
+    fn render_history_mode_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode = self.history.mode;
+        let button = |value: dashboard_history::Mode| {
+            Button::new(format!("monitoring-history-mode-{}", value.key()))
+                .xsmall()
+                .label(value.label())
+                .when(mode == value, |button| button.secondary())
+                .when(mode != value, |button| button.ghost())
+                .on_click(cx.listener(move |this, _, _, cx| this.set_history_mode(value, cx)))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(button(dashboard_history::Mode::Pressure))
+            .child(button(dashboard_history::Mode::Throughput))
+            .child(button(dashboard_history::Mode::Latency))
     }
 
     /// One chart inside the trends panel. The newest reading sits beside the title so the line
@@ -3352,9 +3780,14 @@ impl Monitoring {
                             ))
                             .child(self.render_trends_panel(
                                 "monitoring-node-charts",
-                                charts,
-                                has_chart_data,
-                                empty,
+                                TrendsPanel {
+                                    slots: charts,
+                                    has_data: has_chart_data,
+                                    empty,
+                                    switch: Some(
+                                        self.render_chart_mode_switch(cx).into_any_element(),
+                                    ),
+                                },
                                 surfaces,
                                 cx,
                             ))
@@ -3654,9 +4087,14 @@ impl Monitoring {
                             ))
                             .child(self.render_trends_panel(
                                 "monitoring-index-charts",
-                                charts,
-                                has_chart_data,
-                                empty,
+                                TrendsPanel {
+                                    slots: charts,
+                                    has_data: has_chart_data,
+                                    empty,
+                                    switch: Some(
+                                        self.render_chart_mode_switch(cx).into_any_element(),
+                                    ),
+                                },
                                 surfaces,
                                 cx,
                             ))
@@ -3764,6 +4202,375 @@ impl Monitoring {
 
     /// The node table: one row per node in the newest node stats response, sorted by name. The
     /// table scrolls its own rows so a large cluster does not make the page unbounded.
+    /// The local history view: what has been kept across restarts, with the controls that decide
+    /// what is kept. The samples are read from disk when the view opens; while it is open each new
+    /// sample is appended in memory as well.
+    fn render_history_detail(
+        &self,
+        surfaces: Surfaces,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let radius_lg = theme.radius_lg;
+        let warning = theme.warning;
+        let now = SystemTime::now();
+        let since = now
+            .checked_sub(self.history.range.duration())
+            .map_or(0, unix_millis);
+        let mut count = 0usize;
+        let mut oldest = None;
+        let mut newest = None;
+        let mut yellow = 0usize;
+        let mut red = 0usize;
+        for point in self.history.points.iter().filter(|point| point.at >= since) {
+            count += 1;
+            oldest.get_or_insert(point.at);
+            newest = Some(point.at);
+            match point.status {
+                HealthStatus::Yellow => yellow += 1,
+                HealthStatus::Red => red += 1,
+                HealthStatus::Green | HealthStatus::Unknown => {}
+            }
+        }
+        let span = oldest
+            .zip(newest)
+            .map(|(oldest, newest)| {
+                from_unix_millis(newest).duration_since(from_unix_millis(oldest))
+            })
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let (attention, attention_color) = if count > 0 && red > 0 {
+            (format!("{red} red · {yellow} yellow"), theme.danger)
+        } else if count > 0 && yellow > 0 {
+            (format!("{yellow} yellow"), theme.warning)
+        } else if count == 0 {
+            ("No samples".into(), muted)
+        } else {
+            ("All green".into(), theme.success)
+        };
+        let coverage = if count > 0 {
+            span_figure(span)
+        } else {
+            "—".into()
+        };
+        let latest = newest.map_or_else(
+            || SharedString::from("—"),
+            |at| SharedString::from(age_text(from_unix_millis(at), now)),
+        );
+        let cards = vec![
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-history-samples",
+                    "Samples",
+                    count_text(Some(count as u64)),
+                    &format!("in the {}", self.history.range.label().to_lowercase()),
+                    theme.chart_1,
+                ),
+                now,
+                cx,
+            ),
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-history-coverage",
+                    "Coverage",
+                    coverage.into(),
+                    "oldest to newest",
+                    theme.chart_2,
+                ),
+                now,
+                cx,
+            ),
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-history-latest",
+                    "Last sample",
+                    latest,
+                    "on this computer",
+                    theme.chart_3,
+                ),
+                now,
+                cx,
+            ),
+            self.render_detail_metric(
+                stat_card(
+                    "monitoring-history-attention",
+                    "Health",
+                    attention.into(),
+                    if self.history.config.enabled {
+                        "saving locally"
+                    } else {
+                        "saving is off"
+                    },
+                    attention_color,
+                ),
+                now,
+                cx,
+            ),
+        ];
+        let series = history_series(&self.history.points, self.history.range, now);
+        let kinds: Vec<ChartKind> = match self.history.mode {
+            dashboard_history::Mode::Pressure => {
+                vec![ChartKind::Cpu, ChartKind::Heap, ChartKind::Disk]
+            }
+            dashboard_history::Mode::Throughput => vec![ChartKind::Indexing, ChartKind::Search],
+            dashboard_history::Mode::Latency => ChartKind::LATENCY.to_vec(),
+        };
+        let charts: Vec<DetailChart<'_>> = kinds
+            .into_iter()
+            .map(|kind| {
+                let points = kind.points(&series);
+                DetailChart {
+                    id: format!("monitoring-history-chart-{}", kind.slug()),
+                    title: kind.title(),
+                    points,
+                    unit: kind.unit(),
+                    color: chart_color(kind, theme),
+                    reading: points
+                        .last()
+                        .map(|point| kind.unit().value_text(point.value))
+                        .unwrap_or_else(|| "—".into()),
+                    empty: self.history_chart_empty(count),
+                }
+            })
+            .collect();
+        let has_data = charts.iter().any(|chart| chart.points.len() >= 2);
+        let empty = charts
+            .first()
+            .map(|chart| chart.empty.clone())
+            .unwrap_or_default();
+        let slots: Vec<gpui_kit::AnyElement> = charts
+            .into_iter()
+            .map(|chart| self.render_trend_slot(chart, now, cx))
+            .collect();
+        let mut meta = vec![
+            meta_chip(self.history.range.label(), surfaces, theme),
+            meta_chip(
+                if self.history.config.enabled {
+                    "Stored on this computer"
+                } else {
+                    "Saving is off"
+                },
+                surfaces,
+                theme,
+            ),
+        ];
+        if self.history.skipped > 0 {
+            meta.push(meta_chip(
+                &format!("{} unreadable lines skipped", self.history.skipped),
+                surfaces,
+                theme,
+            ));
+        }
+        let mut issues: Vec<SharedString> = Vec::new();
+        if let Some(error) = &self.history.error {
+            issues.push(format!("Could not read local history: {error}").into());
+        }
+        if let Some(error) = self.history.writer_error() {
+            issues.push(format!("Could not write local history: {error}").into());
+        }
+        if !self.history.config.enabled {
+            issues.push(
+                "Saving is off. Samples from this session are not added to the local history."
+                    .into(),
+            );
+        }
+        div()
+            .id("monitoring-history-detail")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.render_detail_header("History".into(), meta, None))
+            .child(
+                div()
+                    .id("monitoring-history-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scrollbar()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(self.render_detail_band(
+                                "monitoring-history-summary",
+                                px(112.),
+                                cards,
+                                surfaces,
+                                cx,
+                            ))
+                            .child(self.render_history_toolbar(cx))
+                            .when(!issues.is_empty(), |column| {
+                                column.child(
+                                    div()
+                                        .id("monitoring-history-issues")
+                                        .aria_label(
+                                            issues
+                                                .iter()
+                                                .map(SharedString::as_ref)
+                                                .collect::<Vec<_>>()
+                                                .join(" · "),
+                                        )
+                                        .test_support()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(radius_lg)
+                                        .bg(surfaces.panel)
+                                        .child(
+                                            Icon::new(IconName::TriangleAlert)
+                                                .xsmall()
+                                                .text_color(warning),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .children(issues),
+                                        ),
+                                )
+                            })
+                            .child(self.render_trends_panel(
+                                "monitoring-history-trends",
+                                TrendsPanel {
+                                    slots,
+                                    has_data,
+                                    empty,
+                                    switch: Some(
+                                        self.render_history_mode_switch(cx).into_any_element(),
+                                    ),
+                                },
+                                surfaces,
+                                cx,
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn history_chart_empty(&self, count: usize) -> SharedString {
+        if self.history.loading {
+            "Reading local history…".into()
+        } else if count == 0 {
+            "No samples in this range.".into()
+        } else {
+            "Waiting for more samples.".into()
+        }
+    }
+
+    /// The History view's controls: range, retention, whether saving is on, and a clear action.
+    fn render_history_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let radius_lg = theme.radius_lg;
+        let panel = Surfaces::new(theme).panel;
+        let entity = cx.entity();
+        let range = self.history.range;
+        let range_buttons = HistoryRange::ALL.into_iter().map(|value| {
+            Button::new(format!("monitoring-history-range-{}", value.key()))
+                .xsmall()
+                .label(value.short())
+                .tooltip(value.label())
+                .accessibility_label(value.label())
+                .when(range == value, |button| button.secondary())
+                .when(range != value, |button| button.ghost())
+                .on_click(cx.listener(move |this, _, _, cx| this.set_history_range(value, cx)))
+        });
+        let retention = self.history.config.retention_days;
+        let retention_button = Button::new("monitoring-history-retention")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Clock)
+            .label(format!("Keep {retention}d"))
+            .dropdown_caret(true)
+            .tooltip("History retention")
+            .accessibility_label(format!("Keep history for {retention} days"))
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                let menu = dashboard_history::RETENTIONS
+                    .iter()
+                    .fold(menu, |menu, days| {
+                        let entity = entity.clone();
+                        let days = *days;
+                        menu.item(
+                            PopupMenuItem::new(if days == 1 {
+                                "1 day".to_string()
+                            } else {
+                                format!("{days} days")
+                            })
+                            .checked(days == retention)
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |this, cx| this.set_history_retention(days, cx))
+                            }),
+                        )
+                    });
+                menu.check_side(Side::Right)
+            });
+        let enabled = self.history.config.enabled;
+        let saving = Button::new("monitoring-history-saving")
+            .xsmall()
+            .icon(IconName::ToggleLeft)
+            .label(if enabled { "Saving" } else { "Off" })
+            .tooltip(if enabled {
+                "Stop saving samples on this computer"
+            } else {
+                "Start saving samples on this computer"
+            })
+            .accessibility_label(if enabled {
+                "History saving is on"
+            } else {
+                "History saving is off"
+            })
+            .when(enabled, |button| button.secondary())
+            .when(!enabled, |button| button.ghost())
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx)));
+        let clear = Button::new("monitoring-history-clear")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Trash)
+            .label("Clear")
+            .tooltip("Remove this connection's local history")
+            .accessibility_label("Clear local history")
+            .disabled(self.history.points.is_empty())
+            .on_click(cx.listener(|this, _, window, cx| this.confirm_clear_history(window, cx)));
+        div()
+            .id("monitoring-history-toolbar")
+            .test_support()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(radius_lg)
+            .bg(panel)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Local samples"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Numeric samples only; no requests, URLs or credentials."),
+            )
+            .child(div().flex_1())
+            .children(range_buttons)
+            .child(retention_button)
+            .child(saving)
+            .child(clear)
+    }
+
     fn render_node_table(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -4291,6 +5098,7 @@ impl Render for Monitoring {
             Some(Detail::Index(name)) => self
                 .render_index_detail(name, surfaces, cx)
                 .into_any_element(),
+            Some(Detail::History) => self.render_history_detail(surfaces, cx),
         };
         div()
             .size_full()
@@ -4369,6 +5177,130 @@ fn age_text(at: SystemTime, now: SystemTime) -> String {
         format!("{}m ago", seconds / 60)
     } else {
         format!("{}h ago", seconds / 3_600)
+    }
+}
+
+/// How a bucket of stored samples collapses into one chart point.
+#[derive(Clone, Copy)]
+enum Bucket {
+    /// Percentages keep the worst node's value over the bucket.
+    Max,
+    /// Throughput and latency are averaged, so a single bucket does not read like a burst.
+    Mean,
+}
+
+/// Reduces a series to at most `max` points. The first and last samples are always inside the
+/// result, so the chart still covers the selected range.
+fn downsample(points: Vec<ChartPoint>, max: usize, bucket: Bucket) -> Vec<ChartPoint> {
+    let max = max.max(2);
+    if points.len() <= max {
+        return points;
+    }
+    let first = points[0].at;
+    let span = points
+        .last()
+        .and_then(|last| last.at.duration_since(first).ok())
+        .unwrap_or_default();
+    let width = (span.as_millis() as f64 / (max - 1) as f64).max(1.0);
+    let mut out = Vec::with_capacity(max);
+    let mut slot = 0usize;
+    let (mut sum, mut peak, mut count) = (0.0_f64, f64::MIN, 0usize);
+    let flush = |out: &mut Vec<ChartPoint>, slot: usize, sum: f64, peak: f64, count: usize| {
+        if count == 0 {
+            return;
+        }
+        let value = match bucket {
+            Bucket::Max => peak,
+            Bucket::Mean => sum / count as f64,
+        };
+        let offset = slot as f64 * width;
+        let at = first + Duration::from_millis(offset as u64);
+        out.push(ChartPoint { at, value });
+    };
+    for point in points {
+        let offset = point
+            .at
+            .duration_since(first)
+            .unwrap_or_default()
+            .as_millis() as f64;
+        let next = ((offset / width).floor() as usize).min(max - 1);
+        if next != slot {
+            flush(&mut out, slot, sum, peak, count);
+            slot = next;
+            sum = 0.0;
+            peak = f64::MIN;
+            count = 0;
+        }
+        sum += point.value;
+        peak = peak.max(point.value);
+        count += 1;
+    }
+    flush(&mut out, slot, sum, peak, count);
+    out
+}
+
+fn push_history_point(target: &mut Vec<ChartPoint>, at: SystemTime, value: Option<f64>) {
+    if let Some(value) = finite(value) {
+        target.push(ChartPoint { at, value });
+    }
+}
+
+/// Builds the History view's chart series from stored samples. The points were filtered by range
+/// when read, and live points are filtered again here; bucketing happens after both so the shape
+/// does not depend on whether the view was opened before or after the samples were written.
+fn history_series(points: &[HistoryPoint], range: HistoryRange, now: SystemTime) -> ChartSeries {
+    let since = now.checked_sub(range.duration()).map_or(0, unix_millis);
+    let mut series = ChartSeries::default();
+    for point in points.iter().filter(|point| point.at >= since) {
+        let at = from_unix_millis(point.at);
+        push_history_point(&mut series.cpu, at, point.cpu_percent);
+        push_history_point(&mut series.heap, at, point.heap_percent);
+        push_history_point(&mut series.disk, at, point.disk_percent);
+        push_history_point(&mut series.indexing, at, point.indexing_per_sec);
+        push_history_point(&mut series.search, at, point.search_per_sec);
+        push_history_point(&mut series.indexing_latency, at, point.indexing_latency_ms);
+        push_history_point(&mut series.search_latency, at, point.search_latency_ms);
+    }
+    let max = MAX_HISTORY_CHART_POINTS;
+    series.cpu = downsample(std::mem::take(&mut series.cpu), max, Bucket::Max);
+    series.heap = downsample(std::mem::take(&mut series.heap), max, Bucket::Max);
+    series.disk = downsample(std::mem::take(&mut series.disk), max, Bucket::Max);
+    series.indexing = downsample(std::mem::take(&mut series.indexing), max, Bucket::Mean);
+    series.search = downsample(std::mem::take(&mut series.search), max, Bucket::Mean);
+    series.indexing_latency = downsample(
+        std::mem::take(&mut series.indexing_latency),
+        max,
+        Bucket::Mean,
+    );
+    series.search_latency = downsample(
+        std::mem::take(&mut series.search_latency),
+        max,
+        Bucket::Mean,
+    );
+    series
+}
+
+/// A compact duration for the History summary: `45s`, `12m`, `3h 10m`, `2d 4h`.
+fn span_figure(span: Duration) -> String {
+    let seconds = span.as_secs();
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 48 * 3_600 {
+        let (hours, minutes) = (seconds / 3_600, (seconds % 3_600) / 60);
+        if minutes > 0 {
+            format!("{hours}h {minutes}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        let (days, hours) = (seconds / 86_400, (seconds % 86_400) / 3_600);
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
     }
 }
 
@@ -6771,6 +7703,221 @@ mod tests {
                 "No shards reported for this index."
             );
         });
+    }
+
+    /// Downsampling keeps the range's ends, keeps peaks for percentages and averages throughput.
+    #[test]
+    fn history_downsampling_keeps_peaks_and_the_range() {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let points: Vec<ChartPoint> = (0..1_000)
+            .map(|step| ChartPoint {
+                at: start + Duration::from_secs(step),
+                value: step as f64,
+            })
+            .collect();
+        let peaks = downsample(points.clone(), 100, Bucket::Max);
+        assert!(peaks.len() <= 100);
+        assert_eq!(peaks.first().unwrap().at, start);
+        assert_eq!(
+            peaks.last().unwrap().value,
+            999.0,
+            "the newest peak survives"
+        );
+
+        let means = downsample(points, 100, Bucket::Mean);
+        assert!(
+            means.first().unwrap().value < peaks.first().unwrap().value,
+            "an averaged bucket sits below its peak"
+        );
+    }
+
+    #[test]
+    fn history_series_ignores_points_outside_the_range() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        let point = |ago: u64, cpu: f64| HistoryPoint {
+            at: unix_millis(now - Duration::from_secs(ago)),
+            cluster: "c".into(),
+            status: HealthStatus::Green,
+            cpu_percent: Some(cpu),
+            heap_percent: Some(cpu + 1.0),
+            indexing_per_sec: Some(cpu),
+            ..HistoryPoint::default()
+        };
+        let points = vec![point(2 * 3_600, 10.0), point(30, 20.0), point(10, 30.0)];
+        let series = history_series(&points, HistoryRange::Hour, now);
+        assert_eq!(series.cpu.len(), 2);
+        assert_eq!(series.cpu[0].value, 20.0);
+        assert_eq!(series.cpu[1].value, 30.0);
+        assert_eq!(series.indexing.len(), 2);
+        assert_eq!(history_series(&points, HistoryRange::Day, now).cpu.len(), 3);
+    }
+
+    #[test]
+    fn history_spans_read_in_the_largest_useful_unit() {
+        assert_eq!(span_figure(Duration::from_secs(45)), "45s");
+        assert_eq!(span_figure(Duration::from_secs(12 * 60)), "12m");
+        assert_eq!(
+            span_figure(Duration::from_secs(3 * 3_600 + 10 * 60)),
+            "3h 10m"
+        );
+        assert_eq!(
+            span_figure(Duration::from_secs(2 * 86_400 + 4 * 3_600)),
+            "2d 4h"
+        );
+    }
+
+    /// A connection's name is what files its history; switching or dropping it discards the view's
+    /// old samples so two clusters never share a chart.
+    #[gpui_kit::test]
+    fn switching_connections_resets_the_history_view(cx: &mut TestAppContext) {
+        let (_window, page) = page(cx);
+        page.update(cx, |page, cx| {
+            page.set_client(None, Some("alpha"), cx);
+            assert_eq!(page.history.cluster, Some(connection_key("alpha")));
+            page.history.points.push(HistoryPoint::default());
+            page.set_client(None, Some("beta"), cx);
+            assert_eq!(page.history.cluster, Some(connection_key("beta")));
+            assert!(page.history.points.is_empty());
+            page.set_client(None, None, cx);
+            assert_eq!(page.history.cluster, None);
+        });
+    }
+
+    /// The History view reports the kept samples, offers its range and retention controls, and
+    /// draws a chart once there are two points.
+    #[gpui_kit::test]
+    fn the_history_view_shows_samples_and_controls(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.simulate_window_resize(window, size(px(1280.), px(801.)));
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            let now = SystemTime::now();
+            page.update(cx, |page, cx| {
+                page.detail = Some(Detail::History);
+                page.history.cluster = Some(connection_key("c1"));
+                page.history.loaded = true;
+                let first = unix_millis(now - Duration::from_secs(4 * 60));
+                page.history.points = (0..5)
+                    .map(|step| HistoryPoint {
+                        at: first + step * 60_000,
+                        cluster: connection_key("c1"),
+                        status: if step == 4 {
+                            HealthStatus::Yellow
+                        } else {
+                            HealthStatus::Green
+                        },
+                        cpu_percent: Some(10.0 + step as f64),
+                        heap_percent: Some(40.0),
+                        disk_percent: Some(60.0),
+                        indexing_per_sec: Some(5.0 + step as f64),
+                        search_per_sec: Some(2.0),
+                        ..HistoryPoint::default()
+                    })
+                    .collect();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("monitoring-history-detail").is_some());
+            let samples = window
+                .find("monitoring-history-samples")
+                .label()
+                .unwrap_or_default()
+                .to_string();
+            assert!(samples.starts_with("Samples: 5."), "{samples}");
+            let coverage = window
+                .find("monitoring-history-coverage")
+                .label()
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                coverage.contains("4m"),
+                "coverage shows the span: {coverage}"
+            );
+            let attention = window
+                .find("monitoring-history-attention")
+                .label()
+                .unwrap_or_default()
+                .to_string();
+            assert!(attention.contains("1 yellow"), "{attention}");
+            for id in [
+                "monitoring-history-range-1h",
+                "monitoring-history-range-6h",
+                "monitoring-history-range-24h",
+                "monitoring-history-range-7d",
+            ] {
+                assert!(window.try_find(id).is_some(), "{id} exists");
+            }
+            assert!(
+                window.try_find("monitoring-history-retention").is_some(),
+                "retention is configurable from the view"
+            );
+            assert!(
+                window
+                    .try_find("monitoring-history-chart-cpu-plot")
+                    .is_some(),
+                "five points draw the pressure chart"
+            );
+
+            window.click("monitoring-history-range-1h", cx);
+            assert_eq!(page.read(cx).history.range, HistoryRange::Hour);
+            window.click("monitoring-history-saving", cx);
+            assert!(!page.read(cx).history.config.enabled);
+        })
+        .unwrap();
+    }
+
+    /// A recorded sample reaches the file through the writer task, and the stored point keeps the
+    /// derived values the History charts need after a restart.
+    #[gpui_kit::test]
+    fn recording_a_sample_appends_it_to_the_local_history(cx: &mut TestAppContext) {
+        let dir =
+            std::env::temp_dir().join(format!("esdeck-monitoring-writer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = dashboard_history::Paths {
+            config: dir.join("dashboard.json"),
+            samples: dir.join("monitoring-history.jsonl"),
+        };
+        let (window, page) = page(cx);
+        let cluster = connection_key("c1");
+        cx.update_window(window, |_, _, cx| {
+            page.update(cx, |page, cx| {
+                page.history.config = dashboard_history::Config::default();
+                page.history.paths = Some(paths.clone());
+                page.history.writer = Some(start_history_writer(paths.samples.clone(), cx));
+                page.history.cluster = Some(cluster.clone());
+                let first = SystemTime::now() - Duration::from_secs(5);
+                let mut before = node("n1", 10.0, 20.0, 10, 100, 0, 0);
+                before.indexing_time_millis = Some(1_000);
+                before.search_time_millis = Some(500);
+                page.samples.push_back(cluster_sample(first, vec![before]));
+                let mut after = node("n1", 40.0, 30.0, 10, 100, 50, 25);
+                after.indexing_time_millis = Some(1_100);
+                after.search_time_millis = Some(550);
+                let second = cluster_sample(first + Duration::from_secs(5), vec![after]);
+                page.record_history(&second);
+            });
+        })
+        .unwrap();
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if paths.samples.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let loaded =
+            es_client::monitoring_history::load(&paths.samples, &cluster, SystemTime::UNIX_EPOCH)
+                .unwrap();
+        assert_eq!(loaded.points.len(), 1);
+        let point = &loaded.points[0];
+        assert_eq!(point.status, HealthStatus::Green);
+        assert_eq!(point.cpu_percent, Some(40.0));
+        assert_eq!(point.indexing_per_sec, Some(10.0));
+        assert!(
+            point.search_latency_ms.is_some(),
+            "rates are computed when the sample is written"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Runs the test app until `done` holds, allowing a real HTTP response to arrive.
