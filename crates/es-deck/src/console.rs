@@ -1002,6 +1002,12 @@ impl Console {
             .map(PathBuf::from)
             .unwrap_or_default()
             .join("docs");
+        // The window button minimizes instead of exiting: a minimized Dashboard keeps sampling
+        // into the local history. Quit (Cmd/Ctrl+Q or the app menu) remains the explicit exit.
+        window.on_window_should_close(cx, |window, _| {
+            window.minimize_window();
+            false
+        });
         let hover_card = cx.new(|_| HoverCard::new(docs_dir));
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -3558,6 +3564,9 @@ impl Console {
         // The title bar is window chrome, not an island: it uses the same ground as the gutters
         // so the top edge and the panels below read as one window.
         TitleBar::new()
+            // Linux's custom close button bypasses the platform close request; send it to the
+            // same minimize path. Other platforms ignore this hook.
+            .on_close_window(|_, window, _| window.minimize_window())
             .bg(surfaces.ground)
             .border_0()
             // macOS draws the menus in the screen's menu bar; a second copy here would repeat
@@ -5197,9 +5206,9 @@ fn path_text(path: &[es_dsl_core::Seg]) -> String {
 mod tests {
     use super::*;
     use crate::lsp_client::sample_index;
-    use gpui_kit::TestAppContext;
     use gpui_kit::component::ThemeMode;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{TestAppContext, VisualTestContext, WindowVisibility};
     use httpmock::prelude::*;
 
     /// Indices stay the rows; a shared alias only tags them as one run and is named once. The
@@ -9292,6 +9301,18 @@ mod tests {
         let resumed = (health.calls(), nodes.calls());
         assert!(resumed.1 > paused.1, "resuming samples both endpoints");
 
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.deactivate_window();
+        visual.simulate_visibility_change(WindowVisibility::Hidden);
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        wait_for(cx, || health.calls() > resumed.0);
+        let minimized = (health.calls(), nodes.calls());
+        assert!(
+            minimized.1 > resumed.1,
+            "a minimized dashboard keeps sampling into the local history"
+        );
+
         cx.update_window(window, |_, window, cx| {
             window.click("rail-console", cx);
             window.render_frame(cx);
@@ -9303,7 +9324,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             (health.calls(), nodes.calls()),
-            resumed,
+            minimized,
             "a hidden page sends nothing"
         );
 
@@ -9312,8 +9333,8 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        wait_for(cx, || health.calls() > resumed.0);
-        assert!(nodes.calls() > resumed.1);
+        wait_for(cx, || health.calls() > minimized.0);
+        assert!(nodes.calls() > minimized.1);
     }
 
     /// A forbidden endpoint is not retried every tick, while the other endpoint keeps working.
