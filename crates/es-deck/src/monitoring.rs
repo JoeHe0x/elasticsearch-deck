@@ -26,7 +26,7 @@ use es_client::{Client, Request, Response};
 use futures::StreamExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::chart::{AreaChart, LineChart};
+use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -3313,7 +3313,10 @@ impl Monitoring {
                 .last()
                 .map(|point| unit.value_text(point.value))
                 .unwrap_or_else(|| "—".into());
-            let plot = LineChart::new(data)
+            // The same area and curve as the vitals band's sparklines, so history here reads as
+            // one visual family with the cards above. The x axis stays on: this chart is the
+            // place the history is read against time, which the cards do not offer.
+            let plot = AreaChart::new(data)
                 .id(format!("{id}-line"))
                 .accessibility_label(format!("{title}: {latest}"))
                 .name(title)
@@ -3321,9 +3324,14 @@ impl Monitoring {
                 .x(move |point| ago_label(point.at, now))
                 .y(|point| point.value)
                 .tooltip_title(move |point| age_text(point.at, now).into())
-                .tooltip_value(move |_, value| unit.value_text(value))
+                .tooltip_value(move |_, _, value| unit.value_text(value))
                 .stroke(color)
-                .linear()
+                .fill(linear_gradient(
+                    180.,
+                    linear_color_stop(color.opacity(0.28), 0.0),
+                    linear_color_stop(color.opacity(0.0), 1.0),
+                ))
+                .natural()
                 .x_axis(true)
                 .x_tick_count(3)
                 .y_axis(false)
