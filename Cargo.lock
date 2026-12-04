@@ -1895,8 +1895,10 @@ dependencies = [
  "httpmock",
  "lsp-server",
  "lsp-types",
+ "raw-window-handle",
  "serde",
  "serde_json",
+ "windows 0.62.2",
 ]
 
 [[package]]

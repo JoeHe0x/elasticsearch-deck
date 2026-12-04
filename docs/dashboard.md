@@ -166,7 +166,7 @@ Argus(`Ray-lea/Argus`)是 Rust + GPUI Kit 的 Windows 任务管理器,界面与�
 
 ### 4.3 采样与生命周期
 
-- **启动条件**:已连接 + 当前页是 Dashboard + 窗口在前台或已最小化。关闭窗口按钮只最小化,不退出进程;最小化期间继续采样,好让采集写入本地历史。用 Quit(Cmd/Ctrl+Q 或应用菜单)才真正退出。
+- **启动条件**:已连接 + 当前页是 Dashboard + 窗口可见或已隐藏到托盘。Windows 上关闭窗口按钮隐藏到系统托盘(与 Argus 一致),不退出进程;隐藏期间继续采样,好让采集写入本地历史。点托盘图标恢复窗口,右键菜单的 Quit 或应用菜单的 Quit(macOS 也可 Cmd+Q)才真正退出。macOS/Linux 关闭时仍是最小化。
 - **节奏**:
   - 快 tick,默认 5 秒:`GET /_cluster/health` 与 `GET /_nodes/stats/os,jvm,fs,indices,thread_pool`。两者可并行;一个失败不影响另一个。
   - 慢 tick,默认 30 秒:`GET /_stats/docs,store,indexing,search,merge,refresh,flush,segments` 与 `GET /_cluster/health?level=indices&filter_path=indices`,用于索引表和集群合计。
@@ -930,13 +930,14 @@ Argus 的指标带是一个圆角容器里的 5 张等宽卡片,卡片由纸面�
 - `dirs::data_local_dir()` 在三个平台上的实际路径与权限未逐一核对。
 - 应用内告警(MO12)仍未实现。
 
-### 16.12 关闭即最小化(2026-12-04)
+### 16.12 关闭到托盘(2026-12-04)
 
-关闭窗口按钮不再退出进程,而是调用 `Window::minimize_window`;采样条件改为"窗口在前台或已最小化",只有失焦但仍可见的窗口停止采样。这样在 Dashboard 页点关闭后,应用留在任务栏,实时采样继续写入本地历史。`Cmd/Ctrl+Q` 与应用菜单的 Quit 仍是明确退出路径。
+Windows 上关闭窗口按钮不再退出进程,也不再在任务栏留一个最小化窗口,而是像 Argus 一样隐藏到系统托盘;采样条件保持"窗口可见或已隐藏",只有失焦但仍可见的窗口停止采样。窗口的位置与最大化状态在隐藏、恢复之间保留。点托盘图标显示或隐藏窗口,右键菜单提供 Show / Quit;macOS/Linux 仍调用 `Window::minimize_window`。应用菜单的 Quit(macOS 也可 `Cmd+Q`)始终是明确退出路径。
 
 实现:
 
-- `console.rs` 在窗口创建时注册 `Window::on_window_should_close`,返回 `false` 阻止关闭并最小化。该回调在 Windows 与 macOS 的平台关闭路径上都会触发。
+- `tray.rs` 只在 Windows 上编译,用 `Shell_NotifyIconW` 添加托盘图标;托盘窗口建在 GPUI 的 UI 线程上,消息由 GPUI 的消息循环分发,因此托盘菜单的 Quit 可以直接 `PostQuitMessage`。Explorer 重启时按 `TaskbarCreated` 重新添加图标。
+- `console.rs` 在窗口创建时注册 `Window::on_window_should_close`:Windows 上先隐藏到托盘,托盘不可用时退回最小化;其他平台仍最小化。Linux 客户区标题栏的关闭按钮走 `TitleBar::on_close_window`,接到同一个最小化路径。
 - `monitoring.rs` 同时观察窗口激活与可见性;`window_allows_sampling(active, visible)` 把"隐藏"视为允许采样,把"可见但失焦"视为不允许。
 - 页面切到 Console 时 `active` 仍会让采样停止;回到 Dashboard 或窗口恢复后立即采一次。
 
@@ -948,5 +949,6 @@ Argus 的指标带是一个圆角容器里的 5 张等宽卡片,卡片由纸面�
 
 未验证:
 
-- 关闭按钮在真实 Windows 窗口中的最小化与恢复尚未人工点击验证;无头测试平台没有实现 `minimize_window`,因此只覆盖了关闭回调之外的采样路径。
+- 在 Windows release 构建上实测:关闭后窗口隐藏而非最小化,托盘点击恢复后矩形与最大化状态不变。托盘右键菜单与真实图标点击尚未用鼠标实测,只验证了消息路径。
+- 托盘图标默认落在 Windows 11 的隐藏图标区,需要用户自行拖到任务栏;系统托盘被禁用时关闭会退回最小化。
 - Linux 的关闭回调与最小化后的可见性上报未实测。

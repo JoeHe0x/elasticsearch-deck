@@ -27,6 +27,8 @@ mod schema_source;
 mod settings;
 mod surface;
 mod targets;
+#[cfg(windows)]
+mod tray;
 
 use anyhow::{Context as _, Result};
 use es_dsl_core::{Index, parse_version};
@@ -78,6 +80,8 @@ fn main() -> Result<()> {
                 ..TitleBar::window_options()
             };
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
+                #[cfg(windows)]
+                tray::install(window);
                 let library = cx.new(|_| library::Library::load(&connections));
                 let draft = library.read(cx).draft();
                 cx.new(|cx| {

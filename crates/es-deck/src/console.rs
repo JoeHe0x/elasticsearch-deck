@@ -1002,9 +1002,14 @@ impl Console {
             .map(PathBuf::from)
             .unwrap_or_default()
             .join("docs");
-        // The window button minimizes instead of exiting: a minimized Dashboard keeps sampling
-        // into the local history. Quit (Cmd/Ctrl+Q or the app menu) remains the explicit exit.
+        // The window button hides to the tray instead of exiting, as Argus does: the Dashboard
+        // keeps sampling into the local history. The app menu's Quit (Cmd+Q on macOS) and the
+        // tray menu remain the explicit exits.
         window.on_window_should_close(cx, |window, _| {
+            #[cfg(windows)]
+            if crate::tray::hide(window) {
+                return false;
+            }
             window.minimize_window();
             false
         });
