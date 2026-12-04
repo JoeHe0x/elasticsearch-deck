@@ -5,8 +5,9 @@
 //! background executor, and then applies each result independently. Cluster health and node stats
 //! run at the fast pace; the heavier index stats and per-index health run every sixth tick. The
 //! page is sampled only while it is the visible page, a cluster is connected, the window is active
-//! and sampling is not paused; losing any of those drops the task, which cancels the HTTP call as
-//! well as the timer.
+//! or minimized, and sampling is not paused; losing any of those drops the task, which cancels the
+//! HTTP call as well as the timer. Sampling survives minimizing so closing the window to the
+//! taskbar can keep the local history filling.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -1572,9 +1573,9 @@ pub struct Monitoring {
     connection: Option<String>,
     /// Whether Monitoring is the page on screen.
     active: bool,
-    /// Whether the window is active. Kept beside `active` so a page switch can decide without
-    /// waiting for the next activation event.
-    window_active: bool,
+    /// Whether the window allows sampling: it is active, or minimized (hidden). Kept beside
+    /// `active` so a page switch can decide without waiting for the next window event.
+    window_allows_sampling: bool,
     paused: bool,
     interval: Duration,
     /// How much of the sample buffer the charts show.
@@ -1685,7 +1686,10 @@ impl Monitoring {
             http: None,
             connection: None,
             active: false,
-            window_active: window.is_window_active(),
+            window_allows_sampling: window_allows_sampling(
+                window.is_window_active(),
+                window.is_visible(),
+            ),
             paused: false,
             interval: DEFAULT_INTERVAL,
             window: DEFAULT_WINDOW,
@@ -1715,20 +1719,15 @@ impl Monitoring {
             shard_table,
             history,
         };
-        // The window is the authority on foreground/background; the page cannot sample while it
-        // is inactive, and comes back with one immediate tick when it returns.
+        // A minimized window is hidden but still allowed to sample; a merely unfocused one is not.
+        // Both events call the same check because platforms order activation and visibility
+        // changes differently.
         cx.observe_window_activation(window, |this, window, cx| {
-            let active = window.is_window_active();
-            if this.window_active == active {
-                return;
-            }
-            this.window_active = active;
-            if active {
-                this.start(cx);
-            } else {
-                this.stop(cx);
-            }
-            cx.notify();
+            this.sync_window_sampling(window, cx);
+        })
+        .detach();
+        cx.observe_window_visibility(window, |this, _, window, cx| {
+            this.sync_window_sampling(window, cx);
         })
         .detach();
         // The node table drops a column instead of scrolling for it when the window is narrow.
@@ -1843,7 +1842,8 @@ impl Monitoring {
 
     /// Tells the page whether it is the visible page. Sampled only while it is.
     pub(crate) fn set_active(&mut self, active: bool, window: &Window, cx: &mut Context<Self>) {
-        self.window_active = window.is_window_active();
+        self.window_allows_sampling =
+            window_allows_sampling(window.is_window_active(), window.is_visible());
         if self.active == active {
             return;
         }
@@ -1866,6 +1866,20 @@ impl Monitoring {
             return;
         }
         self.spawn(true, cx);
+    }
+
+    fn sync_window_sampling(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let allowed = window_allows_sampling(window.is_window_active(), window.is_visible());
+        if self.window_allows_sampling == allowed {
+            return;
+        }
+        self.window_allows_sampling = allowed;
+        if allowed {
+            self.start(cx);
+        } else {
+            self.stop(cx);
+        }
+        cx.notify();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -1907,7 +1921,10 @@ impl Monitoring {
             cx.notify();
             return;
         };
-        if !self.active || !self.window_active || (repeat && self.paused) || !self.is_requestable()
+        if !self.active
+            || !self.window_allows_sampling
+            || (repeat && self.paused)
+            || !self.is_requestable()
         {
             cx.notify();
             return;
@@ -5606,6 +5623,12 @@ fn is_compact(viewport_width: Pixels) -> bool {
     viewport_width < COMPACT_WIDTH
 }
 
+/// A minimized window is hidden and inactive; it keeps sampling so closing to the taskbar still
+/// fills the local history. A visible but unfocused window stops, as before.
+fn window_allows_sampling(active: bool, visible: bool) -> bool {
+    active || !visible
+}
+
 fn window_label(window: Duration) -> &'static str {
     WINDOWS
         .iter()
@@ -6021,7 +6044,7 @@ mod tests {
             window.activate_window();
             page.update(cx, |page, cx| {
                 page.active = true;
-                page.window_active = true;
+                page.window_allows_sampling = true;
                 page.health.apply(Ok(sample()), SystemTime::now());
                 page.nodes.apply(
                     Ok((0..30)
@@ -6062,7 +6085,7 @@ mod tests {
             window.activate_window();
             page.update(cx, |page, cx| {
                 page.active = true;
-                page.window_active = true;
+                page.window_allows_sampling = true;
                 page.health.apply(Ok(sample()), SystemTime::now());
                 page.nodes.apply(Ok(Vec::new()), SystemTime::now());
                 page.stats.apply(
@@ -6140,7 +6163,7 @@ mod tests {
             window.activate_window();
             page.update(cx, |page, cx| {
                 page.active = true;
-                page.window_active = true;
+                page.window_allows_sampling = true;
                 page.in_flight = true;
                 cx.notify();
             });
@@ -6174,7 +6197,7 @@ mod tests {
             window.activate_window();
             page.update(cx, |page, cx| {
                 page.active = true;
-                page.window_active = true;
+                page.window_allows_sampling = true;
                 page.health.apply(Ok(sample()), SystemTime::now());
                 page.nodes.apply(Ok(Vec::new()), SystemTime::now());
                 cx.notify();
@@ -6237,6 +6260,13 @@ mod tests {
         assert_eq!(age_text(now, now), "just now");
         assert_eq!(age_text(now - Duration::from_secs(5), now), "5s ago");
         assert_eq!(age_text(now - Duration::from_secs(120), now), "2m ago");
+    }
+
+    #[test]
+    fn a_minimized_window_keeps_sampling_but_a_background_one_does_not() {
+        assert!(window_allows_sampling(true, true));
+        assert!(!window_allows_sampling(false, true));
+        assert!(window_allows_sampling(false, false));
     }
 
     #[test]
