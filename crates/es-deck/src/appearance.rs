@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui_kit::component::highlighter::ThemeStyle;
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Window, px, rgb};
+use gpui_kit::{App, Hsla, Window, px, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::fonts;
@@ -97,15 +97,19 @@ pub fn apply(pref: Pref, window: Option<&mut Window>, cx: &mut App) {
         theme.radius = px(6.0);
         theme.radius_lg = px(10.0);
         let surfaces = Surfaces::new(theme);
+        let dark = theme.is_dark();
+        // The kit's chart_1..5 are five lightness steps of the same blue, so a band of metrics
+        // reads as one colour. Point them at the first five metric hues; the latency charts ask
+        // `chart_tone` for their own two.
+        theme.chart_1 = chart_tone(0, dark);
+        theme.chart_2 = chart_tone(1, dark);
+        theme.chart_3 = chart_tone(2, dark);
+        theme.chart_4 = chart_tone(3, dark);
+        theme.chart_5 = chart_tone(4, dark);
         // The kit's primary text is neutral-50 / neutral-950: nearly pure white or black. At that
         // contrast every row, cell and key is equally loud and strokes bloom against the ground,
         // so nothing leads. One step softer, with `muted_foreground` below it, gives the tiers.
-        theme.foreground = rgb(if theme.is_dark() {
-            TEXT_DARK
-        } else {
-            TEXT_LIGHT
-        })
-        .into();
+        theme.foreground = rgb(if dark { TEXT_DARK } else { TEXT_LIGHT }).into();
         // The kit's default row line and stripe are indistinguishable from the panel (measured:
         // the same RGB), so rows were separated by padding alone.
         theme.tokens.table_row_border = theme.foreground.opacity(0.08).into();
@@ -129,7 +133,6 @@ pub fn apply(pref: Pref, window: Option<&mut Window>, cx: &mut App) {
         // The editor paints its own background from the highlight theme. If it keeps the theme
         // background, the editor becomes a dark well inside a lighter panel instead of sharing
         // the panel's surface.
-        let dark = theme.is_dark();
         let highlight = Arc::make_mut(&mut theme.highlight_theme);
         highlight.style.editor_background = Some(surfaces.panel);
         highlight.style.editor_gutter_background = Some(surfaces.panel);
@@ -150,6 +153,26 @@ pub fn apply(pref: Pref, window: Option<&mut Window>, cx: &mut App) {
 pub(crate) const TEXT_DARK: u32 = 0xE5E5E5;
 /// Primary text in light mode: neutral-800. The kit's neutral-950 is nearly pure black.
 pub(crate) const TEXT_LIGHT: u32 = 0x262626;
+/// One hue per chart series, in `ChartKind` order: CPU, heap, disk, indexing, search, indexing
+/// latency, search latency. The kit's chart palette is one blue at five lightnesses, which makes
+/// a row of metrics look like one series. These stay apart in hue so the dot, the line and the
+/// fill name the same metric at a glance, and no two chart lines share a colour.
+const CHART_LIGHT: [u32; 7] = [
+    0x2563EB, 0x7C3AED, 0xCA8A04, 0x16A34A, 0xA21CAF, 0x0F766E, 0x65A30D,
+];
+/// The same seven hues one step lighter, for contrast against the dark panel.
+const CHART_DARK: [u32; 7] = [
+    0x60A5FA, 0xA78BFA, 0xFACC15, 0x4ADE80, 0xE879F9, 0x2DD4BF, 0xA3E635,
+];
+
+/// The colour of chart series `index`, one of the seven hues in [`CHART_LIGHT`].
+///
+/// Charts outside the monitoring page read the first five from the theme's `chart_1..chart_5`;
+/// the two latency series come from the same palette but have no theme slot of their own.
+pub(crate) fn chart_tone(index: usize, dark: bool) -> Hsla {
+    let palette = if dark { CHART_DARK } else { CHART_LIGHT };
+    rgb(palette[index]).into()
+}
 /// Editor punctuation. Quieter than the keys and values, but still text: each is at least 4.5:1
 /// on the lightest (dark) or darkest (light) ground it sits on. One value cannot do both; a grey
 /// bright enough on near-black is too pale on white.
@@ -207,6 +230,43 @@ mod tests {
         let light = contrast(PUNCTUATION_LIGHT, LIGHT_DARKEST_GROUND);
         assert!(dark >= 4.5, "dark punctuation is {dark:.2}:1");
         assert!(light >= 4.5, "light punctuation is {light:.2}:1");
+    }
+
+    /// The kit's palette is one blue at five lightnesses; each metric must instead read as its
+    /// own hue. Compare hue angles rather than raw values so five shades of blue fail.
+    #[test]
+    fn each_metric_series_has_its_own_hue() {
+        fn hue(color: u32) -> f32 {
+            let [r, g, b] = [(color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF]
+                .map(|channel| channel as f32 / 255.);
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let span = max - min;
+            if span == 0. {
+                return 0.;
+            }
+            let turn = if max == r {
+                (g - b) / span
+            } else if max == g {
+                (b - r) / span + 2.
+            } else {
+                (r - g) / span + 4.
+            };
+            (turn * 60. + 360.) % 360.
+        }
+
+        for palette in [CHART_LIGHT, CHART_DARK] {
+            for (ix, a) in palette.iter().enumerate() {
+                for b in &palette[ix + 1..] {
+                    let apart = (hue(*a) - hue(*b)).abs();
+                    let apart = apart.min(360. - apart);
+                    assert!(
+                        apart >= 30.,
+                        "{a:06X} and {b:06X} are only {apart:.0}° apart"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

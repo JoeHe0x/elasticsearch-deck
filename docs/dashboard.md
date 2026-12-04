@@ -517,7 +517,7 @@ status bar
 
 - 五张卡片,顺序固定:CPU、JVM heap、Disk 取节点最大值,Indexing、Search 取各节点增量的合计。标题直接写成 `CPU (max node)` / `Indexing (sum)`。
 - 每张卡片用 `LineChart`:`x` 是样本时间(相对当前时刻的 `-2m` / `12s ago`),`y` 是算好的值;百分比图固定 `y_domain(0,100)`,吞吐图按窗口峰值从 0 起量程(峰值为 0 时保底 1)。线条一律 `linear`,避免自然曲线在稀疏点上造出不存在的走势。
-- 交互与无障碍:显式唯一 `id`(同源多图共享默认 id 会串 hover 和缓存)、`interactive(true)`、tooltip 标题为样本年龄、值为带单位文本;`accessibility_label` 形如 `CPU (max node), last 5 minutes, latest 42%`。颜色只用主题的 `chart_1..chart_5`,黄/红保留给健康语义。
+- 交互与无障碍:显式唯一 `id`(同源多图共享默认 id 会串 hover 和缓存)、`interactive(true)`、tooltip 标题为样本年龄、值为带单位文本;`accessibility_label` 形如 `CPU (max node), last 5 minutes, latest 42%`。颜色用 `appearance.rs` 的七色调色板:CPU 蓝、JVM heap 紫、Disk 琥珀、Indexing 绿、Search 品红、Indexing latency 青、Search latency 黄绿;深浅色各一套。`chart_1..chart_5` 覆盖前五个指标,延迟图用 `chart_tone` 取后两个,所以速率图和延迟图不会共用颜色;黄/红仍只保留给健康语义,不用于曲线。
 - 窗口:默认 5 分钟,可切 1 / 5 / 15 / 30 / 60 分钟;控件是 `Last 5m` 下拉,只过滤已有缓冲,不发请求。窗口按最新样本回溯,暂停后仍显示暂停前那段数据。
 - 空态:没有样本时显示 `Waiting for the first sample.`;有样本但该指标缺失时显示 `No data in this window.`;少于两个点时显示 `Waiting for more samples.`(速率图的首个点也是单点,同样不画线);暂停时显示 `Sampling is paused.`。单点或空数据不画假曲线。
 - 布局:卡片 `flex_1 + min_w(300px)` 放在 `flex_wrap` 网格里,宽时两列、窄时一列;网格区超过可用高度时纵向滚动。无头测试用元素 bounds 断言宽窗口下 CPU 与 JVM heap 在同一行,窄窗口换行尚未人工验证。
@@ -952,3 +952,9 @@ Windows 上关闭窗口按钮不再退出进程,也不再在任务栏留一个�
 - 在 Windows release 构建上实测:关闭后窗口隐藏而非最小化,托盘点击恢复后矩形与最大化状态不变。托盘右键菜单与真实图标点击尚未用鼠标实测,只验证了消息路径。
 - 托盘图标默认落在 Windows 11 的隐藏图标区,需要用户自行拖到任务栏;系统托盘被禁用时关闭会退回最小化。
 - Linux 的关闭回调与最小化后的可见性上报未实测。
+
+### 16.13 每个指标一种色相(2026-12-04)
+
+指标带和趋势图原先都取 GPUI Kit 的 `chart_1..chart_5`,而这五个 token 默认是同一个蓝色的五个明度档,五张卡片放在一行时看起来像同一条序列。现在在 `appearance.rs` 里定义七种色相,沿用 §14 参考 Argus 时定下的方案并扩展到延迟图:CPU 蓝、JVM heap 紫、Disk 琥珀、Indexing 绿、Search 品红、Indexing latency 青、Search latency 黄绿;深色模式取同一色相更亮的一档。`chart_1..chart_5` 取前五个指标,延迟图通过 `chart_tone` 取后两个,因此速率图和对应的延迟图颜色不同,应用里不会出现两条同色曲线。圆点、线、面积填充和详情页图表都从这里取色。
+
+新增表驱动用例按 HSL 色相角检查两套调色板,任意两条线的色相差都不小于 30°,防止以后又退回同一色相的不同明度。

@@ -232,6 +232,20 @@ impl ChartKind {
         }
     }
 
+    /// This kind's slot in the chart palette (`crate::appearance::chart_tone`). Every kind has
+    /// its own, so a rate and its latency never draw in the same colour.
+    fn palette_index(self) -> usize {
+        match self {
+            Self::Cpu => 0,
+            Self::Heap => 1,
+            Self::Disk => 2,
+            Self::Indexing => 3,
+            Self::Search => 4,
+            Self::IndexingLatency => 5,
+            Self::SearchLatency => 6,
+        }
+    }
+
     fn heading(self) -> String {
         format!("{} ({})", self.title(), self.aggregation())
     }
@@ -3612,7 +3626,7 @@ impl Monitoring {
                     title: "Indexing rate",
                     points: &series.indexing,
                     unit: Unit::PerSecond,
-                    color: theme.chart_4,
+                    color: chart_color(ChartKind::Indexing, theme),
                     reading: rate_latency_reading(
                         rates.and_then(|rates| finite(rates.indexing_per_sec)),
                         rates.and_then(|rates| finite(rates.indexing_latency_ms)),
@@ -3624,7 +3638,7 @@ impl Monitoring {
                     title: "Search rate",
                     points: &series.search,
                     unit: Unit::PerSecond,
-                    color: theme.chart_5,
+                    color: chart_color(ChartKind::Search, theme),
                     reading: rate_latency_reading(
                         rates.and_then(|rates| finite(rates.search_per_sec)),
                         rates.and_then(|rates| finite(rates.search_latency_ms)),
@@ -3638,7 +3652,7 @@ impl Monitoring {
                     title: "Indexing latency",
                     points: &series.indexing_latency,
                     unit: Unit::Milliseconds,
-                    color: theme.chart_4,
+                    color: chart_color(ChartKind::IndexingLatency, theme),
                     reading: millis_text(rates.and_then(|rates| finite(rates.indexing_latency_ms))),
                     empty: self.detail_empty_message(!series.indexing_latency.is_empty()),
                 },
@@ -3647,7 +3661,7 @@ impl Monitoring {
                     title: "Search latency",
                     points: &series.search_latency,
                     unit: Unit::Milliseconds,
-                    color: theme.chart_5,
+                    color: chart_color(ChartKind::SearchLatency, theme),
                     reading: millis_text(rates.and_then(|rates| finite(rates.search_latency_ms))),
                     empty: self.detail_empty_message(!series.search_latency.is_empty()),
                 },
@@ -4039,7 +4053,7 @@ impl Monitoring {
                     title: "Indexing rate",
                     points: &series.indexing,
                     unit: Unit::PerSecond,
-                    color: theme.chart_4,
+                    color: chart_color(ChartKind::Indexing, theme),
                     reading: rate_latency_reading(
                         finite(row.indexing_per_sec),
                         finite(row.indexing_latency_ms),
@@ -4051,7 +4065,7 @@ impl Monitoring {
                     title: "Search rate",
                     points: &series.search,
                     unit: Unit::PerSecond,
-                    color: theme.chart_5,
+                    color: chart_color(ChartKind::Search, theme),
                     reading: rate_latency_reading(
                         finite(row.search_per_sec),
                         finite(row.search_latency_ms),
@@ -4065,7 +4079,7 @@ impl Monitoring {
                     title: "Indexing latency",
                     points: &series.indexing_latency,
                     unit: Unit::Milliseconds,
-                    color: theme.chart_4,
+                    color: chart_color(ChartKind::IndexingLatency, theme),
                     reading: millis_text(finite(row.indexing_latency_ms)),
                     empty: self.detail_empty_message(!series.indexing_latency.is_empty()),
                 },
@@ -4074,7 +4088,7 @@ impl Monitoring {
                     title: "Search latency",
                     points: &series.search_latency,
                     unit: Unit::Milliseconds,
-                    color: theme.chart_5,
+                    color: chart_color(ChartKind::SearchLatency, theme),
                     reading: millis_text(finite(row.search_latency_ms)),
                     empty: self.detail_empty_message(!series.search_latency.is_empty()),
                 },
@@ -5690,13 +5704,7 @@ fn rate_domain_max(points: &[ChartPoint]) -> f64 {
 /// Each metric keeps one theme colour across the band and its latency chart, so a green line
 /// always means indexing and a pink one always means search.
 fn chart_color(kind: ChartKind, theme: &gpui_kit::component::Theme) -> Hsla {
-    match kind {
-        ChartKind::Cpu => theme.chart_1,
-        ChartKind::Heap => theme.chart_2,
-        ChartKind::Disk => theme.chart_3,
-        ChartKind::Indexing | ChartKind::IndexingLatency => theme.chart_4,
-        ChartKind::Search | ChartKind::SearchLatency => theme.chart_5,
-    }
+    crate::appearance::chart_tone(kind.palette_index(), theme.is_dark())
 }
 
 /// The node with the highest value for `metric`, ignoring missing and non-finite values. The
@@ -6829,6 +6837,30 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Every kind takes its own palette slot, so a rate and its latency never draw the same line
+    /// colour, and no two metrics share one.
+    #[test]
+    fn every_chart_kind_has_its_own_colour() {
+        let kinds = [
+            ChartKind::Cpu,
+            ChartKind::Heap,
+            ChartKind::Disk,
+            ChartKind::Indexing,
+            ChartKind::Search,
+            ChartKind::IndexingLatency,
+            ChartKind::SearchLatency,
+        ];
+        let mut slots = std::collections::HashSet::new();
+        for kind in kinds {
+            assert!(
+                slots.insert(kind.palette_index()),
+                "{} reuses another metric's colour",
+                kind.title()
+            );
+        }
+        assert_eq!(slots.len(), kinds.len());
     }
 
     /// The ring buffer is designed for 300 points; the chart must lay that many out and paint
