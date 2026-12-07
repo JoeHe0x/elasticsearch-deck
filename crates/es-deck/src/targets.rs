@@ -451,6 +451,8 @@ pub fn search_text(name: &str) -> String {
 enum Line {
     /// A folder, by slot.
     Folder(usize),
+    /// The folded header over the closed indices at the end of a folder: folder slot.
+    Closed(usize),
     /// A row of a folder, by slot and position in `shown`.
     Item(usize, usize),
     /// The aliases bound to an index row, under it: slot and row.
@@ -473,6 +475,8 @@ pub struct Targets {
     selected: Option<IndexPath>,
     /// Folders the user collapsed, by slot; everything but the indices starts closed.
     collapsed: [bool; 7],
+    /// Whether the closed indices at the end of the Indices folder are open.
+    closed_open: bool,
     /// Index and alias rows whose fields are shown, by slot and label.
     expanded: HashSet<(usize, String)>,
     /// The mapping fields of rows that have been read, as trees. A missing entry under an
@@ -496,6 +500,7 @@ impl Default for Targets {
             lines: Vec::new(),
             selected: None,
             collapsed: FOLDERS.map(|f| f != Folder::Indices),
+            closed_open: false,
             expanded: HashSet::new(),
             trees: HashMap::new(),
             fields: HashMap::new(),
@@ -653,6 +658,7 @@ impl Targets {
         match self.lines.get(self.selected?.row)? {
             Line::Item(slot, i) => Some((FOLDERS[*slot], self.shown[*slot].get(*i)?)),
             Line::Folder(_)
+            | Line::Closed(_)
             | Line::Aliases(_, _)
             | Line::GroupLabel(_, _)
             | Line::Loading(_, _)
@@ -665,7 +671,7 @@ impl Targets {
     /// as the folder alone.
     pub fn selected_path(&self) -> Option<SelectedPath<'_>> {
         match self.lines.get(self.selected?.row)? {
-            Line::Folder(slot) => Some((FOLDERS[*slot], None, None)),
+            Line::Folder(slot) | Line::Closed(slot) => Some((FOLDERS[*slot], None, None)),
             Line::Item(slot, i) => {
                 let row = self.shown[*slot].get(*i)?;
                 Some((FOLDERS[*slot], Some(row.label.as_str()), None))
@@ -709,6 +715,11 @@ impl Targets {
                 self.relayout();
                 None
             }
+            Line::Closed(_) => {
+                self.closed_open = !self.closed_open;
+                self.relayout();
+                None
+            }
             Line::Item(slot, i) => Some((FOLDERS[slot], self.shown[slot].get(i)?.text.clone())),
             Line::GroupLabel(slot, i) => {
                 let alias = &self.shown[slot].get(i)?.group.as_ref()?.alias;
@@ -739,6 +750,11 @@ impl Targets {
     /// A filter opens folders so matches are not hidden behind a collapsed one.
     fn is_open(&self, slot: usize) -> bool {
         !self.collapsed[slot] || !self.query.trim().is_empty()
+    }
+
+    /// Closed indices stay folded until the user opens them, or a filter is searching.
+    fn is_closed_open(&self) -> bool {
+        self.closed_open || !self.query.trim().is_empty()
     }
 
     fn refilter(&mut self) {
@@ -773,6 +789,14 @@ impl Targets {
                 continue;
             }
             for row in 0..rows {
+                if self.shown[slot][row].closed {
+                    if self.lines.last() != Some(&Line::Closed(slot)) {
+                        self.lines.push(Line::Closed(slot));
+                    }
+                    if !self.is_closed_open() {
+                        continue;
+                    }
+                }
                 self.lines.push(Line::Item(slot, row));
                 if !self.shown[slot][row].aliases.is_empty() {
                     self.lines.push(Line::Aliases(slot, row));
@@ -909,6 +933,27 @@ impl ListDelegate for Targets {
                                 .text_color(muted)
                                 .child(self.shown[slot].len().to_string())
                         })),
+                )
+            }
+            Line::Closed(slot) => {
+                let open = self.is_closed_open();
+                let count = self.shown[slot].iter().filter(|row| row.closed).count();
+                item(("tree-closed", slot)).child(
+                    row()
+                        .pl_6()
+                        .child(chevron_icon(open).text_color(arrow))
+                        .child(tree_icon(IconName::EyeOff).text_color(muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child("CLOSED"),
+                        )
+                        .child(div().text_xs().text_color(muted).child(count.to_string())),
                 )
             }
             Line::Item(slot, i) => {
@@ -1565,6 +1610,56 @@ mod tests {
             [Line::Folder(1), Line::Item(1, 0), Line::GroupLabel(1, 0),]
         );
         assert_eq!(t.group_edges(1, 0), (true, true));
+    }
+
+    #[test]
+    fn closed_indices_are_folded_under_a_header_at_the_end() {
+        let mut t = Targets::default();
+        t.set(
+            Folder::Indices,
+            vec![
+                row("open"),
+                Row {
+                    closed: true,
+                    ..row("closed")
+                },
+            ],
+        );
+        assert_eq!(
+            t.lines,
+            [
+                Line::Folder(0),
+                Line::Folder(1),
+                Line::Item(1, 0),
+                Line::Closed(1),
+            ]
+        );
+
+        t.activate(at(3));
+        assert_eq!(
+            t.lines,
+            [
+                Line::Folder(0),
+                Line::Folder(1),
+                Line::Item(1, 0),
+                Line::Closed(1),
+                Line::Item(1, 1),
+            ]
+        );
+
+        t.activate(at(3));
+        assert_eq!(t.lines.len(), 4);
+
+        // A filter opens the closed group so a matching closed index is not hidden.
+        t.query = "closed".into();
+        t.refilter();
+        assert_eq!(
+            t.lines,
+            [Line::Folder(1), Line::Closed(1), Line::Item(1, 0)]
+        );
+        t.query.clear();
+        t.refilter();
+        assert_eq!(t.lines.len(), 4);
     }
 
     /// The rows shown under an expanded index, as (label, depth, open).
