@@ -43,7 +43,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window, div,
     linear_color_stop, linear_gradient, px, rems,
 };
 
@@ -1679,13 +1679,13 @@ pub struct Monitoring {
     chart_mode: ChartMode,
     /// The polling task; replacing or dropping it cancels the timer and any request in flight.
     task: Option<gpui_kit::Task<()>>,
-    /// Redraws the page when its relative ages ("Updated 12s ago", the Stale flag) read
-    /// differently. Independent of `task`: a paused page and a request that never returns still
-    /// grow older. Held only while the page is the visible one.
+    /// Wakes the header's age text when it would read differently. Independent of `task`: a paused
+    /// page and a request that never returns still grow older. Held only while the page is the
+    /// visible one.
     clock: Option<gpui_kit::Task<()>>,
-    /// The header status the clock last asked for a redraw with, so a second that changes nothing
-    /// on screen costs no redraw.
-    clock_status: SharedString,
+    /// The header's "Updated 12s ago". A view of its own so the clock redraws this text and not
+    /// the page: a page-wide redraw every second also moved every chart's relative time labels.
+    age: Entity<AgeStatus>,
     /// Whether a request is in flight right now, for the first-load indicator.
     in_flight: bool,
     health: Endpoint<HealthSample>,
@@ -1800,7 +1800,10 @@ impl Monitoring {
             chart_mode: ChartMode::default(),
             task: None,
             clock: None,
-            clock_status: SharedString::default(),
+            age: {
+                let page = cx.weak_entity();
+                cx.new(|_| AgeStatus::new(page))
+            },
             in_flight: false,
             health: Endpoint::default(),
             nodes: Endpoint::default(),
@@ -1984,13 +1987,11 @@ impl Monitoring {
         }));
     }
 
-    /// One beat of the age clock. Takes `now` so a test can move time without sleeping.
+    /// One beat of the age clock. Takes `now` so a test can move time without sleeping. Only the
+    /// age text is told, and only when it would change; the page itself is not redrawn.
     fn clock_tick(&mut self, now: SystemTime, cx: &mut Context<Self>) {
         let status = self.header_status(now);
-        if status != self.clock_status {
-            self.clock_status = status;
-            cx.notify();
-        }
+        self.age.update(cx, |age, cx| age.tick(&status, cx));
     }
 
     /// Drops the connection and all data. Used when the console disconnects.
@@ -2857,7 +2858,6 @@ impl Monitoring {
             .tooltip("Refresh now")
             .accessibility_label("Refresh now")
             .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx)));
-        let status = self.header_status(SystemTime::now());
         div()
             .id("monitoring-header")
             .test_support()
@@ -2891,15 +2891,7 @@ impl Monitoring {
             .child(interval)
             .child(pause)
             .child(refresh)
-            .child(
-                div()
-                    .id("monitoring-updated")
-                    .aria_label(status.clone())
-                    .test_support()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(status),
-            )
+            .child(self.age.clone())
     }
 
     fn render_health(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5329,6 +5321,57 @@ impl Monitoring {
     }
 }
 
+/// The width reserved for the age text: room for the longest, "Stale · updated 59m ago".
+const AGE_WIDTH_REMS: f32 = 10.5;
+
+/// The header's age text, as its own view so a one-second tick redraws only it.
+///
+/// It reads its text from the page whenever it renders, so any page redraw and any tick agree. The
+/// width is fixed: the text changes length as it ages, and a text that sized itself pushed the
+/// controls beside it sideways each time.
+struct AgeStatus {
+    page: WeakEntity<Monitoring>,
+    /// The text the last render drew, so a tick can tell whether anything would change.
+    drawn: SharedString,
+}
+
+impl AgeStatus {
+    fn new(page: WeakEntity<Monitoring>) -> Self {
+        Self {
+            page,
+            drawn: SharedString::default(),
+        }
+    }
+
+    /// Redraws only when `status` is not what is on screen.
+    fn tick(&mut self, status: &SharedString, cx: &mut Context<Self>) {
+        if *status != self.drawn {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for AgeStatus {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = self
+            .page
+            .read_with(cx, |page, _| page.header_status(SystemTime::now()))
+            .unwrap_or_default();
+        self.drawn = status.clone();
+        div()
+            .id("monitoring-updated")
+            .aria_label(status.clone())
+            .test_support()
+            .flex_none()
+            .w(rems(AGE_WIDTH_REMS))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(status)
+    }
+}
+
 impl Render for Monitoring {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -6593,48 +6636,111 @@ mod tests {
     }
 
     /// The age labels move on their own: a paused page and a request that never returns still
-    /// grow older, and the clock redraws only when the header text would differ.
+    /// grow older. A tick redraws only the age text, and only when that text would differ; the
+    /// page, with its charts and their relative time labels, is left alone.
     #[gpui_kit::test]
-    fn the_age_clock_redraws_only_when_the_header_text_changes(cx: &mut TestAppContext) {
-        let (_window, page) = page(cx);
-        let redraws = Rc::new(Cell::new(0));
-        let counter = redraws.clone();
+    fn the_age_clock_redraws_only_the_age_and_only_when_it_changes(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        let age = page.read_with(cx, |page, _| page.age.clone());
+        let page_redraws = Rc::new(Cell::new(0));
+        let age_redraws = Rc::new(Cell::new(0));
+        let (pages, ages) = (page_redraws.clone(), age_redraws.clone());
         cx.update(|cx| {
-            cx.observe(&page, move |_, _| counter.set(counter.get() + 1))
-                .detach()
+            cx.observe(&page, move |_, _| pages.set(pages.get() + 1))
+                .detach();
+            cx.observe(&age, move |_, _| ages.set(ages.get() + 1))
+                .detach();
         });
         let at = SystemTime::now();
-        page.update(cx, |page, cx| {
-            page.health.last_success = Some(at);
-            page.clock_tick(at, cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(redraws.get(), 1, "the first beat shows the label");
+        let tick = |cx: &mut TestAppContext, now: SystemTime| {
+            page.update(cx, |page, cx| page.clock_tick(now, cx));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        };
+        let label = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, _| {
+                window.find("monitoring-updated").label().map(str::to_owned)
+            })
+            .unwrap()
+        };
 
-        page.update(cx, |page, cx| page.clock_tick(at, cx));
-        cx.run_until_parked();
-        assert_eq!(redraws.get(), 1, "an unchanged label costs no redraw");
+        page.update(cx, |page, _| page.health.last_success = Some(at));
+        tick(cx, at);
+        assert_eq!(age_redraws.get(), 1, "the first beat shows the label");
+        assert_eq!(label(cx).as_deref(), Some("Updated just now"));
 
-        page.update(cx, |page, cx| {
-            page.paused = true;
-            page.clock_tick(at + Duration::from_secs(3), cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(redraws.get(), 2, "a paused page still ages");
-        assert_eq!(
-            page.read_with(cx, |page, _| page.clock_status.clone()),
-            "Paused · updated 3s ago"
-        );
+        tick(cx, at);
+        assert_eq!(age_redraws.get(), 1, "an unchanged label costs no redraw");
 
-        page.update(cx, |page, cx| {
-            page.paused = false;
-            page.clock_tick(at + Duration::from_secs(11), cx);
-        });
-        cx.run_until_parked();
+        page.update(cx, |page, _| page.paused = true);
+        tick(cx, at + Duration::from_secs(3));
+        assert_eq!(age_redraws.get(), 2, "a paused page still ages");
+        // A render reads the wall clock, not the instant the test passed to the tick, so only the
+        // part of the text that does not depend on the age can be compared.
         assert!(
-            page.read_with(cx, |page, _| page.clock_status.starts_with("Stale · ")),
-            "a hung request turns the page stale without a response"
+            label(cx)
+                .unwrap_or_default()
+                .starts_with("Paused · updated ")
         );
+
+        page.update(cx, |page, _| page.paused = false);
+        tick(cx, at + Duration::from_secs(11));
+        let stale = page.read_with(cx, |page, _| {
+            page.header_status(at + Duration::from_secs(11))
+        });
+        assert!(
+            stale.starts_with("Stale · "),
+            "a hung request turns the page stale without a response: {stale}"
+        );
+        assert_eq!(
+            page_redraws.get(),
+            0,
+            "the clock must not redraw the page: its charts' time labels would move every second"
+        );
+    }
+
+    /// The status text changes width every few seconds ("just now", "3s ago", "Stale · updated
+    /// 12s ago"). It must not push the controls beside it: they would visibly twitch each time.
+    #[gpui_kit::test]
+    fn a_changing_age_does_not_move_the_header_controls(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.simulate_window_resize(window, size(px(1280.), px(801.)));
+        cx.update_window(window, |_, window, cx| {
+            let controls = |window: &Window| {
+                [
+                    "monitoring-interval",
+                    "monitoring-pause",
+                    "monitoring-refresh",
+                ]
+                .map(|id| window.find(id).bounds().origin.x)
+            };
+            let mut seen = Vec::new();
+            for age in [0, 3, 12, 130, 4_000] {
+                page.update(cx, |page, cx| {
+                    page.health.last_success = Some(SystemTime::now() - Duration::from_secs(age));
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                seen.push((
+                    window.find("monitoring-updated").label().map(str::to_owned),
+                    controls(window),
+                ));
+            }
+            let labels: Vec<_> = seen.iter().map(|(label, _)| label.clone()).collect();
+            for pair in seen.windows(2) {
+                assert_eq!(
+                    pair[0].1, pair[1].1,
+                    "the controls moved when the status went from {:?} to {:?}",
+                    pair[0].0, pair[1].0
+                );
+            }
+            assert!(
+                labels.windows(2).all(|pair| pair[0] != pair[1]),
+                "the test must actually change the text: {labels:?}"
+            );
+        })
+        .unwrap();
     }
 
     /// The clock runs only while the Dashboard is the visible page.

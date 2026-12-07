@@ -968,15 +968,16 @@ Windows 上关闭窗口按钮不再退出进程,也不再在任务栏留一个�
 - `Monitoring` 新增一个年龄时钟(`clock`),独立于采样任务:页面成为可见页时启动,切走时丢弃。每秒醒一次,只在页头文字与上次不同时才 `notify`:数据新鲜时每秒一次,超过一分钟后约每分钟一次,文字不变的秒不重绘。
 - 暂停的页面和挂住的请求因此也会变老、也会在超过两个采样间隔后显示 `Stale`。
 - `clock_tick(now)` 接收时间参数,测试不用睡眠就能推进。
+- **后续修正(抖动)**:最初的实现每秒 `notify` 整个 `Monitoring`,整页重绘,趋势图/迷你图的相对时间刻度(`-12s`)每秒跟着变;状态文字又随文案长度变化,把左边的间隔/暂停/刷新按钮每次推开约 15px。现在状态文字是独立的 `AgeStatus` 视图,时钟只通知它、且只在文字与上次绘制不同时才通知,页面不再被时钟重绘;文字放进固定宽度的盒子,不再推动相邻控件。图表刻度回到只在新样本到达时更新。
 
 测试与验证:
 
-- 新增 `the_age_clock_redraws_only_when_the_header_text_changes`(首拍重绘一次、文字不变不重绘、暂停后仍变老、挂住转 Stale)与 `the_age_clock_follows_the_visible_page`(切页启停)。
+- 新增 `the_age_clock_redraws_only_the_age_and_only_when_it_changes`(时钟只重绘状态文字、文字不变不重绘、暂停后仍变老、页面本身不被重绘)、`a_changing_age_does_not_move_the_header_controls`(文案在 just now / 3s / Stale / 2m / 1h 间变化时三个控件的 x 坐标不变;在修复前的代码上确认会失败,位移 15px)与 `the_age_clock_follows_the_visible_page`(切页启停)。
 - `console::tests::monitoring_samples_only_while_visible_and_running` 需要调整:时钟让测试执行器逐秒推进,`advance_clock(10s)` 内轮询任务会完成一次采样并开始下一次,原先在第一次响应后立即取快照会抢在第二次之前。该用例现在取快照前先等采样落定;被测行为(隐藏页不发请求)没有变。
 
 未验证:
 
-- 每秒一次的整页重绘在真实窗口里的开销没有测量;重绘只在页头文字变化时发生,但整页(含图表)会一起重建。
+- 状态文字的固定宽度(10.5rem)按最长文案 `Stale · updated 59m ago` 估计,没有在真实窗口、不同字号缩放下核对是否被裁切。
 - 页面在后台但可见时时钟仍在走(只在切走页面时停),未区分最小化/托盘隐藏。
 
 ### 16.15 拒绝数的变化量(2026-12-07)
