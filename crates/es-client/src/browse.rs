@@ -56,6 +56,89 @@ impl Page {
     }
 }
 
+/// One staged document write from the Data Browser. `Create` lets Elasticsearch assign the id;
+/// `Replace` sends the document's source as the whole document, so removing a field removes it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    Create {
+        index: String,
+        source: Value,
+    },
+    Replace {
+        index: String,
+        id: String,
+        source: Value,
+    },
+    Delete {
+        index: String,
+        id: String,
+    },
+}
+
+/// The `_bulk` request for staged changes, in the same order as `changes`. The caller only sends
+/// this after its own confirmation; this function performs no I/O.
+pub fn bulk_request(changes: &[Change]) -> Request {
+    fn line(body: &mut String, value: &Value) {
+        body.push_str(&value.to_string());
+        body.push('\n');
+    }
+
+    let mut body = String::new();
+    for change in changes {
+        match change {
+            Change::Create { index, source } => {
+                line(&mut body, &json!({ "index": { "_index": index } }));
+                line(&mut body, source);
+            }
+            Change::Replace { index, id, source } => {
+                line(
+                    &mut body,
+                    &json!({ "index": { "_index": index, "_id": id } }),
+                );
+                line(&mut body, source);
+            }
+            Change::Delete { index, id } => {
+                line(
+                    &mut body,
+                    &json!({ "delete": { "_index": index, "_id": id } }),
+                );
+            }
+        }
+    }
+    Request {
+        method: "POST".into(),
+        // Refreshing makes the page that reloads after the write show the new state.
+        path: "_bulk?refresh=true".into(),
+        body: Some(body),
+    }
+}
+
+/// The number of bulk items the cluster accepted, or the first reason it rejected one. Bulk
+/// writes are not atomic, so a caller must not treat an error as "nothing was written".
+pub fn parse_bulk(body: &str) -> Result<usize, String> {
+    let json: Value = serde_json::from_str(body)
+        .map_err(|_| "The cluster did not return a bulk result.".to_string())?;
+    let items = json
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "The cluster did not return any bulk items.".to_string())?;
+    if json.get("errors").and_then(Value::as_bool) != Some(true) {
+        return Ok(items.len());
+    }
+    let reason = items.iter().find_map(|item| {
+        let result = item.as_object()?.values().next()?;
+        let error = result.get("error")?;
+        Some(
+            error
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("a bulk item failed")
+                .to_string(),
+        )
+    });
+    Err(reason.unwrap_or_else(|| "The bulk request reported errors.".to_string()))
+}
+
 /// Translates the KQL subset the filter box offers into a query: `field : value`, `field : "a phrase"`,
 /// `field : wild*`, `field : *` (exists), `field > 1` (also `>=`, `<`, `<=`), a bare value, and
 /// `and` / `or` / `not` with parentheses. `None` when the text is not in that subset, so the caller
@@ -495,6 +578,59 @@ mod tests {
         assert_eq!(error_reason(flat).as_deref(), Some("no such index"));
         assert_eq!(error_reason(r#"{"hits":{}}"#), None);
         assert_eq!(error_reason("<html>"), None);
+    }
+
+    #[test]
+    fn bulk_changes_keep_their_order_and_target_each_document() {
+        let changes = [
+            Change::Create {
+                index: "logs".into(),
+                source: json!({ "msg": "new" }),
+            },
+            Change::Replace {
+                index: "logs".into(),
+                id: "1".into(),
+                source: json!({ "msg": "changed" }),
+            },
+            Change::Delete {
+                index: "logs".into(),
+                id: "2".into(),
+            },
+        ];
+        let request = bulk_request(&changes);
+        assert_eq!(
+            (request.method.as_str(), request.path.as_str()),
+            ("POST", "_bulk?refresh=true")
+        );
+        let lines: Vec<Value> = request
+            .body
+            .as_deref()
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                json!({ "index": { "_index": "logs" } }),
+                json!({ "msg": "new" }),
+                json!({ "index": { "_index": "logs", "_id": "1" } }),
+                json!({ "msg": "changed" }),
+                json!({ "delete": { "_index": "logs", "_id": "2" } }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bulk_error_names_the_first_rejected_item() {
+        let ok = r#"{"errors":false,"items":[{"index":{"status":201}},{"delete":{"status":200}}]}"#;
+        assert_eq!(parse_bulk(ok), Ok(2));
+        let rejected = r#"{"errors":true,"items":[
+            {"index":{"status":201}},
+            {"delete":{"status":404,"error":{"type":"not_found","reason":"document missing"}}}]}"#;
+        assert_eq!(parse_bulk(rejected), Err("document missing".into()));
+        assert!(parse_bulk("not json").is_err());
+        assert!(parse_bulk("{}").is_err());
     }
 
     #[test]
