@@ -7001,15 +7001,23 @@ mod tests {
 
     fn console_window(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<Console>) {
         // Under the temp directory so the appearance choice this test saves stays out of the repo.
+        // The process id keeps two test runs on one machine from sharing, and so overwriting, the
+        // files the console keeps beside this path.
         console_window_at(
             cx,
-            std::env::temp_dir().join("esdeck-test-connections.json"),
+            std::env::temp_dir()
+                .join(format!("esdeck-test-{}", std::process::id()))
+                .join("connections.json"),
         )
     }
 
     /// Marks a console as connected. The editor only exists inside a connection, so a test that
     /// renders it has to start connected; the address refuses every call, so nothing is sent.
     fn attach_cluster(cx: &mut TestAppContext, console: &Entity<Console>) {
+        // The client sends real requests on a tokio thread, and even a refused one finishes there
+        // and wakes this test. Without this the scheduler reports activity on another thread and
+        // fails whichever test happened to be waiting, so it is a flaky failure, not a real one.
+        cx.executor().allow_parking();
         let http = Arc::new(Client::new(es_client::Config::new("http://127.0.0.1:1")).unwrap());
         cx.update(|cx| {
             console.update(cx, |this, _| {
@@ -8009,7 +8017,7 @@ mod tests {
     fn the_documentation_chord_shows_the_whole_page_from_the_kept_copy(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         cx.update(bind_keys);
-        let dir = std::env::temp_dir().join("esdeck-docs-chord");
+        let dir = std::env::temp_dir().join(format!("esdeck-docs-chord-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let page = "/guide/en/elasticsearch/reference/current/query-dsl.html";
         crate::docs_page::write_cached(
@@ -8489,7 +8497,13 @@ mod tests {
     /// Choosing an appearance applies it immediately and remembers the choice.
     #[gpui_kit::test]
     fn choosing_an_appearance_applies_and_remembers_it(cx: &mut TestAppContext) {
-        let (window, console) = console_window(cx);
+        // Its own files: this test writes the choice, and every other console reads it back.
+        let (window, console) = console_window_at(
+            cx,
+            std::env::temp_dir()
+                .join(format!("esdeck-appearance-{}", std::process::id()))
+                .join("connections.json"),
+        );
         let path = cx.update(|cx| console.read(cx).appearance_file.clone());
         let choose = |cx: &mut TestAppContext, pref: Pref| {
             cx.update_window(window, |_, window, cx| {
@@ -8498,6 +8512,15 @@ mod tests {
             .unwrap();
             cx.run_until_parked();
             cx.update(|cx| assert_eq!(cx.theme().mode, mode(pref)));
+            // The choice is written by a detached background task, so the file catches up with
+            // the window a moment after it; wait for it instead of reading once.
+            for _ in 0..500 {
+                if Pref::load(&path) == pref {
+                    break;
+                }
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
             assert_eq!(Pref::load(&path), pref);
         };
         choose(cx, Pref::Dark);
@@ -9272,7 +9295,7 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        wait_for(cx, || health.calls() >= 1 && nodes.calls() >= 1);
+        wait_for_sampling(cx, &console, || health.calls() >= 1 && nodes.calls() >= 1);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(
@@ -9316,7 +9339,7 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        wait_for(cx, || health.calls() > paused.0);
+        wait_for_sampling(cx, &console, || health.calls() > paused.0);
         let resumed = (health.calls(), nodes.calls());
         assert!(resumed.1 > paused.1, "resuming samples both endpoints");
 
@@ -9325,12 +9348,7 @@ mod tests {
         visual.simulate_visibility_change(WindowVisibility::Hidden);
         cx.executor().advance_clock(Duration::from_secs(10));
         cx.run_until_parked();
-        wait_for(cx, || health.calls() > resumed.0);
-        // The page's age clock gives the test executor a timer every second, so it steps through
-        // the ten seconds and the polling task can finish one tick and start the next inside this
-        // single advance. Let that second tick land before taking the snapshot.
-        std::thread::sleep(Duration::from_millis(100));
-        cx.run_until_parked();
+        wait_for_sampling(cx, &console, || health.calls() > resumed.0);
         let minimized = (health.calls(), nodes.calls());
         assert!(
             minimized.1 > resumed.1,
@@ -9357,7 +9375,7 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        wait_for(cx, || health.calls() > minimized.0);
+        wait_for_sampling(cx, &console, || health.calls() > minimized.0);
         assert!(nodes.calls() > minimized.1);
     }
 
@@ -9391,7 +9409,7 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        wait_for(cx, || health.calls() >= 1 && nodes.calls() >= 1);
+        wait_for_sampling(cx, &console, || health.calls() >= 1 && nodes.calls() >= 1);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let issue = window
@@ -9405,7 +9423,7 @@ mod tests {
         .unwrap();
 
         cx.executor().advance_clock(Duration::from_secs(6));
-        wait_for(cx, || nodes.calls() >= 2);
+        wait_for_sampling(cx, &console, || nodes.calls() >= 2);
         assert_eq!(
             health.calls(),
             1,
@@ -9417,7 +9435,7 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        wait_for(cx, || health.calls() >= 2);
+        wait_for_sampling(cx, &console, || health.calls() >= 2);
     }
 
     /// The index endpoints are polled on their own slower rhythm: the first tick fetches them
@@ -9471,7 +9489,7 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
-        wait_for(cx, || {
+        wait_for_sampling(cx, &console, || {
             health.calls() >= 1
                 && nodes.calls() >= 1
                 && stats.calls() >= 1
@@ -9496,7 +9514,7 @@ mod tests {
         // and let each tick complete before moving on.
         for tick in 1..=6 {
             cx.executor().advance_clock(Duration::from_secs(5));
-            wait_for(cx, || nodes.calls() >= fast_before + tick);
+            wait_for_sampling(cx, &console, || nodes.calls() >= fast_before + tick);
             if tick < 6 {
                 assert_eq!(
                     (stats.calls(), index_health.calls()),
@@ -9505,7 +9523,7 @@ mod tests {
                 );
             }
         }
-        wait_for(cx, || {
+        wait_for_sampling(cx, &console, || {
             stats.calls() > first.0 && index_health.calls() > first.1
         });
     }
@@ -9652,5 +9670,30 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("the monitoring request did not arrive");
+    }
+
+    /// Waits until `done` holds and the dashboard has finished the tick that made it true.
+    ///
+    /// The mock server counts a request when it arrives. The page applies the response, and arms
+    /// the timer for its next tick, later than that. A test that acts on the count alone races
+    /// both: asserting at once reads the page before the response is applied, and advancing the
+    /// clock before the timer exists is lost, so the next tick never comes.
+    fn wait_for_sampling(
+        cx: &mut TestAppContext,
+        console: &Entity<Console>,
+        done: impl FnMut() -> bool,
+    ) {
+        wait_for(cx, done);
+        for _ in 0..500 {
+            cx.run_until_parked();
+            let sampling = cx.update(|cx| console.read(cx).monitoring.read(cx).is_sampling());
+            if !sampling {
+                // One more pass lets the polling task reach its timer.
+                cx.run_until_parked();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the dashboard never finished its tick");
     }
 }

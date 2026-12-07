@@ -2030,6 +2030,14 @@ impl Monitoring {
         cx.notify();
     }
 
+    /// Whether a sampling tick is between its first request and the moment its responses have been
+    /// applied. A test waits on this: a mock server counts a request when it arrives, well before
+    /// the page has handled the response or armed the timer for the next tick.
+    #[cfg(test)]
+    pub(crate) fn is_sampling(&self) -> bool {
+        self.in_flight
+    }
+
     fn is_requestable(&self) -> bool {
         self.health.requestable()
             || self.nodes.requestable()
