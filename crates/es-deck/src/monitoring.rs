@@ -53,6 +53,8 @@ use crate::surface::Surfaces;
 /// The default sampling pace. The cluster and node endpoints are cheap enough to poll this often
 /// without turning the Monitoring page into a load generator.
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the age clock checks whether the header's relative ages changed.
+const CLOCK_EVERY: Duration = Duration::from_secs(1);
 
 /// The paces offered by the page header.
 const INTERVALS: [u64; 4] = [2, 5, 10, 30];
@@ -1596,6 +1598,13 @@ pub struct Monitoring {
     chart_mode: ChartMode,
     /// The polling task; replacing or dropping it cancels the timer and any request in flight.
     task: Option<gpui_kit::Task<()>>,
+    /// Redraws the page when its relative ages ("Updated 12s ago", the Stale flag) read
+    /// differently. Independent of `task`: a paused page and a request that never returns still
+    /// grow older. Held only while the page is the visible one.
+    clock: Option<gpui_kit::Task<()>>,
+    /// The header status the clock last asked for a redraw with, so a second that changes nothing
+    /// on screen costs no redraw.
+    clock_status: SharedString,
     /// Whether a request is in flight right now, for the first-load indicator.
     in_flight: bool,
     health: Endpoint<HealthSample>,
@@ -1707,6 +1716,8 @@ impl Monitoring {
             window: DEFAULT_WINDOW,
             chart_mode: ChartMode::default(),
             task: None,
+            clock: None,
+            clock_status: SharedString::default(),
             in_flight: false,
             health: Endpoint::default(),
             nodes: Endpoint::default(),
@@ -1863,9 +1874,37 @@ impl Monitoring {
         self.active = active;
         if active {
             self.start(cx);
+            self.start_clock(cx);
             self.ensure_history_loaded(cx);
         } else {
             self.stop(cx);
+            self.clock = None;
+        }
+    }
+
+    /// Starts the age clock. It wakes every second but only redraws when the header's text would
+    /// change: once a minute for old data, every second while the data is fresh.
+    fn start_clock(&mut self, cx: &mut Context<Self>) {
+        if self.clock.is_some() {
+            return;
+        }
+        self.clock = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CLOCK_EVERY).await;
+                let alive = this.update(cx, |this, cx| this.clock_tick(SystemTime::now(), cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// One beat of the age clock. Takes `now` so a test can move time without sleeping.
+    fn clock_tick(&mut self, now: SystemTime, cx: &mut Context<Self>) {
+        let status = self.header_status(now);
+        if status != self.clock_status {
+            self.clock_status = status;
+            cx.notify();
         }
     }
 
@@ -5877,6 +5916,8 @@ mod tests {
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, size};
     use httpmock::prelude::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     fn sample() -> HealthSample {
         HealthSample {
@@ -6261,6 +6302,64 @@ mod tests {
         assert_eq!(age_text(now, now), "just now");
         assert_eq!(age_text(now - Duration::from_secs(5), now), "5s ago");
         assert_eq!(age_text(now - Duration::from_secs(120), now), "2m ago");
+    }
+
+    /// The age labels move on their own: a paused page and a request that never returns still
+    /// grow older, and the clock redraws only when the header text would differ.
+    #[gpui_kit::test]
+    fn the_age_clock_redraws_only_when_the_header_text_changes(cx: &mut TestAppContext) {
+        let (_window, page) = page(cx);
+        let redraws = Rc::new(Cell::new(0));
+        let counter = redraws.clone();
+        cx.update(|cx| {
+            cx.observe(&page, move |_, _| counter.set(counter.get() + 1))
+                .detach()
+        });
+        let at = SystemTime::now();
+        page.update(cx, |page, cx| {
+            page.health.last_success = Some(at);
+            page.clock_tick(at, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(redraws.get(), 1, "the first beat shows the label");
+
+        page.update(cx, |page, cx| page.clock_tick(at, cx));
+        cx.run_until_parked();
+        assert_eq!(redraws.get(), 1, "an unchanged label costs no redraw");
+
+        page.update(cx, |page, cx| {
+            page.paused = true;
+            page.clock_tick(at + Duration::from_secs(3), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(redraws.get(), 2, "a paused page still ages");
+        assert_eq!(
+            page.read_with(cx, |page, _| page.clock_status.clone()),
+            "Paused · updated 3s ago"
+        );
+
+        page.update(cx, |page, cx| {
+            page.paused = false;
+            page.clock_tick(at + Duration::from_secs(11), cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            page.read_with(cx, |page, _| page.clock_status.starts_with("Stale · ")),
+            "a hung request turns the page stale without a response"
+        );
+    }
+
+    /// The clock runs only while the Dashboard is the visible page.
+    #[gpui_kit::test]
+    fn the_age_clock_follows_the_visible_page(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| page.set_active(true, window, cx));
+            assert!(page.read(cx).clock.is_some());
+            page.update(cx, |page, cx| page.set_active(false, window, cx));
+            assert!(page.read(cx).clock.is_none());
+        })
+        .unwrap();
     }
 
     #[test]

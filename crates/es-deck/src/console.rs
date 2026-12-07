@@ -9326,6 +9326,11 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(10));
         cx.run_until_parked();
         wait_for(cx, || health.calls() > resumed.0);
+        // The page's age clock gives the test executor a timer every second, so it steps through
+        // the ten seconds and the polling task can finish one tick and start the next inside this
+        // single advance. Let that second tick land before taking the snapshot.
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
         let minimized = (health.calls(), nodes.calls());
         assert!(
             minimized.1 > resumed.1,
