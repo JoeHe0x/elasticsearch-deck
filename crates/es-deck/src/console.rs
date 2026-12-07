@@ -3017,7 +3017,7 @@ impl Console {
         let connection = (!name.is_empty()).then_some(name.as_str());
         self.monitoring.update(cx, |monitoring, cx| {
             monitoring.set_client(http, connection, cx);
-            monitoring.set_active(page == Page::Monitoring, window, cx);
+            monitoring.set_active(page == Page::Monitoring, cx);
         });
         window.focus(self.rail_focus.page(page), cx);
         cx.notify();
@@ -9283,10 +9283,10 @@ mod tests {
         .unwrap();
     }
 
-    /// The Monitoring page samples only while it is visible and running. Pausing cancels the
-    /// timer and the in-flight task; leaving the page does the same; coming back samples at once.
+    /// The Monitoring page samples while it is the current page and running. Backgrounding the
+    /// window does not stop it; pausing or leaving the page cancels the timer and in-flight task.
     #[gpui_kit::test]
-    fn monitoring_samples_only_while_visible_and_running(cx: &mut TestAppContext) {
+    fn monitoring_samples_while_the_page_is_open_and_running(cx: &mut TestAppContext) {
         // The HTTP client completes on its own thread, and this test deliberately waits for it.
         cx.executor().allow_parking();
         let server = MockServer::start();
@@ -9390,7 +9390,7 @@ mod tests {
         assert_eq!(
             (health.calls(), nodes.calls()),
             minimized,
-            "a hidden page sends nothing"
+            "a closed page sends nothing"
         );
 
         cx.update_window(window, |_, window, cx| {
