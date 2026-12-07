@@ -517,8 +517,8 @@ status bar
 
 - 五张卡片,顺序固定:CPU、JVM heap、Disk 取节点最大值,Indexing、Search 取各节点增量的合计。标题直接写成 `CPU (max node)` / `Indexing (sum)`。
 - 每张卡片用 `LineChart`:`x` 是样本时间(相对当前时刻的 `-2m` / `12s ago`),`y` 是算好的值;百分比图固定 `y_domain(0,100)`,吞吐图按窗口峰值从 0 起量程(峰值为 0 时保底 1)。线条一律 `linear`,避免自然曲线在稀疏点上造出不存在的走势。
-- 交互与无障碍:显式唯一 `id`(同源多图共享默认 id 会串 hover 和缓存)、`interactive(true)`、tooltip 标题为样本年龄、值为带单位文本;`accessibility_label` 形如 `CPU (max node), last 5 minutes, latest 42%`。颜色用 `appearance.rs` 的七色调色板:CPU 蓝、JVM heap 紫、Disk 琥珀、Indexing 绿、Search 品红、Indexing latency 青、Search latency 黄绿;深浅色各一套。`chart_1..chart_5` 覆盖前五个指标,延迟图用 `chart_tone` 取后两个,所以速率图和延迟图不会共用颜色;黄/红仍只保留给健康语义,不用于曲线。
-- 窗口:默认 5 分钟,可切 1 / 5 / 15 / 30 / 60 分钟;控件是 `Last 5m` 下拉,只过滤已有缓冲,不发请求。窗口按最新样本回溯,暂停后仍显示暂停前那段数据。
+- 交互与无障碍:显式唯一 `id`(同源多图共享默认 id 会串 hover 和缓存)、`interactive(true)`、tooltip 标题为样本年龄、值为带单位文本;`accessibility_label` 形如 `CPU (max node), last hour, latest 42%`。颜色用 `appearance.rs` 的七色调色板:CPU 蓝、JVM heap 紫、Disk 琥珀、Indexing 绿、Search 品红、Indexing latency 青、Search latency 黄绿;深浅色各一套。`chart_1..chart_5` 覆盖前五个指标,延迟图用 `chart_tone` 取后两个,所以速率图和延迟图不会共用颜色;黄/红仍只保留给健康语义,不用于曲线。
+- 窗口:默认 1 小时,可切 1 / 5 / 15 / 30 / 60 分钟;控件是 `Last 1h` 下拉,只过滤已有缓冲,不发请求。窗口按最新样本回溯,暂停后仍显示暂停前那段数据。实时图最多保留 30 个点:窗口越长,每个点聚合的采样越多(1 小时约 2 分钟一个点,5 分钟约 10 秒一个点),历史不足 30 个点时直接画原始采样。
 - 空态:没有样本时显示 `Waiting for the first sample.`;有样本但该指标缺失时显示 `No data in this window.`;少于两个点时显示 `Waiting for more samples.`(速率图的首个点也是单点,同样不画线);暂停时显示 `Sampling is paused.`。单点或空数据不画假曲线。
 - 布局:卡片 `flex_1 + min_w(300px)` 放在 `flex_wrap` 网格里,宽时两列、窄时一列;网格区超过可用高度时纵向滚动。无头测试用元素 bounds 断言宽窗口下 CPU 与 JVM heap 在同一行,窄窗口换行尚未人工验证。
 - 测试:模块表驱动/无头测试覆盖最热节点与吞吐合计、窗口回溯与跨窗口首点的速率、单点空态、两列图的出现与宽布局、300 点绘制、窗口切换与无障碍标签文本。
