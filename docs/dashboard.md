@@ -979,3 +979,26 @@ Windows 上关闭窗口按钮不再退出进程,也不再在任务栏留一个�
 - 每秒一次的整页重绘在真实窗口里的开销没有测量;重绘只在页头文字变化时发生,但整页(含图表)会一起重建。
 - 页面在后台但可见时时钟仍在走(只在切走页面时停),未区分最小化/托盘隐藏。
 
+### 16.15 拒绝数的变化量(2026-12-07)
+
+起因:线程池表只显示累计 `Rejected`,看不出哪个池在拒绝、是不是还在涨;节点表的 `Rejected/s` 是各池之和的速率,0.2/s 这样的小数会把"5 秒内被拒绝 1 次"藏起来。
+
+调整:
+
+- `es-client`:新增 `pool_rejections`(同一节点两次采样之间每个池的差值)与 `cluster_rejections`(两次采样都在的节点求和)。计数回退(节点重启)记 0;只在一边出现的池/节点、没有 `rejected` 计数的池不计入,不当成 0;没有任何节点报告线程池时集群合计为 `None`。
+- 节点详情的线程池表在 `Rejected` 后新增 `New` 列:非 0 显示 `+12`(警告色),0 显示 `0`,没有可比较的上一次采样显示 `—`。符号和文字区分,颜色只是重复。面板标题旁标明覆盖的时长(`New: rejected in the last 5s`),因为暂停后恢复时对比的是暂停前的样本。
+- 概览健康带在最近一次间隔内集群有拒绝时出现 `Rejected  +N in 5s`(警告色),没有时不显示,与 Relocating / Initializing 的约定一致;页头 aria 摘要同步加入。
+- 节点统计请求失败时数据不变但仍会走一遍同步,拿它和自己比较会得到"0",所以只有这次确实拿到新响应才更新;失败期间保留上一次的真实计数。
+- 没有新增请求,也没有新增存储;历史文件里已有的 `rejected_per_sec` 不变。
+
+测试与验证:
+
+- `es-client`:`pool_rejections_are_the_difference_per_pool`、`cluster_rejections_sum_the_nodes_present_in_both_samples`(重启回退、新池、无计数、节点加入/离开)。
+- `es-deck`:`rejections_show_as_a_change_since_the_previous_sample`(详情页每池标签与覆盖时长、概览摘要、失败调用保留旧计数、零拒绝时健康带不再提及)、`rejection_counts_read_differently_from_the_cumulative_column`。
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p es-client -p es-deck` 通过(es-deck 247 项)。没有跑含 `ES_SPEC_SCHEMA` 的整仓测试。
+
+未验证:
+
+- 没有在真实窗口里看新列与健康带的排布,也没有在真实产生 rejected 的集群上核对(本机无集群)。窄窗口下健康带多一项后的换行未查看。
+- 只做了当前一次间隔的变化量,没有画 rejected 的历史曲线(历史文件里已有速率,图表未接)。
+- 两次采样跨度很长(暂停后恢复)时,变化量覆盖整个空档,只靠标题旁的时长文字说明。

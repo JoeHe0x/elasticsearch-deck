@@ -9,18 +9,18 @@
 //! HTTP call as well as the timer. Sampling survives minimizing so closing the window to the
 //! taskbar can keep the local history filling.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use es_client::monitoring::{
     ClusterSample, HealthSample, HealthStatus, IndexHealth, IndexRate, IndexRow, NodeSample, Rates,
-    ShardRow, ShardState, StatsSample, health_request, index_health_request, index_rates,
-    max_cpu_percent, max_disk_used_percent, max_heap_used_percent, merge_indices, merge_shards,
-    node_rates, nodes_request, parse_health, parse_index_health, parse_nodes_stats,
-    parse_shard_health, parse_shard_stats, parse_stats, rates, shard_health_request,
-    shard_stats_request, stats_request,
+    ShardRow, ShardState, StatsSample, cluster_rejections, health_request, index_health_request,
+    index_rates, max_cpu_percent, max_disk_used_percent, max_heap_used_percent, merge_indices,
+    merge_shards, node_rates, nodes_request, parse_health, parse_index_health, parse_nodes_stats,
+    parse_shard_health, parse_shard_stats, parse_stats, pool_rejections, rates,
+    shard_health_request, shard_stats_request, stats_request,
 };
 use es_client::monitoring_history::{HistoryPoint, connection_key, from_unix_millis, unix_millis};
 use es_client::{Client, Request, Response};
@@ -1270,11 +1270,56 @@ fn millis_text(value: Option<f64>) -> SharedString {
     }
 }
 
+/// The rejections between two node responses. A node that appears in only one has no earlier
+/// counter, so it contributes nothing instead of its whole lifetime total.
+fn rejections_between(
+    previous: &[NodeSample],
+    current: &[NodeSample],
+    span: Duration,
+) -> Rejections {
+    let before: HashMap<&str, &NodeSample> = previous.iter().map(|n| (n.id.as_str(), n)).collect();
+    let pools = current
+        .iter()
+        .filter_map(|node| {
+            let earlier = before.get(node.id.as_str())?;
+            Some((node.id.clone(), pool_rejections(earlier, node)))
+        })
+        .collect();
+    Rejections {
+        span,
+        pools,
+        cluster: cluster_rejections(previous, current),
+    }
+}
+
+/// A rejection count for a table cell. A count is written with a sign so it reads differently from
+/// the cumulative column beside it, and zero stays plain; the colour only repeats what the text
+/// says.
+fn rejected_new_text(count: Option<u64>) -> SharedString {
+    match count {
+        Some(0) => "0".into(),
+        Some(count) => format!("+{count}").into(),
+        None => "—".into(),
+    }
+}
+
+/// The "New" cell of a thread pool row: the header, or one pool's count since the previous sample.
+enum PoolNew {
+    Header,
+    Cell {
+        pool: SharedString,
+        text: SharedString,
+        color: Hsla,
+        label: SharedString,
+    },
+}
+
 fn thread_pool_row(
     name: SharedString,
     active: SharedString,
     queue: SharedString,
     rejected: SharedString,
+    rejected_new: PoolNew,
     completed: SharedString,
     color: Hsla,
 ) -> gpui_kit::AnyElement {
@@ -1313,6 +1358,29 @@ fn thread_pool_row(
                 .whitespace_nowrap()
                 .child(rejected),
         )
+        .child(match rejected_new {
+            PoolNew::Header => div()
+                .w(rems(4.))
+                .text_right()
+                .whitespace_nowrap()
+                .child("New")
+                .into_any_element(),
+            PoolNew::Cell {
+                pool,
+                text,
+                color,
+                label,
+            } => div()
+                .id(format!("monitoring-pool-{pool}-new"))
+                .aria_label(label)
+                .test_support()
+                .w(rems(4.))
+                .text_right()
+                .whitespace_nowrap()
+                .text_color(color)
+                .child(text)
+                .into_any_element(),
+        })
         // "Completed" is wider than the other counters; without its own width it wraps to a
         // second line and the header row grows taller than the rows below it.
         .child(
@@ -1367,6 +1435,19 @@ impl FetchFailure {
             Self::Forbidden(reason) | Self::Transient(reason) => reason.clone(),
         }
     }
+}
+
+/// Tasks the thread pools turned away between the last two node samples. Counts rather than rates:
+/// one rejection in five seconds is an event a reader wants to see, and "0.2/s" hides it.
+struct Rejections {
+    /// The time between the two samples, so the page can say what the counts cover. A resumed page
+    /// compares against a sample from before the pause, and the label must not call that an
+    /// interval.
+    span: Duration,
+    /// Every node's pools, keyed by node id.
+    pools: HashMap<String, BTreeMap<String, u64>>,
+    /// The cluster-wide sum, when any node reports thread pool counters.
+    cluster: Option<u64>,
 }
 
 /// The last value and last failure of one endpoint. Data is kept when a later tick fails so a
@@ -1639,6 +1720,8 @@ pub struct Monitoring {
     selected_index: Option<String>,
     /// Per-node rates from the last two node samples, used by the node detail page.
     node_rates: HashMap<String, Rates>,
+    /// Rejections since the previous node sample; `None` until two samples exist.
+    rejections: Option<Rejections>,
     /// The index detail's shard request. It is independent of the polling loop and only runs while
     /// an index detail is open.
     shards: Endpoint<Vec<ShardRow>>,
@@ -1735,6 +1818,7 @@ impl Monitoring {
             selected_node: None,
             selected_index: None,
             node_rates: HashMap::new(),
+            rejections: None,
             shards: Endpoint::default(),
             shards_for: None,
             shards_in_flight: false,
@@ -1846,6 +1930,7 @@ impl Monitoring {
         self.selected_node = None;
         self.selected_index = None;
         self.node_rates.clear();
+        self.rejections = None;
         self.shards = Endpoint::default();
         self.shards_for = None;
         self.shards_in_flight = false;
@@ -2093,6 +2178,13 @@ impl Monitoring {
             _ => Default::default(),
         };
         let rows = node_rows(nodes, &per_node);
+        // A failed node-stats call leaves the data unchanged and still reaches here; comparing it
+        // with itself would report "no rejections" and wipe the last real count.
+        if self.nodes.last_success == Some(at)
+            && let (Some(previous), Some(elapsed)) = (previous, elapsed)
+        {
+            self.rejections = Some(rejections_between(previous, nodes, elapsed));
+        }
         self.node_rates = per_node;
         if let Some(id) = &self.selected_node
             && !nodes.iter().any(|node| node.id == *id)
@@ -2814,6 +2906,13 @@ impl Monitoring {
             HealthStatus::Unknown => ("Unknown", muted),
         };
         let mut metrics: Vec<gpui_kit::AnyElement> = Vec::new();
+        // The cluster's new rejections and the span they cover, only when there are any.
+        let rejected_now = self.rejections.as_ref().and_then(|rejections| {
+            Some((
+                rejections.cluster.filter(|count| *count > 0)?,
+                rejections.span,
+            ))
+        });
         if let Some(health) = data {
             if let Some(nodes) = health.nodes {
                 let value = match health.data_nodes {
@@ -2880,6 +2979,16 @@ impl Monitoring {
                     muted,
                 ));
             }
+            // Like a moving shard, a rejection is an event: nothing is shown while the last
+            // interval had none. It stays on screen for as long as that interval is the newest.
+            if let Some(rejected) = rejected_now {
+                metrics.push(metric(
+                    "Rejected",
+                    format!("+{} in {}", rejected.0, span_figure(rejected.1)),
+                    theme.warning,
+                    muted,
+                ));
+            }
         }
         let summary = match data {
             Some(health) => {
@@ -2901,6 +3010,12 @@ impl Monitoring {
                 }
                 if let Some(bytes) = totals.and_then(|stats| stats.total_store_bytes) {
                     parts.push(format!("{} stored", crate::targets::format_size(bytes)));
+                }
+                if let Some((count, span)) = rejected_now {
+                    parts.push(format!(
+                        "{count} tasks rejected in the last {}",
+                        span_figure(span)
+                    ));
                 }
                 parts.join("; ")
             }
@@ -3911,9 +4026,16 @@ impl Monitoring {
             "Active".into(),
             "Queue".into(),
             "Rejected".into(),
+            PoolNew::Header,
             "Completed".into(),
             theme.foreground,
         );
+        // Counts for this node's pools, when two samples exist and the node was in both.
+        let new_counts = self
+            .rejections
+            .as_ref()
+            .and_then(|rejections| Some((rejections.span, rejections.pools.get(&node.id)?)));
+        let covers = new_counts.map(|(span, _)| span_figure(span));
         let rows: Vec<gpui_kit::AnyElement> = if node.thread_pools.is_empty() {
             vec![
                 div()
@@ -3926,11 +4048,28 @@ impl Monitoring {
             node.thread_pools
                 .iter()
                 .map(|(name, pool)| {
+                    let new = new_counts.and_then(|(_, pools)| pools.get(name).copied());
+                    let (color, label) = match (new, covers.as_deref()) {
+                        (Some(count), Some(covers)) if count > 0 => (
+                            theme.warning,
+                            format!("{name}: {count} rejected in the last {covers}"),
+                        ),
+                        (Some(_), Some(covers)) => {
+                            (muted, format!("{name}: none rejected in the last {covers}"))
+                        }
+                        _ => (muted, format!("{name}: no earlier sample to compare")),
+                    };
                     thread_pool_row(
                         name.clone().into(),
                         count_text(pool.active),
                         count_text(pool.queue),
                         count_text(pool.rejected),
+                        PoolNew::Cell {
+                            pool: name.clone().into(),
+                            text: rejected_new_text(new),
+                            color,
+                            label: label.into(),
+                        },
                         count_text(pool.completed),
                         muted,
                     )
@@ -3948,9 +4087,25 @@ impl Monitoring {
             .bg(surfaces.panel)
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Thread pools"),
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Thread pools"),
+                    )
+                    .when_some(covers, |row, covers| {
+                        row.child(
+                            div()
+                                .id("monitoring-pool-new-span")
+                                .test_support()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("New: rejected in the last {covers}")),
+                        )
+                    }),
             )
             .child(header)
             .child(
@@ -6302,6 +6457,131 @@ mod tests {
         assert_eq!(age_text(now, now), "just now");
         assert_eq!(age_text(now - Duration::from_secs(5), now), "5s ago");
         assert_eq!(age_text(now - Duration::from_secs(120), now), "2m ago");
+    }
+
+    /// A node with the given pools' cumulative `rejected` counters.
+    fn pooled(id: &str, pools: &[(&str, u64)]) -> NodeSample {
+        let mut node = named(id, "Alpha");
+        node.thread_pools = pools
+            .iter()
+            .map(|(name, rejected)| {
+                (
+                    (*name).to_string(),
+                    es_client::monitoring::ThreadPoolStats {
+                        rejected: Some(*rejected),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        node.rejected_total = Some(pools.iter().map(|(_, rejected)| rejected).sum());
+        node
+    }
+
+    /// Feeds one node response through the same path a tick takes.
+    fn feed(
+        page: &mut Monitoring,
+        nodes: Vec<NodeSample>,
+        previous: Option<(Vec<NodeSample>, SystemTime)>,
+        at: SystemTime,
+        cx: &mut Context<Monitoring>,
+    ) {
+        page.nodes.apply(Ok(nodes), at);
+        let (earlier, earlier_at) = match &previous {
+            Some((nodes, at)) => (Some(nodes.as_slice()), Some(*at)),
+            None => (Some(&[][..]), None),
+        };
+        page.sync_nodes(earlier, earlier_at, at, cx);
+    }
+
+    /// The thread pool table says how many tasks each pool rejected since the previous sample, and
+    /// the overview band says so for the cluster only while that is more than none.
+    #[gpui_kit::test]
+    fn rejections_show_as_a_change_since_the_previous_sample(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.simulate_window_resize(window, size(px(1280.), px(801.)));
+        cx.update_window(window, |_, window, cx| {
+            let t0 = SystemTime::now();
+            let t1 = t0 + Duration::from_secs(5);
+            let t2 = t1 + Duration::from_secs(5);
+            let first = vec![pooled("n1", &[("write", 5), ("search", 0)])];
+            let second = vec![pooled("n1", &[("write", 17), ("search", 0)])];
+            page.update(cx, |page, cx| {
+                page.health.apply(Ok(sample()), t0);
+                feed(page, first.clone(), None, t0, cx);
+                assert!(
+                    page.rejections.is_none(),
+                    "one sample has nothing to compare"
+                );
+                feed(page, second.clone(), Some((first.clone(), t0)), t1, cx);
+                page.open_node("n1".into(), cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("monitoring-pool-write-new").label(),
+                Some("write: 12 rejected in the last 5s")
+            );
+            assert_eq!(
+                window.find("monitoring-pool-search-new").label(),
+                Some("search: none rejected in the last 5s")
+            );
+            assert!(window.try_find("monitoring-pool-new-span").is_some());
+
+            page.update(cx, |page, cx| {
+                page.close_detail(cx);
+            });
+            window.render_frame(cx);
+            let summary = window
+                .find("monitoring-health")
+                .label()
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                summary.contains("12 tasks rejected in the last 5s"),
+                "the overview names the cluster's new rejections: {summary}"
+            );
+
+            // A failed node-stats call re-runs the sync with unchanged data. It must not turn
+            // the last real count into "none".
+            page.update(cx, |page, cx| {
+                page.nodes
+                    .apply(Err(FetchFailure::Transient("timed out".into())), t2);
+                page.sync_nodes(Some(&second), Some(t1), t2, cx);
+            });
+            assert_eq!(
+                page.read_with(cx, |page, _| page
+                    .rejections
+                    .as_ref()
+                    .and_then(|r| r.cluster)),
+                Some(12),
+                "a failed call keeps the last count"
+            );
+
+            // The next good sample with no new rejections clears the band entry.
+            page.update(cx, |page, cx| {
+                feed(page, second.clone(), Some((second.clone(), t1)), t2, cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let summary = window
+                .find("monitoring-health")
+                .label()
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                !summary.contains("rejected"),
+                "no rejections in the interval, nothing to report: {summary}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn rejection_counts_read_differently_from_the_cumulative_column() {
+        assert_eq!(rejected_new_text(Some(12)), "+12");
+        assert_eq!(rejected_new_text(Some(0)), "0");
+        assert_eq!(rejected_new_text(None), "—");
     }
 
     /// The age labels move on their own: a paused page and a request that never returns still

@@ -1069,6 +1069,38 @@ impl Counter {
     }
 }
 
+/// How many tasks each thread pool of one node rejected between two samples of that node. The
+/// counters are cumulative since the node started, so this is a difference: a pool whose counter
+/// went backwards (the node restarted) counts as no rejections instead of a wrapped number, and a
+/// pool missing from either sample, or without a `rejected` counter, is left out rather than
+/// reported as zero.
+pub fn pool_rejections(previous: &NodeSample, current: &NodeSample) -> BTreeMap<String, u64> {
+    current
+        .thread_pools
+        .iter()
+        .filter_map(|(name, pool)| {
+            let before = previous.thread_pools.get(name)?;
+            Some((name.clone(), delta(pool.rejected, before.rejected)?))
+        })
+        .collect()
+}
+
+/// The rejections of every node present in both samples, summed. `None` when no such node reports
+/// a thread pool, so a cluster that does not expose the counters is not shown as having none.
+pub fn cluster_rejections(previous: &[NodeSample], current: &[NodeSample]) -> Option<u64> {
+    let before: HashMap<&str, &NodeSample> = previous.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut total = None;
+    for node in current {
+        if let Some(earlier) = before.get(node.id.as_str()) {
+            add_total(
+                &mut total,
+                delta(node.rejected_total, earlier.rejected_total),
+            );
+        }
+    }
+    total
+}
+
 fn add_total(total: &mut Option<u64>, value: Option<u64>) {
     if let Some(value) = value {
         *total = Some(total.unwrap_or(0).saturating_add(value));
@@ -1763,6 +1795,82 @@ mod tests {
         let per_node = node_rates(&before, &after, Duration::from_secs(5));
         assert_eq!(per_node["a"].gc_percent, Some(10.0));
         assert_eq!(per_node["a"].rejected_per_sec, Some(4.0));
+    }
+
+    fn pools(entries: &[(&str, Option<u64>)]) -> BTreeMap<String, ThreadPoolStats> {
+        entries
+            .iter()
+            .map(|(name, rejected)| {
+                (
+                    (*name).to_string(),
+                    ThreadPoolStats {
+                        rejected: *rejected,
+                        ..ThreadPoolStats::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pool_rejections_are_the_difference_per_pool() {
+        let before = NodeSample {
+            thread_pools: pools(&[("write", Some(5)), ("search", Some(0)), ("get", Some(9))]),
+            ..NodeSample::default()
+        };
+        let after = NodeSample {
+            thread_pools: pools(&[
+                ("write", Some(17)),
+                ("search", Some(0)),
+                // The counter went backwards: the node restarted, so nothing was rejected here.
+                ("get", Some(2)),
+                // No earlier value and no counter: neither is a zero.
+                ("flush", Some(4)),
+                ("snapshot", None),
+            ]),
+            ..NodeSample::default()
+        };
+        let changes = pool_rejections(&before, &after);
+        assert_eq!(changes.get("write"), Some(&12));
+        assert_eq!(changes.get("search"), Some(&0));
+        assert_eq!(changes.get("get"), Some(&0));
+        assert_eq!(
+            changes.get("flush"),
+            None,
+            "a new pool has no earlier value"
+        );
+        assert_eq!(changes.get("snapshot"), None, "no counter is not zero");
+        assert!(pool_rejections(&NodeSample::default(), &after).is_empty());
+    }
+
+    #[test]
+    fn cluster_rejections_sum_the_nodes_present_in_both_samples() {
+        let node = |id: &str, rejected| NodeSample {
+            id: id.into(),
+            rejected_total: rejected,
+            ..NodeSample::default()
+        };
+        let before = [
+            node("a", Some(10)),
+            node("b", Some(3)),
+            node("gone", Some(99)),
+        ];
+        let after = [
+            node("a", Some(14)),
+            node("b", Some(3)),
+            node("new", Some(50)),
+        ];
+        assert_eq!(
+            cluster_rejections(&before, &after),
+            Some(4),
+            "a node that joined or left has no difference"
+        );
+        assert_eq!(
+            cluster_rejections(&[node("a", None)], &[node("a", None)]),
+            None,
+            "nodes without thread pool stats are not a cluster with no rejections"
+        );
+        assert_eq!(cluster_rejections(&[], &after), None);
     }
 
     #[test]
