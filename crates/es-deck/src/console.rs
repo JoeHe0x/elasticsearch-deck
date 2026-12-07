@@ -15,7 +15,7 @@ use es_dsl_core::Index;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandState};
 use gpui_kit::component::dialog::{AlertDialog, DialogFooter};
 use gpui_kit::component::input::{
@@ -2320,6 +2320,12 @@ impl Console {
     /// way to change and every surface redraws together.
     fn toggle_readonly(&mut self, cx: &mut Context<Self>) {
         self.readonly = !self.readonly;
+        // The row menus offer or hide cluster writes with the mode.
+        let allowed = !self.readonly;
+        self.targets.update(cx, |list, cx| {
+            list.delegate_mut().set_writes_allowed(allowed);
+            cx.notify();
+        });
         // The menu item carries a check mark for the mode, so it has to be rebuilt with it.
         self.refresh_menus(cx);
         cx.notify();
@@ -2728,13 +2734,331 @@ impl Console {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The menu disables writes in read-only mode, but a menu opened before the mode changed
+        // can still send one; the check belongs where the request would be made.
+        if op.is_write() && self.readonly {
+            self.fail(
+                window,
+                "Read-only mode",
+                "Turn off Readonly to change the cluster.",
+                cx,
+            );
+            return;
+        }
         match op {
             ConsoleOp::Rename => self.rename_console(name, window, cx),
             ConsoleOp::Delete => self.confirm_delete_console(name, window, cx),
             ConsoleOp::OpenBrowser => self.open_browser(name, cx),
             ConsoleOp::OpenConsole => self.open_named(name, cx),
             ConsoleOp::ToggleFields(folder) => self.toggle_fields(folder, &name, cx),
+            ConsoleOp::AddAlias => self.add_alias_dialog(name, window, cx),
+            ConsoleOp::RemoveAlias(alias) => self.confirm_remove_alias(name, alias, window, cx),
+            ConsoleOp::RemoveAliasEverywhere => {
+                self.confirm_remove_alias_everywhere(name, window, cx)
+            }
+            ConsoleOp::OpenIndex => self.open_index(name, window, cx),
+            ConsoleOp::CloseIndex => self.confirm_close_index(name, window, cx),
         }
+    }
+
+    /// Asks for an alias name, then adds it to `index`. The dialog closes when the name is taken;
+    /// the outcome arrives as a toast, so the tree stays usable while the request is in flight.
+    fn add_alias_dialog(&mut self, index: String, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("alias"));
+        // The dialog belongs to the connection it was opened on; a switch while it is open must
+        // not add the alias to whatever cluster answers now.
+        let generation = self.generation;
+        // Enter has to do what the button does: the dialog has no footer to submit it.
+        let enter_index = index.clone();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, ev: &InputEvent, window, cx| {
+                if !matches!(ev, InputEvent::PressEnter { .. }) {
+                    return;
+                }
+                if this.generation != generation {
+                    window.close_dialog(cx);
+                    return;
+                }
+                let alias = input.read(cx).value().trim().to_string();
+                if alias.is_empty() {
+                    return;
+                }
+                this.add_alias(enter_index.clone(), alias, window, cx);
+                window.close_dialog(cx);
+            },
+        )
+        .detach();
+        let console = cx.entity();
+        let focus = input.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (input, console, index) = (input.clone(), console.clone(), index.clone());
+            dialog.title(format!("Add alias to \"{index}\"")).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(Input::new(&input).aria_label("Alias"))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("add-alias-cancel")
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("add-alias-ok")
+                                    .primary()
+                                    .small()
+                                    .label("Add alias")
+                                    .on_click({
+                                        let (input, console, index) =
+                                            (input.clone(), console.clone(), index.clone());
+                                        move |_, window, cx| {
+                                            let alias = input.read(cx).value().trim().to_string();
+                                            if alias.is_empty() {
+                                                return;
+                                            }
+                                            if console.read(cx).generation != generation {
+                                                window.close_dialog(cx);
+                                                return;
+                                            }
+                                            console.update(cx, |this, cx| {
+                                                this.add_alias(index.clone(), alias, window, cx);
+                                            });
+                                            window.close_dialog(cx);
+                                        }
+                                    }),
+                            ),
+                    ),
+            )
+        });
+        window.defer(cx, move |window, cx| {
+            focus.update(cx, |state, cx| state.focus(window, cx))
+        });
+    }
+
+    /// Sends one write and reports the outcome. A success makes the tree re-read the names and
+    /// mappings, so the row reflects the new state on the next refresh tick.
+    fn apply_write(
+        &mut self,
+        call: impl std::future::Future<Output = es_client::Result<es_client::Response>> + 'static,
+        success: String,
+        failure_title: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = call.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // A connection change owns the tree now; the answer is stale.
+                if this.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(response) if (200..300).contains(&response.status) => {
+                        if let Some(meta) = &this.meta {
+                            meta.invalidate();
+                        }
+                        window.push_notification(Notification::success(success.clone()), cx);
+                    }
+                    Ok(response) => {
+                        let reason = es_client::browse::error_reason(&response.body)
+                            .unwrap_or_else(|| response.body.chars().take(300).collect());
+                        this.fail(
+                            window,
+                            failure_title,
+                            format!("{}: {reason}", response.status),
+                            cx,
+                        );
+                    }
+                    Err(e) => this.fail(window, failure_title, e.reason(), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn add_alias(
+        &mut self,
+        index: String,
+        alias: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let (target, name) = (index.clone(), alias.clone());
+        let call = async move { es_client::manage::add_alias(&http, &target, &name).await };
+        self.apply_write(
+            call,
+            format!("Alias \"{alias}\" added to \"{index}\"."),
+            "Could not add alias",
+            window,
+            cx,
+        );
+    }
+
+    /// Asks before removing one alias from one index; only the confirm button sends the request.
+    fn confirm_remove_alias(
+        &mut self,
+        index: String,
+        alias: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity();
+        let generation = self.generation;
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, index, alias) = (this.clone(), index.clone(), alias.clone());
+            alert
+                .title(format!("Remove alias \"{alias}\" from \"{index}\"?"))
+                .description("Searches through the alias will no longer reach this index.")
+                .ok_text("Remove alias")
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            this.remove_alias(index.clone(), alias.clone(), window, cx);
+                        }
+                    });
+                    true
+                })
+        });
+    }
+
+    fn remove_alias(
+        &mut self,
+        index: String,
+        alias: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let (target, name) = (index.clone(), alias.clone());
+        let call = async move { es_client::manage::remove_alias(&http, &target, &name).await };
+        self.apply_write(
+            call,
+            format!("Alias \"{alias}\" removed from \"{index}\"."),
+            "Could not remove alias",
+            window,
+            cx,
+        );
+    }
+
+    /// Asks before removing an alias from every index that answers it, naming the alias once.
+    fn confirm_remove_alias_everywhere(
+        &mut self,
+        alias: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity();
+        let generation = self.generation;
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, alias) = (this.clone(), alias.clone());
+            alert
+                .title(format!("Remove alias \"{alias}\"?"))
+                .description("Searches through the alias will no longer reach any index.")
+                .ok_text("Remove alias")
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            this.remove_alias_everywhere(alias.clone(), window, cx);
+                        }
+                    });
+                    true
+                })
+        });
+    }
+
+    fn remove_alias_everywhere(
+        &mut self,
+        alias: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let name = alias.clone();
+        let call = async move { es_client::manage::remove_alias_everywhere(&http, &name).await };
+        self.apply_write(
+            call,
+            format!("Alias \"{alias}\" removed."),
+            "Could not remove alias",
+            window,
+            cx,
+        );
+    }
+
+    fn open_index(&mut self, index: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let target = index.clone();
+        let call = async move { es_client::manage::open_index(&http, &target).await };
+        self.apply_write(
+            call,
+            format!("Index \"{index}\" is open."),
+            "Could not open index",
+            window,
+            cx,
+        );
+    }
+
+    /// Closing an index is destructive enough to ask first: it stops searches and writes until
+    /// the index is reopened.
+    fn confirm_close_index(&mut self, index: String, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity();
+        let generation = self.generation;
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, index) = (this.clone(), index.clone());
+            alert
+                .title(format!("Close index \"{index}\"?"))
+                .description(
+                    "A closed index cannot be searched or written until it is reopened. Its data stays on disk.",
+                )
+                .ok_text("Close index")
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            this.close_index(index.clone(), window, cx);
+                        }
+                    });
+                    true
+                })
+        });
+    }
+
+    fn close_index(&mut self, index: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let target = index.clone();
+        let call = async move { es_client::manage::close_index(&http, &target).await };
+        self.apply_write(
+            call,
+            format!("Index \"{index}\" is closed."),
+            "Could not close index",
+            window,
+            cx,
+        );
     }
 
     /// Asks before removing the console called `name`: its text is kept nowhere else. Both menus
@@ -7735,6 +8059,235 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(logs_state(cx, &console), (false, false));
+    }
+
+    /// A tree row's menu offers the mapping, alias and open/closed commands for an index.
+    #[gpui_kit::test]
+    fn the_index_menu_offers_mapping_alias_and_open_state_commands(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let targets = cx.update(|cx| console.read(cx).targets.clone());
+        cx.update(|cx| {
+            targets.update(cx, |list, cx| {
+                list.delegate_mut().set(
+                    Folder::Indices,
+                    vec![Row {
+                        label: "logs-1".into(),
+                        text: "GET logs-1/_search".into(),
+                        aliases: vec!["logs".into()],
+                        ..Default::default()
+                    }],
+                );
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.right_click(("tree-target", row_id("1/logs-1") as usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            assert_eq!(menu.find(0usize).label(), Some("Open in Data Browser"));
+            assert_eq!(menu.find(1usize).label(), Some("Open in REST Console"));
+            assert_eq!(menu.find(3usize).label(), Some("Show mapping"));
+            assert_eq!(menu.find(5usize).label(), Some("Add alias…"));
+            assert_eq!(menu.find(6usize).label(), Some("Remove alias"));
+            assert_eq!(menu.find(8usize).label(), Some("Close index…"));
+            // An enabled item reports no disabled state at all.
+            assert_ne!(menu.find(5usize).disabled(), Some(true));
+            assert_ne!(menu.find(8usize).disabled(), Some(true));
+        })
+        .unwrap();
+    }
+
+    /// Read-only mode greys the writes out in the row menu.
+    #[gpui_kit::test]
+    fn read_only_disables_the_index_write_items(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let targets = cx.update(|cx| console.read(cx).targets.clone());
+        cx.update(|cx| {
+            targets.update(cx, |list, cx| {
+                list.delegate_mut().set(
+                    Folder::Indices,
+                    vec![Row {
+                        label: "logs-1".into(),
+                        text: "GET logs-1/_search".into(),
+                        ..Default::default()
+                    }],
+                );
+                cx.notify();
+            });
+            console.update(cx, |this, cx| this.toggle_readonly(cx));
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.right_click(("tree-target", row_id("1/logs-1") as usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            // The mapping is a read and stays available.
+            assert_ne!(menu.find(3usize).disabled(), Some(true));
+            assert_eq!(menu.find(5usize).disabled(), Some(true));
+            assert_eq!(menu.find(6usize).disabled(), Some(true));
+            assert_eq!(menu.find(8usize).disabled(), Some(true));
+        })
+        .unwrap();
+    }
+
+    /// A menu opened before the mode changed cannot write either: the console checks the
+    /// operation itself.
+    #[gpui_kit::test]
+    fn read_only_refuses_a_tree_write(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| {
+                this.toggle_readonly(cx);
+                this.run_tree_op(ConsoleOp::CloseIndex, "logs".into(), window, cx);
+                assert!(this.readonly);
+                let notice = this.notice.clone().unwrap_or_default();
+                assert!(notice.contains("Read-only"), "{notice}");
+            });
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("dialog").is_none());
+        })
+        .unwrap();
+    }
+
+    /// The add-alias dialog names the index and cancels without sending anything.
+    #[gpui_kit::test]
+    fn the_add_alias_dialog_names_the_index(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| {
+                this.run_tree_op(ConsoleOp::AddAlias, "logs-1".into(), window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Add alias to \"logs-1\"")
+                    .is_some()
+            );
+            window.within("dialog").click("add-alias-cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("dialog").is_none());
+        })
+        .unwrap();
+    }
+
+    /// Adding an alias sends the one action that binds it to the index.
+    #[gpui_kit::test]
+    fn adding_an_alias_posts_the_binding(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let add = server.mock(|when, then| {
+            when.method(POST)
+                .path("/_aliases")
+                .json_body(serde_json::json!({
+                    "actions": [{"add": {"index": "logs-1", "alias": "logs"}}],
+                }));
+            then.status(200).body(r#"{"acknowledged":true}"#);
+        });
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| {
+                this.add_alias("logs-1".into(), "logs".into(), window, cx)
+            });
+        })
+        .unwrap();
+        wait_for(cx, || add.calls() == 1);
+    }
+
+    /// Removing an alias asks first and names the index it leaves.
+    #[gpui_kit::test]
+    fn removing_an_alias_asks_first(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| {
+                this.run_tree_op(
+                    ConsoleOp::RemoveAlias("logs".into()),
+                    "logs-1".into(),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Remove alias \"logs\" from \"logs-1\"?")
+                    .is_some()
+            );
+            window.within("dialog").click("cancel", cx);
+        })
+        .unwrap();
+    }
+
+    /// Closing an index asks first; cancelling sends nothing, and confirming posts the close.
+    #[gpui_kit::test]
+    fn closing_an_index_asks_first_and_then_posts_the_close(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let close = server.mock(|when, then| {
+            when.method(POST).path("/logs-1/_close");
+            then.status(200).body(r#"{"acknowledged":true}"#);
+        });
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+
+        let ask = |window: &mut Window, cx: &mut App| {
+            console.update(cx, |this, cx| {
+                this.run_tree_op(ConsoleOp::CloseIndex, "logs-1".into(), window, cx)
+            });
+        };
+        cx.update_window(window, |_, window, cx| ask(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Close index \"logs-1\"?")
+                    .is_some()
+            );
+            window.within("dialog").click("cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(close.calls(), 0, "cancel sends nothing");
+
+        cx.update_window(window, |_, window, cx| ask(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("dialog").click("ok", cx);
+        })
+        .unwrap();
+        wait_for(cx, || close.calls() == 1);
     }
 
     /// The last tab has nothing to its right, so that command is unavailable there.

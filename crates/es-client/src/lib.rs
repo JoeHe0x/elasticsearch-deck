@@ -9,6 +9,7 @@ pub mod connection;
 pub mod history;
 mod hits;
 mod json_tree;
+pub mod manage;
 mod meta;
 pub mod monitoring;
 pub mod monitoring_history;

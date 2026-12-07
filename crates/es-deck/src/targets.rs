@@ -4,15 +4,15 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    TestSupportExt as _, Window, div, px, rems,
+    App, ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Task, TestSupportExt as _, Window, div, px, rems,
 };
 
 use gpui_kit::actions;
@@ -81,7 +81,7 @@ impl Folder {
 actions!(targets, [OpenInDataBrowser, OpenInRestConsole]);
 
 /// What the right-click menu of a row asks for, and the one command a click on a chevron sends.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsoleOp {
     Rename,
     Delete,
@@ -91,6 +91,31 @@ pub enum ConsoleOp {
     /// Index and alias rows only: show or hide the row's mapping fields. The folder tells an
     /// index apart from an alias row that shares its name.
     ToggleFields(Folder),
+    /// Index rows only: add an alias, typed in a dialog, to the named index.
+    AddAlias,
+    /// Index rows only: remove `alias` from the named index.
+    RemoveAlias(String),
+    /// Alias rows only: remove the named alias from every index that answers it.
+    RemoveAliasEverywhere,
+    /// Index rows only.
+    OpenIndex,
+    /// Index rows only; the console asks before sending it.
+    CloseIndex,
+}
+
+impl ConsoleOp {
+    /// Whether the operation changes the cluster. Read-only mode blocks these, and the console
+    /// checks again when the operation runs so a menu opened before the mode changed cannot write.
+    pub fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Self::AddAlias
+                | Self::RemoveAlias(_)
+                | Self::RemoveAliasEverywhere
+                | Self::OpenIndex
+                | Self::CloseIndex
+        )
+    }
 }
 
 /// Called with the operation and the console's name; the owner of the tree performs it.
@@ -489,6 +514,9 @@ pub struct Targets {
     /// The last activated line and when, to tell a double click from two clicks.
     last_click: Option<(usize, std::time::Instant)>,
     menu: Option<ConsoleMenu>,
+    /// Whether the row menus offer operations that write to the cluster. Read-only mode turns
+    /// them off, and the console checks again when one runs.
+    writes_allowed: bool,
 }
 
 impl Default for Targets {
@@ -507,6 +535,7 @@ impl Default for Targets {
             expanded_fields: HashSet::new(),
             last_click: None,
             menu: None,
+            writes_allowed: true,
         };
         t.relayout();
         t
@@ -525,6 +554,17 @@ impl Targets {
         let labels: Vec<&str> = self.all[slot].iter().map(|r| r.label.as_str()).collect();
         self.expanded
             .retain(|(s, label)| *s != slot || labels.contains(&label.as_str()));
+        // A closed index has no readable mapping, so an expansion it had while open is closed
+        // with it. The cached fields stay, for reopening without another round trip.
+        if folder == Folder::Indices {
+            let closed: HashSet<&str> = self.all[slot]
+                .iter()
+                .filter(|row| row.closed)
+                .map(|row| row.label.as_str())
+                .collect();
+            self.expanded
+                .retain(|(s, label)| *s != slot || !closed.contains(label.as_str()));
+        }
         self.trees
             .retain(|(s, label), _| *s != slot || labels.contains(&label.as_str()));
         self.fields
@@ -543,6 +583,12 @@ impl Targets {
     /// Gives the console rows a right-click menu and the index rows their expand control.
     pub fn set_menu(&mut self, menu: ConsoleMenu) {
         self.menu = Some(menu);
+    }
+
+    /// Whether the row menus may offer writes. The console also guards the operation itself, so a
+    /// menu that was already open when read-only mode was turned on cannot write.
+    pub fn set_writes_allowed(&mut self, allowed: bool) {
+        self.writes_allowed = allowed;
     }
 
     /// Drops every row, e.g. on disconnect.
@@ -568,7 +614,11 @@ impl Targets {
             return false;
         }
         let slot = folder.slot();
-        if !self.all[slot].iter().any(|r| r.label == label) {
+        let Some(row) = self.all[slot].iter().find(|r| r.label == label) else {
+            return false;
+        };
+        // A closed index has no readable mapping.
+        if folder == Folder::Indices && row.closed {
             return false;
         }
         let key = (slot, label.to_string());
@@ -833,6 +883,137 @@ fn matching(rows: Vec<Row>, query: &str) -> Vec<Row> {
         .collect()
 }
 
+/// A menu item handler that runs `op` on `name` through the console that owns the tree.
+fn op_handler(
+    menu: ConsoleMenu,
+    op: ConsoleOp,
+    name: String,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |_, window, cx| menu(op.clone(), name.clone(), window, cx)
+}
+
+/// The row state a right-click menu depends on, so the builder takes one value instead of six.
+struct TargetMenuRow {
+    folder: Folder,
+    label: String,
+    closed: bool,
+    expanded: bool,
+    aliases: Vec<String>,
+    writes_allowed: bool,
+}
+
+/// The right-click menu of an index or alias row: open it, show its mapping, and, for an index,
+/// manage its aliases and open/closed state. Writes are disabled in read-only mode; the console
+/// checks again when the operation runs.
+fn target_menu(
+    popup: PopupMenu,
+    row: TargetMenuRow,
+    menu: ConsoleMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let TargetMenuRow {
+        folder,
+        label,
+        closed,
+        expanded,
+        aliases,
+        writes_allowed,
+    } = row;
+    let mut popup = popup
+        .item(
+            PopupMenuItem::new("Open in Data Browser")
+                .icon(IconName::Table2)
+                .action(Box::new(OpenInDataBrowser))
+                .on_click(op_handler(
+                    menu.clone(),
+                    ConsoleOp::OpenBrowser,
+                    label.clone(),
+                )),
+        )
+        .item(
+            PopupMenuItem::new("Open in REST Console")
+                .icon(IconName::SquareTerminal)
+                .action(Box::new(OpenInRestConsole))
+                .on_click(op_handler(
+                    menu.clone(),
+                    ConsoleOp::OpenConsole,
+                    label.clone(),
+                )),
+        );
+    // A closed index has no readable mapping, so the row does not offer to show one.
+    if folder == Folder::Aliases || !closed {
+        popup = popup.separator().item(
+            PopupMenuItem::new(if expanded {
+                "Hide mapping"
+            } else {
+                "Show mapping"
+            })
+            .icon(if expanded {
+                IconName::EyeOff
+            } else {
+                IconName::Eye
+            })
+            .on_click(op_handler(
+                menu.clone(),
+                ConsoleOp::ToggleFields(folder),
+                label.clone(),
+            )),
+        );
+    }
+    if folder == Folder::Aliases {
+        return popup.separator().item(
+            PopupMenuItem::new("Remove alias…")
+                .icon(IconName::Unlink)
+                .danger()
+                .disabled(!writes_allowed)
+                .on_click(op_handler(menu, ConsoleOp::RemoveAliasEverywhere, label)),
+        );
+    }
+    popup = popup.separator().item(
+        PopupMenuItem::new("Add alias…")
+            .icon(IconName::Plus)
+            .disabled(!writes_allowed)
+            .on_click(op_handler(menu.clone(), ConsoleOp::AddAlias, label.clone())),
+    );
+    if aliases.is_empty() || !writes_allowed {
+        popup = popup.item(PopupMenuItem::new("Remove alias").disabled(true));
+    } else {
+        let (index, remove) = (label.clone(), menu.clone());
+        popup = popup.submenu("Remove alias", window, cx, move |sub, _, _| {
+            aliases.clone().into_iter().fold(sub, |sub, alias| {
+                let (remove, index) = (remove.clone(), index.clone());
+                let name = alias.clone();
+                sub.item(PopupMenuItem::new(alias).on_click(move |_, window, cx| {
+                    remove(
+                        ConsoleOp::RemoveAlias(name.clone()),
+                        index.clone(),
+                        window,
+                        cx,
+                    );
+                }))
+            })
+        });
+    }
+    popup = popup.separator();
+    if closed {
+        popup.item(
+            PopupMenuItem::new("Open index")
+                .icon(IconName::LockOpen)
+                .disabled(!writes_allowed)
+                .on_click(op_handler(menu, ConsoleOp::OpenIndex, label)),
+        )
+    } else {
+        popup.item(
+            PopupMenuItem::new("Close index…")
+                .icon(IconName::Lock)
+                .danger()
+                .disabled(!writes_allowed)
+                .on_click(op_handler(menu, ConsoleOp::CloseIndex, label)),
+        )
+    }
+}
+
 impl ListDelegate for Targets {
     type Item = ListItem;
 
@@ -957,15 +1138,28 @@ impl ListDelegate for Targets {
                 )
             }
             Line::Item(slot, i) => {
-                let (label, closed, size, group) = {
+                let (label, closed, size, group, mut aliases) = {
                     let r = self.shown[slot].get(i)?;
-                    (r.label.clone(), r.closed, r.size, r.group.clone())
+                    (
+                        r.label.clone(),
+                        r.closed,
+                        r.size,
+                        r.group.clone(),
+                        r.aliases.clone(),
+                    )
                 };
+                // A shared alias is drawn as the group's label rather than as a chip, but it is
+                // still bound to the index and removable from this row.
+                if let Some(group) = &group {
+                    aliases.push(group.alias.clone());
+                    aliases.sort();
+                }
                 let id = row_id(&format!("{slot}/{label}"));
                 let (group_first, _) = self.group_edges(slot, i);
                 // A closed index has no readable mapping, so it does not offer to expand.
                 let expandable = Self::expandable(slot) && !closed;
                 let open = self.expanded.contains(&(slot, label.clone()));
+                let writes_allowed = self.writes_allowed;
                 let toggle = self.menu.clone();
                 let chevron = div()
                     .size_4()
@@ -1068,40 +1262,28 @@ impl ListDelegate for Targets {
                 let entry = item(("tree-item", id as usize));
                 match (&self.menu, FOLDERS[slot]) {
                     (Some(menu), Folder::Indices | Folder::Aliases) => {
-                        let menu = menu.clone();
-                        entry.child(inner.id(("tree-target", id as usize)).context_menu(
-                            move |popup, _, _| {
-                                let (browser, console) = (menu.clone(), menu.clone());
-                                let (browser_name, console_name) = (label.clone(), label.clone());
-                                popup
-                                    .item(
-                                        PopupMenuItem::new("Open in Data Browser")
-                                            .icon(IconName::Table2)
-                                            .action(Box::new(OpenInDataBrowser))
-                                            .on_click(move |_, window, cx| {
-                                                browser(
-                                                    ConsoleOp::OpenBrowser,
-                                                    browser_name.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            }),
+                        let (menu, folder) = (menu.clone(), FOLDERS[slot]);
+                        entry.child(
+                            inner
+                                .id(("tree-target", id as usize))
+                                .test_support()
+                                .context_menu(move |popup, window, cx| {
+                                    target_menu(
+                                        popup,
+                                        TargetMenuRow {
+                                            folder,
+                                            label: label.clone(),
+                                            closed,
+                                            expanded: open,
+                                            aliases: aliases.clone(),
+                                            writes_allowed,
+                                        },
+                                        menu.clone(),
+                                        window,
+                                        cx,
                                     )
-                                    .item(
-                                        PopupMenuItem::new("Open in REST Console")
-                                            .icon(IconName::SquareTerminal)
-                                            .action(Box::new(OpenInRestConsole))
-                                            .on_click(move |_, window, cx| {
-                                                console(
-                                                    ConsoleOp::OpenConsole,
-                                                    console_name.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            }),
-                                    )
-                            },
-                        ))
+                                }),
+                        )
                     }
                     (Some(menu), Folder::Consoles) if label != es_client::saved::AUTO_CONSOLE => {
                         let menu = menu.clone();
@@ -1770,5 +1952,51 @@ mod tests {
         t.set(Folder::Indices, vec![row("other")]);
         assert!(t.expanded_targets().is_empty());
         assert!(!t.set_fields(Folder::Indices, "logs", Some(vec![field("msg", "text")])));
+    }
+
+    /// Closing an index hides the fields it had open; reopening shows the cached mapping again
+    /// without asking the cluster a second time.
+    #[test]
+    fn a_closed_index_drops_its_expansion_and_reopening_keeps_the_cached_fields() {
+        let mut t = Targets::default();
+        t.set(Folder::Indices, vec![row("logs")]);
+        t.toggle_fields_in(Folder::Indices, "logs", Some(vec![field("msg", "text")]));
+        assert!(!t.expanded_targets().is_empty());
+
+        t.set(
+            Folder::Indices,
+            vec![Row {
+                closed: true,
+                ..row("logs")
+            }],
+        );
+        assert!(t.expanded_targets().is_empty());
+        assert!(!t.lines.contains(&Line::Field(1, 0, 0)));
+        assert!(!t.toggle_fields_in(Folder::Indices, "logs", None), "closed");
+        t.set(Folder::Indices, vec![row("logs")]);
+        assert!(t.toggle_fields_in(Folder::Indices, "logs", None));
+        assert_eq!(t.lines.last(), Some(&Line::Field(1, 0, 0)));
+    }
+
+    #[test]
+    fn only_cluster_changes_count_as_writes() {
+        for op in [
+            ConsoleOp::AddAlias,
+            ConsoleOp::RemoveAlias("logs".into()),
+            ConsoleOp::RemoveAliasEverywhere,
+            ConsoleOp::OpenIndex,
+            ConsoleOp::CloseIndex,
+        ] {
+            assert!(op.is_write(), "{op:?}");
+        }
+        for op in [
+            ConsoleOp::Rename,
+            ConsoleOp::Delete,
+            ConsoleOp::OpenBrowser,
+            ConsoleOp::OpenConsole,
+            ConsoleOp::ToggleFields(Folder::Indices),
+        ] {
+            assert!(!op.is_write(), "{op:?}");
+        }
     }
 }
