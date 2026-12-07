@@ -1,23 +1,25 @@
 //! Data Browser: a tab that shows one index or alias as a table, with paging, header sorting and
-//! a filter box. It only reads; every request is a `_search` built by `es_client::browse`.
+//! a filter box. Reads are `_search` requests; row changes are staged in memory and sent as one
+//! `_bulk` request only after the user confirms.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use es_client::browse::{self, Order, Page, Span};
-use es_client::{Client, ClusterMeta, Hits};
+use es_client::browse::{self, Change, Order, Page, Span};
+use es_client::{Client, ClusterMeta, Hits, value_text};
 use es_dsl_core::{Fields as _, Token};
 use gpui_kit::HighlightStyle;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, TextDecoration, TextDecorationCollection,
 };
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::table::{ColumnSort, TableEvent, TableState};
+use gpui_kit::component::table::{ColumnSort, TableDelegate as _, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
@@ -33,6 +35,11 @@ use crate::paint::Paint;
 /// instead of stacking another.
 struct LoadFailure;
 
+/// The notification ids of a staged write: one for an outcome and one for a refusal, each per
+/// browser, so repeated actions replace their last toast.
+struct WriteNotice;
+struct WriteFailure;
+
 /// The choices of the page-size button, which cycles through them.
 const SIZES: [u64; 4] = [25, 50, 100, 200];
 const DEFAULT_SIZE: u64 = 50;
@@ -45,6 +52,29 @@ enum State {
         server_ms: Option<u64>,
     },
     Failed(SharedString),
+}
+
+/// What the side panel shows: the editable new document, or the selected hit.
+enum Panel {
+    New,
+    Document(SharedString),
+}
+
+/// The cell preview dialog: the full value as JSON, plus enough of the hit to stage a
+/// whole-document replace if the user edits it.
+struct CellEdit {
+    /// `(_index, _id)` of the document the cell belongs to.
+    key: (String, String),
+    field: String,
+    /// `_id`, `_index` and `_score` name the hit itself; a document write cannot change them.
+    metadata: bool,
+    /// Whether the cell holds a string, so plain text that is not JSON is still a valid edit.
+    text: bool,
+    editor: Entity<EditorState>,
+    /// Keeps the editor's syntax colors alive for as long as the dialog reads them.
+    _paint: Paint,
+    /// The document's `_source`, so a staged edit can send the whole document.
+    source: serde_json::Map<String, serde_json::Value>,
 }
 
 pub struct DataBrowser {
@@ -67,6 +97,17 @@ pub struct DataBrowser {
     hits: Option<Hits>,
     /// Columns the user hid; kept across pages and reloads of this tab.
     hidden: HashSet<String>,
+    /// Whether cluster writes are allowed. Mirrors the Console's Readonly switch.
+    readonly: bool,
+    /// Rows staged for deletion, as `(_index, _id)`. A set, so staging the same row twice does
+    /// not send two deletes, and ordered, so the bulk body is deterministic.
+    deleted: BTreeSet<(String, String)>,
+    /// The new document being written in the side panel. It becomes one `Create` on Submit.
+    draft: Option<Entity<EditorState>>,
+    /// Whole documents rewritten by a staged cell edit, as `(_index, _id)` -> `_source`.
+    edits: BTreeMap<(String, String), serde_json::Value>,
+    /// The cell preview dialog, while it is open.
+    cell: Option<CellEdit>,
     /// The row whose whole document the side panel shows.
     detail: Option<usize>,
     /// The side panel's text. A read-only editor rather than a text element, so the document has
@@ -76,6 +117,8 @@ pub struct DataBrowser {
     state: State,
     /// Dropping a task cancels its request, so a newer one replaces the older.
     load: Option<Task<()>>,
+    /// A bulk write in flight. Kept apart from `load` so a page reload cannot cancel a write.
+    write: Option<Task<()>>,
     _window: Option<Task<()>>,
 }
 
@@ -107,11 +150,21 @@ fn transport_failure(base: &str, e: &es_client::Error) -> String {
     }
 }
 
+/// What a Copy button puts on the clipboard: a JSON string without its quotes, anything else as
+/// written.
+fn copy_text(text: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => value_text(&value),
+        Err(_) => text.to_string(),
+    }
+}
+
 impl DataBrowser {
     pub fn new(
         target: String,
         client: Arc<Client>,
         meta: Option<ClusterMeta>,
+        readonly: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -192,8 +245,14 @@ impl DataBrowser {
             detail: None,
             hits: None,
             hidden: HashSet::new(),
+            readonly,
+            deleted: BTreeSet::new(),
+            draft: None,
+            edits: BTreeMap::new(),
+            cell: None,
             state: State::Loading,
             load: None,
+            write: None,
             _window: Some(reading),
         };
         this.load(window, cx);
@@ -313,18 +372,24 @@ impl DataBrowser {
             ..hits.clone()
         };
         let this_entity = cx.entity().downgrade();
+        let open_entity = cx.entity().downgrade();
         let fields = self.fields();
         let current = self
             .sort
             .as_ref()
             .map(|(c, o)| (c.clone(), column_sort(*o)));
-        let table = HitsTable::new(shown).types(fields.iter()).sorting(
-            |name| browse::sort_field(name, &fields).is_some(),
-            current.as_ref().map(|(c, s)| (c.as_str(), *s)),
-            Rc::new(move |name, sort, window, cx| {
-                let _ = this_entity.update(cx, |this, cx| this.sort_by(name, sort, window, cx));
-            }),
-        );
+        let table = HitsTable::new(shown)
+            .types(fields.iter())
+            .open_cell(Rc::new(move |row, col, window, cx| {
+                let _ = open_entity.update(cx, |this, cx| this.open_cell(row, col, window, cx));
+            }))
+            .sorting(
+                |name| browse::sort_field(name, &fields).is_some(),
+                current.as_ref().map(|(c, s)| (c.as_str(), *s)),
+                Rc::new(move |name, sort, window, cx| {
+                    let _ = this_entity.update(cx, |this, cx| this.sort_by(name, sort, window, cx));
+                }),
+            );
         let table = cx.new(|cx| {
             TableState::new(table, window, cx)
                 // Field cells select themselves; the `#` column selects the whole row.
@@ -336,28 +401,35 @@ impl DataBrowser {
             &table,
             window,
             |this, table, ev: &TableEvent, window, cx| {
-                // Only the row-number column opens the document; selecting a field cell leaves
-                // the side panel as it is.
-                let TableEvent::SelectRow(row) = ev else {
-                    return;
-                };
-                let row = *row;
-                // Selecting the same row again keeps the panel's selection and scroll position.
-                if this.detail == Some(row) {
-                    return;
+                match ev {
+                    // Only the row-number column opens the document; selecting a field cell
+                    // leaves the side panel as it is.
+                    TableEvent::SelectRow(row) => {
+                        let row = *row;
+                        // Selecting the same row again keeps the panel's selection and scroll
+                        // position.
+                        if this.detail == Some(row) {
+                            return;
+                        }
+                        this.detail = Some(row);
+                        let text = table
+                            .read(cx)
+                            .delegate()
+                            .doc(row)
+                            .unwrap_or_default()
+                            .to_string();
+                        // `set_value` emits no change event, so the colors are refreshed by hand.
+                        this.doc_view
+                            .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+                        this.doc_paint.refresh(&text, cx);
+                        cx.notify();
+                    }
+                    // A double click on a field cell opens its full value.
+                    TableEvent::DoubleClickedCell(row, col) => {
+                        this.open_cell(*row, *col, window, cx)
+                    }
+                    _ => {}
                 }
-                this.detail = Some(row);
-                let text = table
-                    .read(cx)
-                    .delegate()
-                    .doc(row)
-                    .unwrap_or_default()
-                    .to_string();
-                // `set_value` emits no change event, so the colors are refreshed by hand.
-                this.doc_view
-                    .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
-                this.doc_paint.refresh(&text, cx);
-                cx.notify();
             },
         )
         .detach();
@@ -410,6 +482,536 @@ impl DataBrowser {
         self.page = 0;
         self.load(window, cx);
     }
+
+    /// Mirrors the Console's Readonly switch. Staged changes stay, but nothing can be added,
+    /// deleted or submitted until writes are allowed again.
+    pub fn set_readonly(&mut self, readonly: bool) {
+        self.readonly = readonly;
+    }
+
+    /// The row the table has selected, or the one its document panel shows. Both are set by a
+    /// click on the `#` column; the fallback keeps the action useful if the table rebuilt.
+    fn selected_row(&self, cx: &gpui_kit::App) -> Option<usize> {
+        self.table
+            .as_ref()
+            .and_then(|table| table.read(cx).selected_row())
+            .or(self.detail)
+    }
+
+    fn notice(
+        &mut self,
+        message: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.push_notification(
+            Notification::info(message)
+                .title("Data Browser")
+                .id1::<WriteNotice>(self.target.clone()),
+            cx,
+        );
+    }
+
+    fn readonly_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification(
+            Notification::warning("Turn off Readonly to change documents.")
+                .title("Read-only mode")
+                .id1::<WriteNotice>(self.target.clone()),
+            cx,
+        );
+    }
+
+    fn write_error(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification(
+            Notification::error(message)
+                .title("Could not submit changes")
+                .id1::<WriteFailure>(self.target.clone()),
+            cx,
+        );
+    }
+
+    /// Opens an editable JSON document in the side panel. It is staged in memory; Submit turns it
+    /// into one bulk `Create`, so nothing reaches the cluster before the confirmation.
+    fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            self.readonly_notice(window, cx);
+            return;
+        }
+        if self.draft.is_some() {
+            // The open draft is already the feedback; a toast here would cover the toolbar.
+            self.detail = None;
+            cx.notify();
+            return;
+        }
+        let draft = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .soft_wrap(true)
+                .line_number(false)
+        });
+        // Braces only: submitting an untouched draft creates an empty document, which is legal
+        // but rarely intended, while the user still sees where to type.
+        draft.update(cx, |state, cx| state.set_value("{\n  \n}", window, cx));
+        self.draft = Some(draft);
+        self.detail = None;
+        cx.notify();
+    }
+
+    /// Stages the selected row for deletion, or takes it back out. The `_index` comes from the
+    /// hit, so a row reached through an alias deletes from the concrete index it lives in.
+    fn delete_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            self.readonly_notice(window, cx);
+            return;
+        }
+        let Some(row) = self.selected_row(cx) else {
+            self.notice(
+                "Select a row first: click its number in the # column.",
+                window,
+                cx,
+            );
+            return;
+        };
+        let Some(doc) = self.hits.as_ref().and_then(|hits| hits.docs.get(row)) else {
+            return;
+        };
+        let Ok(hit) = serde_json::from_str::<serde_json::Value>(doc) else {
+            return;
+        };
+        let (Some(index), Some(id)) = (
+            hit.get("_index").and_then(|v| v.as_str()),
+            hit.get("_id").and_then(|v| v.as_str()),
+        ) else {
+            self.notice("This row has no _id, so it cannot be deleted.", window, cx);
+            return;
+        };
+        let key = (index.to_string(), id.to_string());
+        if !self.deleted.remove(&key) {
+            self.edits.remove(&key);
+            self.deleted.insert(key);
+        }
+        // The side panel and the staged count show the result; a toast here would slide over the
+        // toolbar and swallow the click on Submit that naturally follows.
+        cx.notify();
+    }
+
+    /// Opens the full value of a cell in a dialog wide enough to read and edit, with Copy and a
+    /// Stage action. Staging writes into `edits`; Submit later sends one whole-document replace.
+    fn open_cell(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // The row-number column selects the row instead of opening a cell.
+        if col == 0 {
+            return;
+        }
+        let Some(table) = self.table.clone() else {
+            return;
+        };
+        let table = table.read(cx);
+        if col >= table.delegate().columns_count(cx) {
+            return;
+        }
+        let field = table.delegate().column(col, cx).name.to_string();
+        let Some(doc) = self
+            .hits
+            .as_ref()
+            .and_then(|hits| hits.docs.get(row))
+            .cloned()
+        else {
+            return;
+        };
+        let Ok(hit) = serde_json::from_str::<serde_json::Value>(&doc) else {
+            return;
+        };
+        let (Some(index), Some(id)) = (
+            hit.get("_index").and_then(|v| v.as_str()),
+            hit.get("_id").and_then(|v| v.as_str()),
+        ) else {
+            self.notice(
+                "This row has no _id, so its cells cannot be edited.",
+                window,
+                cx,
+            );
+            return;
+        };
+        let key = (index.to_string(), id.to_string());
+        let metadata = matches!(field.as_str(), "_id" | "_index" | "_score");
+        let source = match self.edits.get(&key) {
+            Some(serde_json::Value::Object(source)) => source.clone(),
+            _ => hit
+                .get("_source")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let value = if metadata {
+            hit.get(&field).cloned()
+        } else {
+            source.get(&field).cloned()
+        };
+        let missing = !metadata && value.is_none();
+        let value = value.unwrap_or(serde_json::Value::Null);
+        let text_value = value.is_string();
+        let text = serde_json::to_string_pretty(&value).unwrap_or_default();
+        let editor = cx.new(|cx| {
+            // JSON keeps the type explicit: a string keeps its quotes, a number does not.
+            EditorState::new(window, cx)
+                .language("json")
+                .soft_wrap(true)
+        });
+        editor.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        let paint = Paint::new(&editor, true, cx);
+        paint.refresh(&text, cx);
+        self.cell = Some(CellEdit {
+            key,
+            field: field.clone(),
+            metadata,
+            text: text_value,
+            editor: editor.clone(),
+            _paint: paint,
+            source,
+        });
+
+        let readonly = self.readonly;
+        let locked = readonly || metadata;
+        let target = self.target.clone();
+        let hint = if metadata {
+            format!("\"{field}\" is hit metadata, so it can be copied but not edited.")
+        } else if readonly {
+            "Readonly is on. Turn it off to edit documents.".to_string()
+        } else if missing {
+            format!(
+                "\"{field}\" is missing from this document. Enter a JSON value to add it, then stage the change."
+            )
+        } else {
+            format!(
+                "Edit the JSON value; a text cell also accepts plain text. Submit later asks before writing to \"{target}\"."
+            )
+        };
+        let muted = cx.theme().muted_foreground;
+        let this = cx.entity().downgrade();
+        let stage_this = this.clone();
+        let stage_field = field.clone();
+        let copy_editor = editor.clone();
+        let close_this = this.clone();
+        let focus = editor.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (copy_editor, stage_this, stage_field, close_this) = (
+                copy_editor.clone(),
+                stage_this.clone(),
+                stage_field.clone(),
+                close_this.clone(),
+            );
+            dialog
+                .title(format!("Cell · {field}"))
+                .w(px(640.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(SharedString::from(hint.clone())),
+                        )
+                        .child(
+                            div().h(px(320.)).child(
+                                Editor::new(&editor)
+                                    .bordered(false)
+                                    .readonly(locked)
+                                    .h_full(),
+                            ),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("cell-copy")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Copy)
+                                .label("Copy")
+                                .on_click(move |_, _, cx| {
+                                    let text = copy_editor.read(cx).value().to_string();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text(
+                                        &text,
+                                    )))
+                                }),
+                        )
+                        .child(
+                            Button::new("cell-stage")
+                                .primary()
+                                .small()
+                                .label("Stage change")
+                                .tooltip("Add this cell edit to the staged changes")
+                                .disabled(locked)
+                                .on_click(move |_, window, cx| {
+                                    let staged = stage_this
+                                        .update(cx, |this, cx| {
+                                            this.stage_cell(&stage_field, window, cx)
+                                        })
+                                        .unwrap_or(false);
+                                    if staged {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("cell-close")
+                                .small()
+                                .label("Close")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                )
+                .on_close(move |_, _, cx| {
+                    let _ = close_this.update(cx, |this, cx| {
+                        this.cell = None;
+                        cx.notify();
+                    });
+                })
+        });
+        window.defer(cx, move |window, cx| {
+            // Typing replaces the value; nothing is written until Stage.
+            focus.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.select_all(window, cx);
+            })
+        });
+    }
+
+    /// Turns the dialog's text into a whole-document replace, staged until Submit. Returns whether
+    /// the value was staged; on a JSON error the dialog stays open so the text can be fixed.
+    fn stage_cell(&mut self, field: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(cell) = self.cell.as_ref() else {
+            return false;
+        };
+        if cell.field != field {
+            return false;
+        }
+        let text = cell.editor.read(cx).value().to_string();
+        let metadata = cell.metadata;
+        let text_value = cell.text;
+        let key = cell.key.clone();
+        let mut source = cell.source.clone();
+        if metadata {
+            self.notice("Hit metadata can be copied but not edited.", window, cx);
+            return false;
+        }
+        if self.readonly {
+            self.readonly_notice(window, cx);
+            return false;
+        }
+        let value = match serde_json::from_str::<serde_json::Value>(text.trim()) {
+            Ok(value) => value,
+            // Typing into a text cell should not require JSON quotes.
+            Err(_) if text_value => serde_json::Value::String(text),
+            Err(e) => {
+                window.push_notification(
+                    Notification::error(format!("The cell is not valid JSON: {e}"))
+                        .title("Could not stage the cell")
+                        .id1::<WriteFailure>(self.target.clone()),
+                    cx,
+                );
+                return false;
+            }
+        };
+        let field = cell.field.clone();
+        source.insert(field, value);
+        // An edit supersedes a staged deletion of the same document.
+        self.deleted.remove(&key);
+        self.edits.insert(key, serde_json::Value::Object(source));
+        self.cell = None;
+        cx.notify();
+        true
+    }
+
+    /// The draft as a document source. `None` when no draft is open; an error when the text is
+    /// not a JSON object, because a bulk `index` action needs an object.
+    fn draft_source(&self, cx: &gpui_kit::App) -> Result<Option<serde_json::Value>, String> {
+        let Some(draft) = &self.draft else {
+            return Ok(None);
+        };
+        let text = draft.read(cx).value().to_string();
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("The new document is not valid JSON: {e}"))?;
+        if !value.is_object() {
+            return Err("The new document must be a JSON object.".into());
+        }
+        Ok(Some(value))
+    }
+
+    /// The one bulk request the staged state adds up to. Deletions, then whole-document
+    /// replacements, in `_index`/`_id` order, then the new document, so the body is the same
+    /// every time it is built.
+    fn staged_changes(&self, cx: &gpui_kit::App) -> Result<Vec<Change>, String> {
+        let source = self.draft_source(cx)?;
+        let mut changes: Vec<Change> = self
+            .deleted
+            .iter()
+            .map(|(index, id)| Change::Delete {
+                index: index.clone(),
+                id: id.clone(),
+            })
+            .collect();
+        changes.extend(
+            self.edits
+                .iter()
+                .map(|((index, id), source)| Change::Replace {
+                    index: index.clone(),
+                    id: id.clone(),
+                    source: source.clone(),
+                }),
+        );
+        if let Some(source) = source {
+            changes.push(Change::Create {
+                index: self.target.clone(),
+                source,
+            });
+        }
+        Ok(changes)
+    }
+
+    /// Asks before anything is sent. The dialog carries the counts and target; only its confirm
+    /// button calls [`DataBrowser::send_bulk`].
+    fn confirm_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            self.readonly_notice(window, cx);
+            return;
+        }
+        let changes = match self.staged_changes(cx) {
+            Ok(changes) => changes,
+            Err(reason) => {
+                window.push_notification(
+                    Notification::error(reason)
+                        .title("The new document is not ready")
+                        .id1::<WriteFailure>(self.target.clone()),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        };
+        if changes.is_empty() {
+            self.notice("There are no staged changes.", window, cx);
+            return;
+        }
+        let creates = usize::from(self.draft.is_some());
+        let edits = self.edits.len();
+        let deletes = self.deleted.len();
+        let count = changes.len();
+        let target = self.target.clone();
+        let documents = |n: usize| if n == 1 { "document" } else { "documents" };
+        let description = match (creates, edits, deletes) {
+            (1, 0, 0) => format!("This adds one document to \"{target}\"."),
+            (0, 1, 0) => format!("This replaces one document in \"{target}\"."),
+            (0, 0, 1) => format!("This deletes one document from \"{target}\"."),
+            (c, e, d) => {
+                let mut parts = Vec::new();
+                if e > 0 {
+                    parts.push(format!("replaces {e} {}", documents(e)));
+                }
+                if c > 0 {
+                    parts.push(format!("adds {c} {}", documents(c)));
+                }
+                if d > 0 {
+                    parts.push(format!("deletes {d} {}", documents(d)));
+                }
+                format!("This {} in \"{target}\".", parts.join(", "))
+            }
+        };
+        let whole = if edits > 0 {
+            " A cell edit replaces the whole document."
+        } else {
+            ""
+        };
+        let description =
+            format!("{description}{whole} It cannot be undone, and bulk writes are not atomic.");
+        let change = if count == 1 { "change" } else { "changes" };
+        let this = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, changes) = (this.clone(), changes.clone());
+            alert
+                .title(format!("Submit {count} {change}?"))
+                .description(description.clone())
+                .ok_text("Submit")
+                .ok_variant(if deletes > 0 {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Primary
+                })
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| this.send_bulk(changes.clone(), window, cx));
+                    true
+                })
+        });
+    }
+
+    fn send_bulk(&mut self, changes: Vec<Change>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            self.readonly_notice(window, cx);
+            return;
+        }
+        if changes.is_empty() {
+            return;
+        }
+        // A double click on the dialog's OK must not send the same bulk twice.
+        if self.write.is_some() {
+            return;
+        }
+        let call = self.client.send(browse::bulk_request(&changes));
+        let base = self.client.base_url().to_string();
+        self.write = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = call.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.write = None;
+                match result {
+                    // The cluster took the request. An item error still means another item may
+                    // have been written, so the staged state is dropped and the page is re-read
+                    // instead of leaving the screen and the cluster to disagree.
+                    Ok(r) if (200..300).contains(&r.status) => {
+                        match browse::parse_bulk(&r.body) {
+                            Ok(n) => {
+                                let change = if n == 1 { "change" } else { "changes" };
+                                window.push_notification(
+                                    Notification::success(format!(
+                                        "{n} {change} applied to \"{}\".",
+                                        this.target
+                                    ))
+                                    .title("Changes submitted")
+                                    .id1::<WriteNotice>(this.target.clone()),
+                                    cx,
+                                )
+                            }
+                            Err(reason) => window.push_notification(
+                                Notification::warning(format!(
+                                    "Bulk reported an error; some changes may have been applied: {reason}"
+                                ))
+                                .title("Check the refreshed page")
+                                .id1::<WriteFailure>(this.target.clone()),
+                                cx,
+                            ),
+                        }
+                        this.deleted.clear();
+                        this.edits.clear();
+                        this.cell = None;
+                        this.draft = None;
+                        this.load(window, cx);
+                    }
+                    // The request itself was refused, so nothing is known to have been written;
+                    // keep the staged rows for a retry.
+                    Ok(r) => {
+                        let reason = browse::error_reason(&r.body)
+                            .unwrap_or_else(|| r.body.chars().take(300).collect());
+                        this.write_error(format!("{}: {reason}", r.status), window, cx);
+                    }
+                    Err(e) => this.write_error(transport_failure(&base, &e), window, cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
 }
 
 fn column_sort(order: Order) -> ColumnSort {
@@ -423,12 +1025,19 @@ impl Render for DataBrowser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
+        let staged = self.deleted.len() + self.edits.len() + usize::from(self.draft.is_some());
+        let can_write = !self.readonly;
         let toolbar = div()
             .flex()
             .items_center()
             .gap_1()
             .pb_1p5()
-            .child(div().flex_1().child(Editor::new(&self.filter).h(px(32.))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Editor::new(&self.filter).h(px(32.))),
+            )
             .child(
                 Button::new("browse-apply")
                     .ghost()
@@ -437,6 +1046,51 @@ impl Render for DataBrowser {
                     .tooltip("Apply the filter")
                     .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
             )
+            .child(
+                Button::new("browse-reload")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("Reload the page")
+                    .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
+            )
+            .child(div().w(px(1.)).h_4().bg(theme.border))
+            .child(
+                Button::new("browse-add")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Plus)
+                    .label("Add row")
+                    .tooltip("Write a new document")
+                    .disabled(!can_write)
+                    .on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx))),
+            )
+            .child(
+                Button::new("browse-delete")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Trash)
+                    .label("Delete row")
+                    .tooltip("Stage the selected row for deletion")
+                    .disabled(!can_write)
+                    .on_click(cx.listener(|this, _, window, cx| this.delete_row(window, cx))),
+            )
+            .child(
+                Button::new("browse-submit")
+                    .primary()
+                    .small()
+                    .icon(IconName::Upload)
+                    .label("Submit")
+                    .tooltip("Review and apply the staged changes")
+                    .disabled(!can_write || staged == 0 || self.write.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.confirm_submit(window, cx))),
+            )
+            .children((staged > 0).then(|| {
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(SharedString::from(format!("{staged} staged")))
+            }))
             .child({
                 let columns = self
                     .hits
@@ -466,40 +1120,80 @@ impl Render for DataBrowser {
                         };
                         hits_table::columns_menu(menu, &columns, &hidden, toggle, show_all)
                     })
-            })
-            .child(
-                Button::new("browse-reload")
-                    .ghost()
-                    .small()
-                    .icon(IconName::RefreshCw)
-                    .tooltip("Reload the page")
-                    .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
-            );
+            });
         let body = match (&self.state, &self.table) {
             // The toast reports the failure; the table area stays empty instead of repeating it.
             // The alert node carries the reason to assistive technology, invisibly.
-            (State::Failed(message), None) => div()
+            (State::Failed(message), None) if self.draft.is_none() => div()
                 .id("browse-failed")
                 .role(Role::Alert)
                 .aria_label(message.clone())
                 .into_any_element(),
-            (State::Ready { rows: 0, .. }, _) => div()
+            (State::Loading, None) if self.draft.is_none() => div()
                 .p_2()
                 .text_color(muted)
-                .child("No matching documents.")
+                .child("Loading…")
                 .into_any_element(),
-            (_, Some(table)) => {
-                let doc = self
-                    .detail
-                    .and_then(|ix| table.read(cx).delegate().doc(ix))
-                    .map(|d| SharedString::from(d.to_string()));
+            (state, table) => {
+                let panel = if self.draft.is_some() {
+                    Some(Panel::New)
+                } else {
+                    self.detail
+                        .and_then(|ix| table.as_ref()?.read(cx).delegate().doc(ix))
+                        .map(|d| Panel::Document(SharedString::from(d.to_string())))
+                };
+                let empty = matches!(state, State::Ready { rows: 0, .. });
+                let area = if empty {
+                    div()
+                        .p_2()
+                        .text_color(muted)
+                        .child("No matching documents.")
+                        .into_any_element()
+                } else {
+                    match table {
+                        Some(table) => hits_table::view(table).into_any_element(),
+                        None => div().into_any_element(),
+                    }
+                };
                 let border = theme.border;
                 div()
                     .size_full()
                     .flex()
-                    .child(div().flex_1().min_w_0().child(hits_table::view(table)))
-                    .children(doc.map(|doc| {
-                        let copied = doc.clone();
+                    .child(div().flex_1().min_w_0().child(area))
+                    .children(panel.map(|panel| {
+                        let (title, editor, editable, copied, staged_delete) = match &panel {
+                            Panel::New => (
+                                SharedString::from("New document"),
+                                self.draft.clone().expect("the new panel has a draft"),
+                                true,
+                                self.draft
+                                    .as_ref()
+                                    .map(|d| d.read(cx).value().to_string())
+                                    .unwrap_or_default(),
+                                false,
+                            ),
+                            Panel::Document(doc) => {
+                                let staged = serde_json::from_str::<serde_json::Value>(doc)
+                                    .ok()
+                                    .is_some_and(|hit| {
+                                        let index = hit.get("_index").and_then(|v| v.as_str());
+                                        let id = hit.get("_id").and_then(|v| v.as_str());
+                                        match (index, id) {
+                                            (Some(index), Some(id)) => self
+                                                .deleted
+                                                .contains(&(index.to_string(), id.to_string())),
+                                            _ => false,
+                                        }
+                                    });
+                                (
+                                    SharedString::from("Document"),
+                                    self.doc_view.clone(),
+                                    false,
+                                    doc.to_string(),
+                                    staged,
+                                )
+                            }
+                        };
                         div()
                             .w(px(380.))
                             .flex_none()
@@ -513,13 +1207,13 @@ impl Render for DataBrowser {
                                     .items_center()
                                     .gap_1()
                                     .px_2()
-                                    .child(
+                                    .child(div().flex_1().text_xs().text_color(muted).child(title))
+                                    .children(staged_delete.then(|| {
                                         div()
-                                            .flex_1()
                                             .text_xs()
-                                            .text_color(muted)
-                                            .child("Document"),
-                                    )
+                                            .text_color(theme.danger)
+                                            .child("Staged for deletion")
+                                    }))
                                     .child(
                                         Button::new("detail-copy")
                                             .ghost()
@@ -528,7 +1222,7 @@ impl Render for DataBrowser {
                                             .tooltip("Copy the document")
                                             .on_click(move |_, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copied.to_string(),
+                                                    copied.clone(),
                                                 ))
                                             }),
                                     )
@@ -540,27 +1234,30 @@ impl Render for DataBrowser {
                                             .tooltip("Close")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.detail = None;
+                                                this.draft = None;
                                                 cx.notify();
                                             })),
                                     ),
                             )
+                            .children(editable.then(|| {
+                                div().px_2().pb_1().text_xs().text_color(muted).child(
+                                    SharedString::from(format!(
+                                        "Edit the JSON, then press Submit to add it to \"{}\".",
+                                        self.target
+                                    )),
+                                )
+                            }))
                             .child(
                                 div().flex_1().min_h_0().child(
-                                    Editor::new(&self.doc_view)
+                                    Editor::new(&editor)
                                         .bordered(false)
-                                        .readonly(true)
+                                        .readonly(!editable || self.readonly)
                                         .h_full(),
                                 ),
                             )
                     }))
                     .into_any_element()
             }
-            (State::Loading, None) => div()
-                .p_2()
-                .text_color(muted)
-                .child("Loading…")
-                .into_any_element(),
-            _ => div().into_any_element(),
         };
         let paging = self.paging();
         let has_prev = self.page > 0;
@@ -652,7 +1349,7 @@ mod tests {
     use super::*;
     use gpui_kit::ElementId;
     use gpui_kit::TestAppContext;
-    use gpui_kit::component::table::TableDelegate as _;
+    use gpui_kit::test::TestQueryExt as _;
     use gpui_kit::test::TestWindowExt as _;
     use httpmock::prelude::*;
 
@@ -696,7 +1393,7 @@ mod tests {
         let (window, browser) = cx
             .update(|cx| {
                 gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, window, cx))
+                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
                 })
             })
             .unwrap();
@@ -815,7 +1512,7 @@ mod tests {
         let (_, browser) = cx
             .update(|cx| {
                 gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, window, cx))
+                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
                 })
             })
             .unwrap();
@@ -840,7 +1537,7 @@ mod tests {
         let (_, browser) = cx
             .update(|cx| {
                 gpui_kit::open_window(Default::default(), cx, |window, cx| {
-                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, window, cx))
+                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
                 })
             })
             .unwrap();
@@ -862,5 +1559,315 @@ mod tests {
             }
             _ => panic!("expected a failure"),
         });
+    }
+
+    /// A staged add and delete do not reach the cluster until the confirmation's OK. Cancel
+    /// leaves both the page and the staged rows exactly as they were.
+    #[gpui_kit::test]
+    fn a_bulk_write_asks_first_and_sends_one_ndjson_request(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/logs/_settings");
+            then.status(200).body("{}");
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/logs/_search");
+            then.status(200).body(HITS);
+        });
+        let bulk = server.mock(|when, then| {
+            when.method(POST)
+                .path("/_bulk")
+                .query_param("refresh", "true")
+                .header("content-type", "application/x-ndjson")
+                .body_includes(r#"{"index":{"_index":"logs"}}"#)
+                .body_includes(r#"{"delete":{"_index":"logs","_id":"1"}}"#);
+            then.status(200).body(
+                r#"{"errors":false,"items":[{"delete":{"status":200}},{"index":{"status":201}}]}"#,
+            );
+        });
+        let client = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        let (window, browser) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
+                })
+            })
+            .unwrap();
+        settle(cx);
+
+        // Delete row 1 and stage a new document. Both live only in this browser.
+        cx.update_window(window, |_, window, cx| {
+            browser.update(cx, |browser, cx| {
+                let table = browser.table.clone().expect("the page loaded");
+                table.update(cx, |table, cx| table.set_selected_row(0, cx));
+                browser.delete_row(window, cx);
+            });
+            window.render_frame(cx);
+            window.click("browse-add", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            let draft = browser
+                .read(cx)
+                .draft
+                .clone()
+                .expect("Add row opened the draft panel");
+            draft.update(cx, |state, cx| {
+                state.set_value(r#"{"msg":"new"}"#, window, cx)
+            });
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let browser = browser.read(cx);
+            assert_eq!(browser.deleted.len(), 1, "the row is staged");
+            assert!(browser.draft.is_some(), "the new document is staged");
+            let draft = browser.draft.as_ref().unwrap();
+            assert_eq!(
+                draft.read(cx).value().to_string(),
+                r#"{"msg":"new"}"#,
+                "the draft text is what the test typed"
+            );
+        });
+
+        // Submit asks first and Cancel sends nothing.
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            let submit = window.try_find("browse-submit").expect("submit");
+            assert_ne!(submit.disabled(), Some(true), "Submit is enabled");
+            window.click("browse-submit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("dialog").is_some(),
+                "the confirmation dialog opened"
+            );
+            assert!(
+                window.try_find_by_label("Submit 2 changes?").is_some(),
+                "the dialog names what will be sent"
+            );
+            window.within("dialog").click("cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(bulk.calls(), 0, "Cancel sends nothing");
+
+        // Confirming sends exactly one bulk request, then clears the staged state.
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.click("browse-submit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("dialog").is_some(),
+                "the confirmation dialog opened again"
+            );
+            window.within("dialog").click("ok", cx);
+        })
+        .unwrap();
+        settle(cx);
+        assert_eq!(bulk.calls(), 1);
+        cx.update(|cx| {
+            let browser = browser.read(cx);
+            assert!(browser.deleted.is_empty());
+            assert!(browser.draft.is_none());
+        });
+    }
+
+    /// Double-clicking a cell opens its uncut value. Copy takes the value itself, and Stage turns
+    /// an edited value into one whole-document replace after the usual Submit confirmation.
+    #[gpui_kit::test]
+    fn a_double_click_previews_copies_and_stages_a_cell(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/logs/_settings");
+            then.status(200).body("{}");
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/logs/_search");
+            then.status(200).body(HITS);
+        });
+        let bulk = server.mock(|when, then| {
+            when.method(POST)
+                .path("/_bulk")
+                .body_includes(r#"{"index":{"_index":"logs","_id":"1"}}"#)
+                .body_includes(r#"{"msg":"changed"}"#);
+            then.status(200)
+                .body(r#"{"errors":false,"items":[{"index":{"status":200}}]}"#);
+        });
+        let client = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        let (window, browser) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
+                })
+            })
+            .unwrap();
+        settle(cx);
+
+        // Row 0, the `msg` field: _id, _index, _score come first.
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.double_click(ElementId::from(("table-cell", 4u64)), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let browser = browser.read(cx);
+            let cell = browser.cell.as_ref().expect("the cell dialog state");
+            assert_eq!(cell.field, "msg");
+            assert_eq!(cell.editor.read(cx).value().as_ref(), "\"a\"");
+        });
+
+        // Copy is the value, not its JSON quoting.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Cell · msg").is_some(),
+                "the dialog names the cell"
+            );
+            window.within("dialog").click("cell-copy", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some("a"));
+        });
+
+        // Edit the JSON value and stage it. Nothing reaches the cluster yet.
+        cx.update_window(window, |_, window, cx| {
+            browser.update(cx, |browser, cx| {
+                let editor = browser.cell.as_ref().unwrap().editor.clone();
+                // Plain text is enough for a text cell; JSON quotes are not required.
+                editor.update(cx, |state, cx| state.set_value("changed", window, cx));
+            });
+            window.render_frame(cx);
+            window.within("dialog").click("cell-stage", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(bulk.calls(), 0, "staging sends nothing");
+        cx.update(|cx| {
+            let browser = browser.read(cx);
+            assert!(browser.cell.is_none(), "the dialog state is cleared");
+            let source = browser
+                .edits
+                .get(&("logs".into(), "1".into()))
+                .expect("the document is staged");
+            assert_eq!(source["msg"], "changed");
+        });
+
+        // Submit asks first, then sends one replace for the whole document.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("browse-submit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Submit 1 change?").is_some(),
+                "the confirmation names the edit"
+            );
+            window.within("dialog").click("ok", cx);
+        })
+        .unwrap();
+        settle(cx);
+        assert_eq!(bulk.calls(), 1);
+        cx.update(|cx| {
+            assert!(browser.read(cx).edits.is_empty());
+        });
+    }
+
+    /// Readonly disables the write controls and refuses a submit even when rows were staged
+    /// before the mode changed.
+    #[gpui_kit::test]
+    fn read_only_disables_and_refuses_the_write_controls(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/logs/_settings");
+            then.status(200).body("{}");
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/logs/_search");
+            then.status(200).body(HITS);
+        });
+        let bulk = server.mock(|when, then| {
+            when.method(POST).path("/_bulk");
+            then.status(200)
+                .body(r#"{"errors":false,"items":[{"delete":{"status":200}}]}"#);
+        });
+        let client = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        let (window, browser) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, true, window, cx))
+                })
+            })
+            .unwrap();
+        settle(cx);
+        // A cell can still be read and copied, but not staged.
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.double_click(ElementId::from(("table-cell", 4u64)), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .within("dialog")
+                    .try_find("cell-stage")
+                    .expect("the stage button")
+                    .disabled(),
+                Some(true)
+            );
+            window.within("dialog").click("cell-close", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            for id in ["browse-add", "browse-delete", "browse-submit"] {
+                assert_eq!(
+                    window.try_find(id).expect(id).disabled(),
+                    Some(true),
+                    "{id}"
+                );
+            }
+        })
+        .unwrap();
+
+        // A mode change racing the dialog is checked again at the request site.
+        cx.update_window(window, |_, window, cx| {
+            browser.update(cx, |browser, cx| {
+                browser.deleted.insert(("logs".into(), "1".into()));
+                browser.confirm_submit(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("dialog").is_none(), "nothing to confirm");
+        })
+        .unwrap();
+        assert_eq!(bulk.calls(), 0);
     }
 }

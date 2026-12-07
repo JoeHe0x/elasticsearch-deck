@@ -2116,7 +2116,8 @@ impl Console {
                     if this.generation != generation {
                         return;
                     }
-                    let browser = cx.new(|cx| DataBrowser::new(target, http, meta, window, cx));
+                    let browser = cx
+                        .new(|cx| DataBrowser::new(target, http, meta, this.readonly, window, cx));
                     this.browsers.insert(key.clone(), browser);
                     this.activate_browser(key, cx);
                 });
@@ -2326,6 +2327,14 @@ impl Console {
             list.delegate_mut().set_writes_allowed(allowed);
             cx.notify();
         });
+        // Every open Data Browser offers or hides its write controls with the mode too.
+        let readonly = self.readonly;
+        for browser in self.browsers.values() {
+            browser.update(cx, |browser, cx| {
+                browser.set_readonly(readonly);
+                cx.notify();
+            });
+        }
         // The menu item carries a check mark for the mode, so it has to be rebuilt with it.
         self.refresh_menus(cx);
         cx.notify();
@@ -6297,7 +6306,7 @@ mod tests {
                     );
                     cx.notify();
                 });
-                cx.new(|cx| DataBrowser::new("logs".into(), http.clone(), None, window, cx))
+                cx.new(|cx| DataBrowser::new("logs".into(), http.clone(), None, false, window, cx))
             })
             .unwrap();
         // As after opening an index: a browser tab in front of the editor.
@@ -6376,7 +6385,7 @@ mod tests {
                         identity: Default::default(),
                     });
                 });
-                cx.new(|cx| DataBrowser::new("logs".into(), http.clone(), None, window, cx))
+                cx.new(|cx| DataBrowser::new("logs".into(), http.clone(), None, false, window, cx))
             })
             .unwrap();
         cx.update(|cx| {

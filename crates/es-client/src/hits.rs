@@ -94,6 +94,25 @@ pub fn parse_hits(body: &str) -> Option<Hits> {
     })
 }
 
+/// The full value of `column` in one hit, from the hit's pretty-printed JSON. The metadata
+/// columns `_id`, `_index` and `_score` come from the hit itself; every other column is a
+/// top-level field of `_source`. `None` when the hit or the field is absent.
+pub fn cell_value(hit: &str, column: &str) -> Option<Value> {
+    let hit: Value = serde_json::from_str(hit).ok()?;
+    match column {
+        "_id" | "_index" | "_score" => hit.get(column).cloned(),
+        field => hit.get("_source")?.get(field).cloned(),
+    }
+}
+
+/// The text a cell copies: a string as itself, everything else as JSON.
+pub fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
 fn kind(v: Option<&Value>) -> CellKind {
     match v {
         None => CellKind::Missing,
@@ -194,5 +213,24 @@ mod tests {
         let long = "é".repeat(MAX_CELL + 5);
         let shown = cell(Some(&Value::String(long)));
         assert_eq!(shown.chars().count(), MAX_CELL + 1);
+    }
+
+    #[test]
+    fn a_cell_value_is_uncut_and_comes_from_the_right_place() {
+        let hit = r#"{"_index":"logs","_id":"1","_score":1.5,
+            "_source":{"msg":"a very long message","tags":[1,2,3,4]}}"#;
+        assert_eq!(cell_value(hit, "_id"), Some(Value::String("1".into())));
+        assert_eq!(
+            cell_value(hit, "_index"),
+            Some(Value::String("logs".into()))
+        );
+        assert_eq!(cell_value(hit, "_score"), Some(Value::from(1.5)));
+        assert_eq!(
+            cell_value(hit, "tags"),
+            Some(Value::Array(vec![1.into(), 2.into(), 3.into(), 4.into()]))
+        );
+        assert_eq!(cell_value(hit, "missing"), None);
+        assert_eq!(value_text(&Value::String("a b".into())), "a b");
+        assert_eq!(value_text(&Value::Array(vec![1.into(), 2.into()])), "[1,2]");
     }
 }

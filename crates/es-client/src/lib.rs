@@ -17,7 +17,7 @@ pub mod saved;
 mod store;
 pub use connection::{AuthKind, Connection, Identity, Keychain, Secrets};
 
-pub use hits::{CellKind, Hits, parse_hits};
+pub use hits::{CellKind, Hits, cell_value, parse_hits, value_text};
 pub use json_tree::{Node, json_tree};
 pub use meta::ClusterMeta;
 

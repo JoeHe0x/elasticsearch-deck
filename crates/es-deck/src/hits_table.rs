@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use es_client::{CellKind, Hits};
+use es_client::{CellKind, Hits, cell_value, value_text};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -64,6 +64,9 @@ pub fn columns_menu(
 /// Called with a column's name and the sort a header click asked for.
 pub type OnSort = Rc<dyn Fn(&str, ColumnSort, &mut Window, &mut App)>;
 
+/// Called with a row and table column when the user asks to open a cell.
+pub type OnOpenCell = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
+
 pub struct HitsTable {
     names: Vec<String>,
     /// The row-number column, then one column per name.
@@ -74,6 +77,10 @@ pub struct HitsTable {
     /// The mapping type of each column, where the mapping knows it.
     types: Vec<Option<SharedString>>,
     on_sort: Option<OnSort>,
+    on_open_cell: Option<OnOpenCell>,
+    /// The field cell last right-clicked, so its menu can offer cell actions. Set by the cell's
+    /// own mouse handler; the table's built-in cell menu hook only reports rows.
+    right_cell: Option<(usize, usize)>,
 }
 
 /// Width of the row-number column: enough for four digits and their padding.
@@ -122,6 +129,8 @@ impl HitsTable {
             names,
             docs,
             on_sort: None,
+            on_open_cell: None,
+            right_cell: None,
         }
     }
 
@@ -138,6 +147,21 @@ impl HitsTable {
     /// The whole hit of a row as pretty JSON.
     pub fn doc(&self, row_ix: usize) -> Option<&str> {
         self.docs.get(row_ix).map(String::as_str)
+    }
+
+    /// Makes a cell's menu offer its preview and copy actions. Without this the menu only has
+    /// the row actions the delegate adds itself.
+    pub fn open_cell(mut self, on_open: OnOpenCell) -> Self {
+        self.on_open_cell = Some(on_open);
+        self
+    }
+
+    /// The full value of a cell, for a preview or a copy that is not cut like the drawn text.
+    /// The row-number column is not a field, so it has no value.
+    pub fn cell(&self, row_ix: usize, col_ix: usize) -> Option<(String, serde_json::Value)> {
+        let field = self.names.get(col_ix.checked_sub(1)?)?.clone();
+        let value = cell_value(self.docs.get(row_ix)?, &field)?;
+        Some((field, value))
     }
 
     /// Makes the columns `sortable` accepts clickable and marks `current` (a column and its
@@ -223,10 +247,27 @@ impl TableDelegate for HitsTable {
     fn context_menu(
         &mut self,
         row_ix: usize,
-        menu: PopupMenu,
+        mut menu: PopupMenu,
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
+        if let Some((right_row, col_ix)) = self.right_cell.filter(|(row, _)| *row == row_ix)
+            && let Some((field, value)) = self.cell(right_row, col_ix)
+        {
+            let shown = value_text(&value);
+            let (copy_row, copy_col) = (right_row, col_ix);
+            menu = menu
+                .item(PopupMenuItem::new("Copy cell").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(shown.clone()))
+                }))
+                .separator();
+            if let Some(open) = self.on_open_cell.clone() {
+                menu = menu.item(
+                    PopupMenuItem::new(format!("Preview or edit \"{field}\""))
+                        .on_click(move |_, window, cx| open(copy_row, copy_col, window, cx)),
+                );
+            }
+        }
         let Some(doc) = self.docs.get(row_ix).cloned() else {
             return menu;
         };
@@ -302,6 +343,7 @@ impl TableDelegate for HitsTable {
                     MouseButton::Right,
                     cx.listener(move |table, _: &MouseDownEvent, _window, cx| {
                         cx.stop_propagation();
+                        table.delegate_mut().right_cell = None;
                         table.set_right_clicked_row(Some(row_ix), cx);
                     }),
                 )
@@ -366,6 +408,7 @@ impl TableDelegate for HitsTable {
             MouseButton::Right,
             cx.listener(move |table, _: &MouseDownEvent, _window, cx| {
                 cx.stop_propagation();
+                table.delegate_mut().right_cell = Some((row_ix, col_ix));
                 table.set_right_clicked_row(Some(row_ix), cx);
             }),
         )
