@@ -96,7 +96,14 @@ const WIDEST_WINDOW: Duration = Duration::from_secs(WINDOWS[WINDOWS.len() - 1].0
 const SAMPLE_MARGIN: Duration = Duration::from_secs(30);
 
 /// The default chart window.
-const DEFAULT_WINDOW: Duration = Duration::from_secs(300);
+const DEFAULT_WINDOW: Duration = Duration::from_secs(3_600);
+
+/// The most points a live chart draws. A longer window aggregates more samples into each point
+/// instead of drawing every sample: an hour is roughly one point per two minutes, while a
+/// five-minute window is roughly one point per ten seconds. A short history keeps its samples
+/// until it reaches this budget, so a freshly opened page does not hide its first points in one
+/// bucket.
+const MAX_LIVE_CHART_POINTS: usize = 30;
 
 /// Below this window width the tables drop their secondary columns: the node table loses roles,
 /// and the index table loses both shard counts. The remaining columns still fit, so neither table
@@ -134,6 +141,20 @@ struct ChartSeries {
     search: Vec<ChartPoint>,
     indexing_latency: Vec<ChartPoint>,
     search_latency: Vec<ChartPoint>,
+}
+
+impl ChartSeries {
+    fn aggregate(&mut self) {
+        aggregate_live(&mut [
+            (&mut self.cpu, Bucket::Max),
+            (&mut self.heap, Bucket::Max),
+            (&mut self.disk, Bucket::Max),
+            (&mut self.indexing, Bucket::Mean),
+            (&mut self.search, Bucket::Mean),
+            (&mut self.indexing_latency, Bucket::Mean),
+            (&mut self.search_latency, Bucket::Mean),
+        ]);
+    }
 }
 
 /// How a chart's values are written in its latest-value label, tooltip and axis.
@@ -5446,6 +5467,14 @@ enum Bucket {
     Mean,
 }
 
+/// Applies the live chart budget to a set of series. The budget is shared, so every chart in a
+/// card keeps the same time granularity.
+fn aggregate_live(fields: &mut [(&mut Vec<ChartPoint>, Bucket)]) {
+    for (points, bucket) in fields {
+        **points = downsample(std::mem::take(*points), MAX_LIVE_CHART_POINTS, *bucket);
+    }
+}
+
 /// Reduces a series to at most `max` points. The first and last samples are always inside the
 /// result, so the chart still covers the selected range.
 fn downsample(points: Vec<ChartPoint>, max: usize, bucket: Bucket) -> Vec<ChartPoint> {
@@ -5628,6 +5657,7 @@ fn chart_series(samples: &VecDeque<ClusterSample>, window: Duration) -> ChartSer
         }
         previous = Some(sample);
     }
+    series.aggregate();
     series
 }
 
@@ -5645,6 +5675,23 @@ struct NodeSeries {
     search_latency: Vec<ChartPoint>,
     io_read_ops: Vec<ChartPoint>,
     io_write_ops: Vec<ChartPoint>,
+}
+
+impl NodeSeries {
+    fn aggregate(&mut self) {
+        aggregate_live(&mut [
+            (&mut self.cpu, Bucket::Max),
+            (&mut self.heap, Bucket::Max),
+            (&mut self.disk, Bucket::Max),
+            (&mut self.gc, Bucket::Max),
+            (&mut self.indexing, Bucket::Mean),
+            (&mut self.search, Bucket::Mean),
+            (&mut self.indexing_latency, Bucket::Mean),
+            (&mut self.search_latency, Bucket::Mean),
+            (&mut self.io_read_ops, Bucket::Mean),
+            (&mut self.io_write_ops, Bucket::Mean),
+        ]);
+    }
 }
 
 /// Builds one node's series. The window is measured back from the newest sample, matching the
@@ -5706,6 +5753,7 @@ fn node_series(samples: &VecDeque<ClusterSample>, id: &str, window: Duration) ->
         }
         previous = Some(sample);
     }
+    series.aggregate();
     series
 }
 
@@ -5716,6 +5764,17 @@ struct IndexSeries {
     search: Vec<ChartPoint>,
     indexing_latency: Vec<ChartPoint>,
     search_latency: Vec<ChartPoint>,
+}
+
+impl IndexSeries {
+    fn aggregate(&mut self) {
+        aggregate_live(&mut [
+            (&mut self.indexing, Bucket::Mean),
+            (&mut self.search, Bucket::Mean),
+            (&mut self.indexing_latency, Bucket::Mean),
+            (&mut self.search_latency, Bucket::Mean),
+        ]);
+    }
 }
 
 fn index_series(points: Option<&VecDeque<IndexPoint>>, window: Duration) -> IndexSeries {
@@ -5745,6 +5804,7 @@ fn index_series(points: Option<&VecDeque<IndexPoint>>, window: Duration) -> Inde
             }
         }
     }
+    series.aggregate();
     series
 }
 
@@ -5842,7 +5902,7 @@ fn window_label(window: Duration) -> &'static str {
         .iter()
         .find(|(seconds, _)| Duration::from_secs(*seconds) == window)
         .map(|(_, label)| *label)
-        .unwrap_or("Last 5 minutes")
+        .unwrap_or("Last 1 hour")
 }
 
 /// What a screen reader hears for a chart. It names the metric, its aggregation, the visible span
@@ -5861,7 +5921,7 @@ fn window_short(window: Duration) -> &'static str {
         900 => "15m",
         1_800 => "30m",
         3_600 => "1h",
-        _ => "5m",
+        _ => "1h",
     }
 }
 
@@ -5872,7 +5932,7 @@ fn window_span(window: Duration) -> &'static str {
         900 => "last 15 minutes",
         1_800 => "last 30 minutes",
         3_600 => "last hour",
-        _ => "last 5 minutes",
+        _ => "last hour",
     }
 }
 
@@ -7133,6 +7193,62 @@ mod tests {
         );
     }
 
+    /// A full hour of five-second samples is grouped into minute-scale buckets, while a short
+    /// window keeps every sample because it has not reached the point budget yet.
+    #[test]
+    fn live_charts_aggregate_as_the_window_grows() {
+        let start = SystemTime::now();
+        let mut samples = VecDeque::new();
+        for step in 0..=720 {
+            let at = start + Duration::from_secs(step * 5);
+            samples.push_back(cluster_sample(
+                at,
+                vec![node("a", 10.0, 20.0, 50, 100, step * 10, step * 10)],
+            ));
+        }
+
+        let hour = chart_series(&samples, Duration::from_secs(3_600));
+        assert_eq!(hour.cpu.len(), MAX_LIVE_CHART_POINTS);
+        assert_eq!(hour.indexing.len(), MAX_LIVE_CHART_POINTS);
+        assert_eq!(
+            node_series(&samples, "a", Duration::from_secs(3_600))
+                .cpu
+                .len(),
+            MAX_LIVE_CHART_POINTS
+        );
+
+        let five = chart_series(&samples, Duration::from_secs(300));
+        assert_eq!(
+            five.cpu.len(),
+            MAX_LIVE_CHART_POINTS,
+            "a five-minute window fits the same budget"
+        );
+
+        let minute = chart_series(&samples, Duration::from_secs(60));
+        assert_eq!(
+            minute.cpu.len(),
+            13,
+            "a short window keeps every five-second sample"
+        );
+
+        let mut points = VecDeque::new();
+        for step in 0..=720 {
+            points.push_back(IndexPoint {
+                at: start + Duration::from_secs(step * 5),
+                indexing_per_sec: Some(step as f64),
+                search_per_sec: None,
+                indexing_latency_ms: None,
+                search_latency_ms: None,
+            });
+        }
+        assert_eq!(
+            index_series(Some(&points), Duration::from_secs(3_600))
+                .indexing
+                .len(),
+            MAX_LIVE_CHART_POINTS
+        );
+    }
+
     /// The overview's trends card draws the moment a rate pair exists, and before that it collapses
     /// to one line instead of two empty plots.
     #[gpui_kit::test]
@@ -7263,11 +7379,11 @@ mod tests {
             assert!(heap.bounds().origin.x > cpu.bounds().origin.x);
             assert_eq!(
                 chart_label(ChartKind::Cpu, DEFAULT_WINDOW, "80%"),
-                "CPU (max node), last 5 minutes, latest 80%"
+                "CPU (max node), last hour, latest 80%"
             );
             assert_eq!(
                 chart_label(ChartKind::Indexing, DEFAULT_WINDOW, "10/s"),
-                "Indexing (sum), last 5 minutes, latest 10/s"
+                "Indexing (sum), last hour, latest 10/s"
             );
             assert!(
                 window.try_find("monitoring-chart-cpu-empty").is_none(),
@@ -7355,7 +7471,7 @@ mod tests {
             window.render_frame(cx);
             assert!(
                 window
-                    .try_find_by_label("Chart window: Last 5 minutes")
+                    .try_find_by_label("Chart window: Last 1 hour")
                     .is_some()
             );
 
