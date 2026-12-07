@@ -761,6 +761,10 @@ fn target_rows(
     // Which alias really joins indices. A one-index alias is just a chip on that index.
     let mut shared: HashMap<&str, Vec<&str>> = HashMap::new();
     for (index, index_aliases) in bound {
+        // Closed indices are folded out of the list, so they do not join a visible run.
+        if closed.contains(index.as_str()) {
+            continue;
+        }
         for alias in index_aliases {
             if aliases.binary_search(alias).is_ok() {
                 shared
@@ -845,7 +849,7 @@ fn target_rows(
             (key, row)
         })
         .collect();
-    rows.sort_by(|a, b| (&a.0, &a.1.label).cmp(&(&b.0, &b.1.label)));
+    rows.sort_by(|a, b| (a.1.closed, &a.0, &a.1.label).cmp(&(b.1.closed, &b.0, &b.1.label)));
     let rows: Vec<Row> = rows.into_iter().map(|(_, row)| row).collect();
 
     let alias_rows = aliases
@@ -5234,7 +5238,7 @@ mod tests {
     /// members keep their own size and closed state, and the alias chip is not repeated.
     #[test]
     fn an_alias_over_several_indices_tags_their_rows_as_one_run() {
-        let names = ["logs", "logs-1", "logs-2", "orders"]
+        let names = ["logs", "logs-1", "logs-2", "orders", "archived"]
             .map(String::from)
             .to_vec();
         let aliases = vec!["logs".to_string()];
@@ -5242,11 +5246,11 @@ mod tests {
             ("logs-1".to_string(), vec!["logs".to_string()]),
             ("logs-2".to_string(), vec!["logs".to_string()]),
         ]);
-        let closed = vec!["logs-2".to_string()];
+        let closed = vec!["archived".to_string()];
         let sizes = HashMap::from([("logs-1".to_string(), 100), ("logs-2".to_string(), 200)]);
         let (indices, alias_rows) = target_rows(names, &aliases, &bound, &closed, &sizes);
         let labels: Vec<&str> = indices.iter().map(|row| row.label.as_str()).collect();
-        assert_eq!(labels, ["logs-1", "logs-2", "orders"]);
+        assert_eq!(labels, ["logs-1", "logs-2", "orders", "archived"]);
 
         let first = indices[0].group.as_ref().expect("logs-1 joins the run");
         assert_eq!(first.alias, "logs");
@@ -5259,10 +5263,10 @@ mod tests {
 
         let last = indices[1].group.as_ref().expect("logs-2 joins the run");
         assert_eq!(last.alias, "logs");
-        assert!(indices[1].closed);
         assert_eq!(indices[1].size, Some(200));
 
         assert!(indices[2].group.is_none());
+        assert!(indices[3].closed);
         assert_eq!(alias_rows.len(), 1);
         assert_eq!(alias_rows[0].label, "logs");
     }
@@ -5280,6 +5284,25 @@ mod tests {
         assert_eq!(indices[0].label, "logs-1");
         assert!(indices[0].group.is_none());
         assert_eq!(indices[0].aliases, ["logs"]);
+    }
+
+    /// A closed index stays out of a run with open indices; it keeps its alias as a chip instead,
+    /// so the alias label is not drawn twice around the fold.
+    #[test]
+    fn a_closed_index_does_not_join_an_open_alias_run() {
+        let names = ["logs", "logs-1", "logs-2"].map(String::from).to_vec();
+        let aliases = vec!["logs".to_string()];
+        let bound = HashMap::from([
+            ("logs-1".to_string(), vec!["logs".to_string()]),
+            ("logs-2".to_string(), vec!["logs".to_string()]),
+        ]);
+        let closed = vec!["logs-2".to_string()];
+        let (indices, _) = target_rows(names, &aliases, &bound, &closed, &HashMap::new());
+        assert_eq!(indices.len(), 2);
+        assert!(indices.iter().all(|row| row.group.is_none()));
+        assert_eq!(indices[0].aliases, ["logs"]);
+        assert_eq!(indices[1].aliases, ["logs"]);
+        assert!(indices[1].closed);
     }
 
     /// A run stays contiguous at its first index's place in the alphabetical list.
