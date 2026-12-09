@@ -808,7 +808,14 @@ impl Targets {
     }
 
     fn refilter(&mut self) {
-        self.shown = self.all.clone().map(|rows| matching(rows, &self.query));
+        self.shown = self.all.clone().map(|rows| {
+            let mut rows = matching(rows, &self.query);
+            // Closed rows go after the open ones (stable, so each part keeps its order). The
+            // `CLOSED` header is emitted once, in front of the first closed row; without this
+            // a closed index between open ones would repeat it.
+            rows.sort_by_key(|row| row.closed);
+            rows
+        });
         self.relayout();
     }
 
@@ -838,9 +845,11 @@ impl Targets {
             if !self.is_open(slot) {
                 continue;
             }
+            let mut closed_header = false;
             for row in 0..rows {
                 if self.shown[slot][row].closed {
-                    if self.lines.last() != Some(&Line::Closed(slot)) {
+                    if !closed_header {
+                        closed_header = true;
                         self.lines.push(Line::Closed(slot));
                     }
                     if !self.is_closed_open() {
@@ -1842,6 +1851,27 @@ mod tests {
         t.query.clear();
         t.refilter();
         assert_eq!(t.lines.len(), 4);
+    }
+
+    #[test]
+    fn interleaved_closed_indices_share_one_header() {
+        let closed = |name: &str| Row {
+            closed: true,
+            ..row(name)
+        };
+        let mut t = Targets::default();
+        t.set(
+            Folder::Indices,
+            vec![closed("a"), row("b"), closed("c"), row("d"), closed("e")],
+        );
+        t.activate(at(4));
+        let headers = t
+            .lines
+            .iter()
+            .filter(|line| matches!(line, Line::Closed(_)))
+            .count();
+        assert_eq!(headers, 1);
+        assert_eq!(t.lines.len(), 1 + 1 + 2 + 1 + 3);
     }
 
     /// The rows shown under an expanded index, as (label, depth, open).
