@@ -5,16 +5,17 @@ use std::collections::HashMap;
 use anyhow::Result;
 use es_dsl_core::{
     Candidate, Fields, Index, Kind, NoFields, Severity, Shape, Version, candidates_with,
-    diagnostics, hover,
+    diagnostics, hover, inlay_hints,
 };
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
     CompletionTextEdit, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, Documentation, Hover, HoverContents,
-    HoverParams, HoverProviderCapability, InitializeParams, InsertTextFormat, LogMessageParams,
-    MarkupContent, MarkupKind, MessageType, Position, PublishDiagnosticsParams, Range,
-    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Uri,
+    HoverParams, HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind,
+    InlayHintLabel, InlayHintParams, InsertTextFormat, LogMessageParams, MarkupContent, MarkupKind,
+    MessageType, OneOf, Position, PublishDiagnosticsParams, Range, ServerCapabilities,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Uri,
     notification::{self, Notification as _},
     request::{self, Request as _},
 };
@@ -31,6 +32,7 @@ fn capabilities() -> ServerCapabilities {
     ServerCapabilities {
         text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        inlay_hint_provider: Some(OneOf::Left(true)),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(TRIGGER_CHARACTERS.iter().map(|s| s.to_string()).collect()),
             ..CompletionOptions::default()
@@ -162,6 +164,9 @@ fn on_request(
     if req.method == request::HoverRequest::METHOD {
         return on_hover(index, version, docs, req);
     }
+    if req.method == request::InlayHintRequest::METHOD {
+        return on_inlay_hints(index, version, fields, docs, req);
+    }
     if req.method != request::Completion::METHOD {
         return Response::new_err(
             req.id,
@@ -216,6 +221,43 @@ fn on_hover(index: &Index, version: Option<Version>, docs: &Docs, req: Request) 
             )),
         })
     });
+    Response::new_ok(req.id, found)
+}
+
+fn on_inlay_hints(
+    index: &Index,
+    version: Option<Version>,
+    fields: &dyn Fields,
+    docs: &Docs,
+    req: Request,
+) -> Response {
+    let params: InlayHintParams = match serde_json::from_value(req.params) {
+        Ok(p) => p,
+        Err(e) => return Response::new_err(req.id, ErrorCode::InvalidParams as i32, e.to_string()),
+    };
+    let start = params.range.start;
+    let end = params.range.end;
+    let found = docs
+        .get(params.text_document.uri.as_str())
+        .map_or_else(Vec::new, |text| {
+            // The engine reads the whole document, so the answer is cut to the requested range
+            // afterwards rather than computing a view the server cannot see.
+            let (lo, hi) = (offset(text, start), offset(text, end));
+            inlay_hints(index, text, version, fields)
+                .into_iter()
+                .filter(|h| (lo..=hi).contains(&h.at))
+                .map(|h| InlayHint {
+                    position: position(text, h.at),
+                    label: InlayHintLabel::String(h.label),
+                    kind: Some(InlayHintKind::TYPE),
+                    text_edits: None,
+                    tooltip: None,
+                    padding_left: None,
+                    padding_right: None,
+                    data: None,
+                })
+                .collect()
+        });
     Response::new_ok(req.id, found)
 }
 
@@ -648,12 +690,28 @@ mod tests {
                     path: "/{index}/_search".into(),
                     methods: vec!["POST".into()],
                 }],
-                body: vec![Prop::new("query", TypeRef::Named("Query".into()))],
+                body: vec![
+                    Prop::new("query", TypeRef::Named("Query".into())),
+                    Prop::new("order", TypeRef::Named("Order".into())),
+                ],
                 query: Vec::new(),
                 since: None,
                 ..Endpoint::default()
             }],
             types: std::collections::BTreeMap::from([("Query".into(), Vec::new())]),
+            enums: std::collections::BTreeMap::from([(
+                "Order".into(),
+                vec![
+                    es_dsl_core::EnumMember {
+                        name: "asc".into(),
+                        since: None,
+                    },
+                    es_dsl_core::EnumMember {
+                        name: "desc".into(),
+                        since: None,
+                    },
+                ],
+            )]),
             ..Index::default()
         }
     }
@@ -752,6 +810,37 @@ mod tests {
         ));
         let hover = recv_response(6).response_result.unwrap();
         assert_eq!(hover["contents"]["value"], "**query**: `Query`");
+
+        // Inlay hints: only the requested range's hints come back, positioned at the value.
+        let uri3 = "file:///h.es";
+        send(notify(
+            "textDocument/didOpen",
+            json!({"textDocument": {"uri": uri3, "languageId": "es", "version": 1,
+                "text": "POST idx/_search\n{\"order\":\"asc\"}"}}),
+        ));
+        send(req(
+            7,
+            "textDocument/inlayHint",
+            json!({"textDocument": {"uri": uri3},
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 0}}}),
+        ));
+        let hints = recv_response(7).response_result.unwrap();
+        assert_eq!(
+            hints,
+            json!([{
+                "position": {"line": 1, "character": 14},
+                "label": " (asc | desc)",
+                "kind": 1,
+            }])
+        );
+        // A range that ends before the hint leaves it out.
+        send(req(
+            8,
+            "textDocument/inlayHint",
+            json!({"textDocument": {"uri": uri3},
+                "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 5}}}),
+        ));
+        assert_eq!(recv_response(8).response_result.unwrap(), json!([]));
 
         send(req(5, "shutdown", Value::Null));
         recv_response(5);

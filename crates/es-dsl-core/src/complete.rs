@@ -527,7 +527,7 @@ fn sort_ranked(cs: &mut Vec<Candidate>, prefix: &str) {
 }
 
 /// The path segment that stands for `{index}` in the endpoint's matching URL template, or `""`.
-fn target_index<'a>(endpoint: &Endpoint, path: &'a str) -> &'a str {
+pub(crate) fn target_index<'a>(endpoint: &Endpoint, path: &'a str) -> &'a str {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     endpoint
         .urls
@@ -546,7 +546,7 @@ fn target_index<'a>(endpoint: &Endpoint, path: &'a str) -> &'a str {
 }
 
 /// Whether keys under an object of type `ty` are field names.
-fn field_keyed(index: &Index, ty: &TypeRef) -> bool {
+pub(crate) fn field_keyed(index: &Index, ty: &TypeRef) -> bool {
     match ty {
         TypeRef::FieldDict(_) => true,
         TypeRef::Named(n) => index.open.get(n).is_some_and(|o| o.is_field),
@@ -557,7 +557,7 @@ fn field_keyed(index: &Index, ty: &TypeRef) -> bool {
 }
 
 /// Whether a value of type `ty` can be a field name.
-fn takes_field(ty: &TypeRef) -> bool {
+pub(crate) fn takes_field(ty: &TypeRef) -> bool {
     match ty {
         TypeRef::Field => true,
         TypeRef::Array(t) => takes_field(t),

@@ -8,9 +8,13 @@ use es_dsl_core::Field;
 
 use anyhow::Result;
 use gpui_kit::component::Rope;
-use gpui_kit::component::input::{CompletionProvider, HoverProvider, RopeExt as _};
+use gpui_kit::component::input::{
+    CompletionProvider, HoverProvider, InlayHintProvider, RopeExt as _,
+};
 use gpui_kit::{App, AppContext as _, Entity, Task};
-use lsp_types::{CompletionContext, CompletionItem, CompletionResponse, CompletionTriggerKind};
+use lsp_types::{
+    CompletionContext, CompletionItem, CompletionResponse, CompletionTriggerKind, InlayHint,
+};
 
 use crate::hover_card::{HoverCard, markdown_of, request_lines};
 use crate::lsp_client::LspClient;
@@ -80,6 +84,26 @@ impl CompletionProvider for LspCompletion {
 
 /// Completes field names in the Data Browser's filter box, with the mapping type as the detail.
 pub struct FieldCompletion(pub Rc<dyn Fn() -> Arc<[Field]>>);
+
+/// The kit's inlay hint provider: the engine's field-type and allowed-value annotations, fetched
+/// from the same in-process server as completion.
+pub struct LspInlayHints(pub Arc<LspClient>);
+
+impl InlayHintProvider for LspInlayHints {
+    fn inlay_hints(
+        &self,
+        text: &Rope,
+        _range: Range<usize>,
+        _window: &mut gpui_kit::Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<InlayHint>>> {
+        // The server reads the whole document anyway, and the editor asks for all of it.
+        let text = text.to_string();
+        let client = self.0.clone();
+        // Like completion, the client blocks on the server's answer; keep it off the UI thread.
+        cx.background_spawn(async move { client.inlay_hints(text) })
+    }
+}
 
 /// Start of the field-name word that ends at `offset`, or `None` when the caret is in a value
 /// (after `:` or a comparison operator) or inside quotes.
