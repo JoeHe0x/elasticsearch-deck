@@ -6134,6 +6134,7 @@ fn parse_index_health_body(body: &str) -> Result<HashMap<String, IndexHealth>, F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::WaitForWindow as _;
     use es_client::monitoring::IndexStatsRow;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{AnyWindowHandle, Entity, TestAppContext, size};
@@ -6210,7 +6211,7 @@ mod tests {
                 cx.new(|cx| Monitoring::new(window, cx))
             })
         })
-        .unwrap()
+        .wait(cx)
     }
 
     /// A node's id and roles sit on their own row under its name, not trailing it as one string

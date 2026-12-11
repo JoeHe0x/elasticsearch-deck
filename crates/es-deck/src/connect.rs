@@ -882,6 +882,7 @@ impl Render for ConnectPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::WaitForWindow as _;
     use gpui_kit::TestAppContext;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 
@@ -914,7 +915,7 @@ mod tests {
                     })
                 })
             })
-            .unwrap();
+            .wait(cx);
 
         cx.update_window(window, |_, window, cx| {
             window.activate_window();
@@ -968,7 +969,7 @@ mod tests {
                     cx.new(|cx| ConnectPanel::new(PathBuf::from("unused.json"), window, cx))
                 })
             })
-            .unwrap();
+            .wait(cx);
 
         cx.update_window(window, |_, window, cx| {
             panel.update(cx, |panel, cx| {
