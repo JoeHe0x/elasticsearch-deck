@@ -1,6 +1,6 @@
 //! The hits of a search response as a virtualized table.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use es_client::{CellKind, Hits, cell_value, value_text};
@@ -11,9 +11,10 @@ use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, T
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClickEvent, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, px,
+    App, Background, ClickEvent, ClipboardItem, Context, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    px,
 };
 
 /// The table as the Console result and the Data Browser both show it.
@@ -76,6 +77,8 @@ pub struct HitsTable {
     docs: Vec<String>,
     /// The mapping type of each column, where the mapping knows it.
     types: Vec<Option<SharedString>>,
+    /// The tint of each field column's header, or `None` for the header ground.
+    header_tints: Vec<Option<f32>>,
     on_sort: Option<OnSort>,
     on_open_cell: Option<OnOpenCell>,
     /// The field cell last right-clicked, so its menu can offer cell actions. Set by the cell's
@@ -126,6 +129,7 @@ impl HitsTable {
             rows,
             kinds,
             types: vec![None; names.len()],
+            header_tints: header_tints(&names),
             names,
             docs,
             on_sort: None,
@@ -216,6 +220,45 @@ fn is_numeric(ix: usize, kinds: &[Vec<CellKind>]) -> bool {
     any
 }
 
+/// Below this many columns the header fits on screen and needs no help tracking a row across it.
+const GROUP_TINT_MIN_COLUMNS: usize = 12;
+/// Strength of the two alternating tints, as the alpha of the foreground blended into the header
+/// ground. Low enough to read as a shade rather than as a selection.
+const GROUP_TINT_ALPHAS: [f32; 2] = [0.045, 0.09];
+
+/// Gives each field column the tint its header takes, or `None`.
+///
+/// Columns whose names share a top-level segment (`user.name`, `user.age`) come from one object,
+/// and a wide mapping puts several of them side by side; tinting those runs alternately lets the
+/// eye tell where one object's columns end. A segment used by a single column groups nothing, and
+/// small tables keep the plain header.
+fn header_tints(names: &[String]) -> Vec<Option<f32>> {
+    if names.len() < GROUP_TINT_MIN_COLUMNS {
+        return vec![None; names.len()];
+    }
+    let mut sizes: HashMap<&str, usize> = HashMap::new();
+    let prefixes: Vec<&str> = names
+        .iter()
+        .map(|n| n.split_once('.').map_or(n.as_str(), |(p, _)| p))
+        .collect();
+    for prefix in &prefixes {
+        *sizes.entry(prefix).or_default() += 1;
+    }
+    let mut tints: HashMap<&str, Option<f32>> = HashMap::new();
+    let mut group = 0;
+    for prefix in &prefixes {
+        tints.entry(prefix).or_insert_with(|| {
+            if sizes[prefix] < 2 {
+                return None;
+            }
+            let alpha = GROUP_TINT_ALPHAS[group % GROUP_TINT_ALPHAS.len()];
+            group += 1;
+            Some(alpha)
+        });
+    }
+    prefixes.into_iter().map(|prefix| tints[prefix]).collect()
+}
+
 impl TableDelegate for HitsTable {
     fn columns_count(&self, _: &App) -> usize {
         self.columns.len()
@@ -227,6 +270,19 @@ impl TableDelegate for HitsTable {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         self.columns[col_ix].clone()
+    }
+
+    /// Tints the header cells of wide tables by the object their fields come from, so a header
+    /// scanned left to right shows where `user.*` stops and `http.*` starts.
+    fn th_bg(&self, col_ix: usize, cx: &App) -> Option<Background> {
+        let alpha = (*self.header_tints.get(col_ix.checked_sub(1)?)?)?;
+        let theme = cx.theme();
+        Some(
+            theme
+                .table_head
+                .blend(theme.foreground.opacity(alpha))
+                .into(),
+        )
     }
 
     fn perform_sort(
@@ -480,5 +536,37 @@ mod tests {
             assert_eq!(table.column(1, cx).sort, None, "a is not sortable");
             assert_eq!(table.column(2, cx).sort, Some(ColumnSort::Default));
         });
+    }
+
+    /// On a wide mapping, headers of fields that share an object alternate between two tints;
+    /// a lone field has no group to show, and a narrow table is left plain.
+    #[test]
+    fn wide_headers_group_fields_by_their_top_level_object() {
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let wide = header_tints(&names(&[
+            "user.name",
+            "user.age",
+            "http.method",
+            "http.status",
+            "title",
+            "n",
+            "a",
+            "b",
+            "c",
+            "d",
+            "e",
+            "f",
+        ]));
+        assert_eq!(
+            &wide[..4],
+            &[Some(0.045), Some(0.045), Some(0.09), Some(0.09)]
+        );
+        assert!(
+            wide[4..].iter().all(Option::is_none),
+            "singletons group nothing"
+        );
+
+        let narrow = header_tints(&names(&["user.name", "user.age"]));
+        assert_eq!(narrow, [None, None], "a narrow header needs no grouping");
     }
 }
