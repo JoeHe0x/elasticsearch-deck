@@ -35,6 +35,7 @@ mod tray;
 use anyhow::{Context as _, Result};
 use es_dsl_core::{Index, parse_version};
 use gpui_kit::component::TitleBar;
+use gpui_kit::component::tooltip::TooltipDefaults;
 use gpui_kit::{AppContext as _, Bounds, TextRenderingMode, WindowBounds, WindowOptions, px, size};
 
 fn main() -> Result<()> {
@@ -63,6 +64,12 @@ fn main() -> Result<()> {
         .with_assets(assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // Tooltips that replace each other (a row of buttons, the tree) jump between anchors
+            // when the pointer moves; sliding between them draws attention to the motion rather
+            // than the text. The first tooltip still fades in on its own.
+            TooltipDefaults::new()
+                .with_move_transition(false)
+                .install(cx);
             // Before any theme is applied: `appearance::apply` names the families only if they exist.
             fonts::install(cx);
             // ClearType puts colored fringes on light text over a dark ground, which reads as
