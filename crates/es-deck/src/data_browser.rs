@@ -44,6 +44,10 @@ struct WriteFailure;
 const SIZES: [u64; 4] = [25, 50, 100, 200];
 const DEFAULT_SIZE: u64 = 50;
 
+/// A pause between edits starts a new undo step. Without a limit, compatible edits coalesce
+/// regardless of elapsed time, so a whole typing session undoes as one.
+const UNDO_GROUP_INTERVAL: Duration = Duration::from_millis(300);
+
 enum State {
     Loading,
     Ready {
@@ -181,6 +185,7 @@ impl DataBrowser {
                 .line_number(false)
                 .soft_wrap(false)
                 .submit_on_enter(true)
+                .undo_group_interval(UNDO_GROUP_INTERVAL)
                 .placeholder("Filter, e.g. Title : S* and Rating > 7.5");
             state.lsp_mut().completion_provider =
                 Some(Rc::new(FieldCompletion(Rc::new(move || match &known {
@@ -548,6 +553,7 @@ impl DataBrowser {
                 .language("json")
                 .soft_wrap(true)
                 .line_number(false)
+                .undo_group_interval(UNDO_GROUP_INTERVAL)
         });
         // Braces only: submitting an untouched draft creates an empty document, which is legal
         // but rarely intended, while the user still sees where to type.
@@ -656,6 +662,7 @@ impl DataBrowser {
             EditorState::new(window, cx)
                 .language("json")
                 .soft_wrap(true)
+                .undo_group_interval(UNDO_GROUP_INTERVAL)
         });
         editor.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
         let paint = Paint::new(&editor, true, cx);
