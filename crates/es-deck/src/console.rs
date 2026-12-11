@@ -72,7 +72,7 @@ use crate::schema_source;
 use crate::surface::Surfaces;
 use crate::targets::{
     ConsoleOp, FieldRow, Folder, Group, OpenInDataBrowser, OpenInRestConsole, Row, Targets,
-    field_icon, search_text,
+    field_icon, field_insertion, search_text,
 };
 use es_dsl_core::Token;
 
@@ -115,7 +115,8 @@ actions!(
         CloseTab,
         ReopenTab,
         ShowPalette,
-        OpenDocs
+        OpenDocs,
+        FocusTreeFilter
     ]
 );
 
@@ -295,6 +296,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-i", ShowCompletions, Some("Input && mode == editor")),
         KeyBinding::new(OPEN_BROWSER_KEY, OpenInDataBrowser, Some("List")),
         KeyBinding::new(SEND_KEY, OpenInRestConsole, Some("List")),
+        // Scoped to the tree panel, which holds the rows and the filter field: from the filter
+        // itself the chord selects its text again instead of reaching the input's own binding.
+        KeyBinding::new(FILTER_KEY, FocusTreeFilter, Some(TREE_CONTEXT)),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
         KeyBinding::new(NEW_CONSOLE_KEY, NewConsole, None),
@@ -310,6 +314,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(QUIT_KEY, Quit, None),
     ]);
 }
+
+/// Moves focus to the tree's filter field. Bound only inside the tree panel, so the editor and
+/// the Data Browser keep Ctrl/Cmd+F for their own search.
+#[cfg(target_os = "macos")]
+const FILTER_KEY: &str = "cmd-f";
+#[cfg(not(target_os = "macos"))]
+const FILTER_KEY: &str = "ctrl-f";
+
+/// The key context of the tree panel: its filter field and its list. Not `Tree`, which the
+/// kit's own tree component binds keys under.
+const TREE_CONTEXT: &str = "ConnectionTree";
 
 #[cfg(target_os = "macos")]
 const OPEN_BROWSER_KEY: &str = "cmd-down";
@@ -422,6 +437,28 @@ enum ResultLayout {
     Split,
     Collapsed,
     Maximized,
+}
+
+/// What the tree is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeSync {
+    Idle,
+    /// The first read of a cluster, with nothing to show yet.
+    Loading,
+    /// The user asked for a reload; the rows on screen stay until the answer arrives.
+    Refreshing,
+}
+
+impl TreeSync {
+    /// The word the tree uses while it waits: `Loading…` before there is anything to show,
+    /// `Refreshing…` once there is.
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Loading => Some("Loading…"),
+            Self::Refreshing => Some("Refreshing…"),
+        }
+    }
 }
 
 /// Where the last request stands. The body itself lives in the response editor.
@@ -979,6 +1016,14 @@ pub struct Console {
     meta: Option<es_client::ClusterMeta>,
     /// Dropping it stops refreshing for the previous connection.
     refresh: Option<Task<()>>,
+    /// Whether the tree is waiting for the cluster, for the refresh button and the tree's status
+    /// line. The 2 second poll never sets it: a spinner every other second is noise.
+    tree_sync: TreeSync,
+    /// How many metadata passes the refresh loop has started on this connection.
+    tree_passes: u64,
+    /// The pass count when the wait began. The wait ends with the first pass started after it,
+    /// since a pass already running may have read the cluster before the user asked.
+    tree_sync_after: u64,
     /// A pending check; replaced (so cancelled) by the next edit.
     lint: Option<Task<()>>,
     /// The config directory, where downloaded indexes are cached.
@@ -1203,10 +1248,17 @@ impl Console {
                     }
                 }
                 if let ListEvent::Confirm(ix) = ev {
-                    let (opened, picked) = list.update(cx, |list, cx| {
+                    let (opened, picked, field) = list.update(cx, |list, cx| {
                         let opened = list.delegate_mut().activation(*ix);
                         let picked = if opened {
                             list.delegate_mut().activate(*ix)
+                        } else {
+                            None
+                        };
+                        // A field line opens nothing; Enter or a double click puts its path in
+                        // the editor instead.
+                        let field = if opened {
+                            list.delegate().field_path(*ix)
                         } else {
                             None
                         };
@@ -1216,8 +1268,11 @@ impl Console {
                         let selected = list.delegate().selected_index();
                         list.set_selected_index(selected, window, cx);
                         cx.notify();
-                        (opened, picked)
+                        (opened, picked, field)
                     });
+                    if let Some(path) = field {
+                        this.insert_field(path, cx);
+                    }
                     let label = list
                         .read(cx)
                         .delegate()
@@ -1360,6 +1415,9 @@ impl Console {
             sidebar_open: true,
             meta: None,
             refresh: None,
+            tree_sync: TreeSync::Idle,
+            tree_passes: 0,
+            tree_sync_after: 0,
             lint: None,
             config_dir,
             schema_load: None,
@@ -2796,7 +2854,63 @@ impl Console {
             }
             ConsoleOp::OpenIndex => self.open_index(name, window, cx),
             ConsoleOp::CloseIndex => self.confirm_close_index(name, window, cx),
+            ConsoleOp::FilterByAlias => self.set_tree_filter(&name, window, cx),
+            ConsoleOp::CopyName => cx.write_to_clipboard(ClipboardItem::new_string(name)),
         }
+    }
+
+    /// Puts `text` in the tree's filter field and narrows the tree to it. Setting a field's value
+    /// emits no change event, so the list and the title bar are told by hand.
+    fn set_tree_filter(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_filter
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.targets
+            .update(cx, |list, cx| list.set_query(text, window, cx));
+        self.tree_crumb = tree_crumb(self.targets.read(cx).delegate());
+        cx.notify();
+    }
+
+    /// Moves focus to the tree's filter field with its text selected, so typing replaces it.
+    fn focus_tree_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.http.is_none() || !self.sidebar_open || self.page != Page::Console {
+            return;
+        }
+        self.tree_filter.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.select_all(window, cx);
+        });
+    }
+
+    /// Puts a mapping field's path in the editor, replacing the selection or, without one,
+    /// inserting at the caret, and leaves the caret after it with the editor focused. The path
+    /// is quoted unless the caret is already inside a string, see [`field_insertion`]. This is
+    /// editor text only, so it stays available in readonly mode. A Data Browser or the Dashboard
+    /// in front of the editor gives way to the console first.
+    fn insert_field(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.browsers.contains_key(&self.active) {
+            self.show_console(cx);
+        }
+        let editor = self.editor.clone();
+        let Some(window) = cx.active_window() else {
+            return;
+        };
+        // The click that sent this is still being delivered to the window; see `append_request`.
+        cx.spawn(async move |this, cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.page != Page::Console {
+                        this.show_page(Page::Console, window, cx);
+                    }
+                });
+                editor.update(cx, |state, cx| {
+                    let text = field_insertion(&state.value(), state.selected_range().start, &path);
+                    state.replace(text, window, cx);
+                    state.focus(window, cx);
+                });
+            });
+            let _ = this.update(cx, |this, cx| this.lint(cx));
+        })
+        .detach();
     }
 
     /// Asks for an alias name, then adds it to `index`. The dialog closes when the name is taken;
@@ -3268,8 +3382,10 @@ impl Console {
         (self.parsed, self.sort, self.detail) = (None, None, None);
         self.hidden.clear();
         self.view = View::Json;
+        self.tree_sync = TreeSync::Idle;
         self.targets.update(cx, |list, cx| {
             list.delegate_mut().clear();
+            list.delegate_mut().set_loading(false);
             cx.notify();
         });
         self.refresh_history(cx);
@@ -3474,7 +3590,11 @@ impl Console {
                         "Open the full documentation page for the key at the cursor",
                     ))
                     .child(line(FOLD_KEY, "Fold every block in the editor"))
-                    .child(line(UNFOLD_KEY, "Unfold every block in the editor")),
+                    .child(line(UNFOLD_KEY, "Unfold every block in the editor"))
+                    .child(line(
+                        FILTER_KEY,
+                        "Filter the tree, while the tree has focus",
+                    )),
             )
         });
     }
@@ -3530,12 +3650,53 @@ impl Console {
 
     /// Reloads everything the tree lists from the cluster.
     fn refresh_tree(&mut self, meta: &es_client::ClusterMeta, cx: &mut Context<Self>) {
+        // A reload already under way answers this one; the button is inert meanwhile.
+        if self.tree_sync != TreeSync::Idle {
+            return;
+        }
         meta.invalidate();
         // A manual refresh is also the retry for an expanded row whose mapping read failed.
         for (_, target) in self.targets.read(cx).delegate().expanded_targets() {
             meta.request(&target);
         }
         self.load_catalog(cx);
+        self.begin_tree_sync(TreeSync::Refreshing, cx);
+        // Without a wake the loop would read on its next tick, up to a poll interval away.
+        meta.wake();
+    }
+
+    /// Starts waiting for the cluster; the refresh loop ends the wait, see [`Self::tree_pass_done`].
+    /// The rows on screen and the selection stay while it lasts.
+    fn begin_tree_sync(&mut self, sync: TreeSync, cx: &mut Context<Self>) {
+        self.tree_sync = sync;
+        self.tree_sync_after = self.tree_passes;
+        self.targets.update(cx, |list, cx| {
+            if list.delegate_mut().set_loading(sync == TreeSync::Loading) {
+                cx.notify();
+            }
+        });
+        cx.notify();
+    }
+
+    /// The refresh loop is about to read the cluster. Returns the pass's number.
+    fn tree_pass_started(&mut self) -> u64 {
+        self.tree_passes += 1;
+        self.tree_passes
+    }
+
+    /// Pass number `pass` has reached the tree, whether or not the cluster answered. It ends the
+    /// wait unless it began before the wait did, in which case the pass after it will.
+    fn tree_pass_done(&mut self, pass: u64, cx: &mut Context<Self>) {
+        if self.tree_sync == TreeSync::Idle || pass <= self.tree_sync_after {
+            return;
+        }
+        self.tree_sync = TreeSync::Idle;
+        self.targets.update(cx, |list, cx| {
+            if list.delegate_mut().set_loading(false) {
+                cx.notify();
+            }
+        });
+        cx.notify();
     }
 
     /// Shows or hides an index or alias row's mapping fields. A cached mapping appears at once; a
@@ -3650,6 +3811,19 @@ impl Console {
         self.refresh_history(cx);
         self.refresh_saved(cx);
         self.load_catalog(cx);
+        // The first read says `Loading…`; a reconnect that still has rows says `Refreshing…`.
+        self.tree_passes = 0;
+        let empty = [Folder::Indices, Folder::Aliases, Folder::DataStreams]
+            .into_iter()
+            .all(|folder| self.targets.read(cx).delegate().rows(folder).is_empty());
+        self.begin_tree_sync(
+            if empty {
+                TreeSync::Loading
+            } else {
+                TreeSync::Refreshing
+            },
+            cx,
+        );
         if let Some(text) = text {
             self.open_console(saved::AUTO_CONSOLE.into(), text, cx);
         }
@@ -3691,6 +3865,9 @@ impl Console {
                     }
                     Err(_) => return,
                 }
+                let Ok(pass) = this.update(cx, |this, _| this.tree_pass_started()) else {
+                    return;
+                };
                 // A failed refresh keeps the previous data; the next tick retries.
                 let reached = meta.refresh(&http).await.is_ok();
                 let streams = meta.data_streams();
@@ -3743,7 +3920,8 @@ impl Console {
                         if changed {
                             cx.notify();
                         }
-                    })
+                    });
+                    this.tree_pass_done(pass, cx);
                 });
                 if alive.is_err() {
                     return;
@@ -5193,6 +5371,7 @@ impl Render for Console {
                 .accessibility_label(tip)
         };
         let meta = self.meta.clone();
+        let sync = self.tree_sync;
         let theme = cx.theme();
         let surfaces = Surfaces::new(theme);
         // Islands: flat rounded panels on the window ground, separated by one gutter width. The
@@ -5207,13 +5386,17 @@ impl Render for Console {
         // the Toolbar role and arrow-key focus between them, which a flex row does not.
         let actions = Toolbar::new("tree-toolbar")
             .child(
-                tool("tree-refresh", IconName::RefreshCw, "Reload the tree").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if let Some(meta) = &meta {
-                            this.refresh_tree(meta, cx);
-                        }
-                    },
-                )),
+                tool(
+                    "tree-refresh",
+                    IconName::RefreshCw,
+                    sync.label().unwrap_or("Reload the tree"),
+                )
+                .loading(sync != TreeSync::Idle)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(meta) = &meta {
+                        this.refresh_tree(meta, cx);
+                    }
+                })),
             )
             .child(
                 tool("disconnect", IconName::Unplug, "Disconnect")
@@ -5221,6 +5404,7 @@ impl Render for Console {
             );
         let muted = theme.muted_foreground;
         let targets = card()
+            .key_context(TREE_CONTEXT)
             .size_full()
             .flex()
             .flex_col()
@@ -5238,7 +5422,10 @@ impl Render for Console {
                     // The field is outside the list, so the arrow into the rows is forwarded: the
                     // list's own search box gets it for free by being inside the list.
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        if ev.keystroke.key == "down" && !ev.keystroke.modifiers.modified() {
+                        // Down and Escape both leave the field for the rows; Escape keeps the
+                        // filter text, so the rows it narrowed stay narrowed.
+                        let leaves = matches!(ev.keystroke.key.as_str(), "down" | "escape");
+                        if leaves && !ev.keystroke.modifiers.modified() {
                             this.targets.update(cx, |list, cx| {
                                 list.focus(window, cx);
                                 if list.selected_index().is_none() {
@@ -5333,6 +5520,9 @@ impl Render for Console {
             }))
             .on_action(cx.listener(|this, _: &CancelRequest, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &OpenDocs, _, cx| this.open_docs(cx)))
+            .on_action(cx.listener(|this, _: &FocusTreeFilter, window, cx| {
+                this.focus_tree_filter(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| {
                 if this.page == Page::Console {
                     this.cycle_tab(1, cx);
@@ -7531,6 +7721,19 @@ mod tests {
         Entity<ListState<Targets>>,
         Entity<InputState>,
     ) {
+        let (window, _, targets, filter) = console_and_tree(cx);
+        (window, targets, filter)
+    }
+
+    /// [`console_with_indices`], also returning the console.
+    fn console_and_tree(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui_kit::AnyWindowHandle,
+        Entity<Console>,
+        Entity<ListState<Targets>>,
+        Entity<InputState>,
+    ) {
         let (window, console) = console_window(cx);
         let (targets, filter) = cx.update(|cx| {
             let console = console.read(cx);
@@ -7562,7 +7765,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        (window, targets, filter)
+        (window, console, targets, filter)
     }
 
     fn visible_rows(cx: &mut TestAppContext, targets: &Entity<ListState<Targets>>) -> usize {
@@ -7708,6 +7911,388 @@ mod tests {
             assert!(targets.read(cx).focus_handle(cx).is_focused(window));
         })
         .unwrap();
+    }
+
+    /// A console whose tree lists `logs-1` with an alias and three expanded fields, the way an
+    /// open mapping reads, and whose editor holds `text` with `selection` selected. Lines:
+    /// 0 Consoles, 1 Indices, 2 `logs-1`, 3 its alias line, 4 `user`, 5 `user.name`,
+    /// 6 `user.name.keyword`, then `metrics-1` at 7.
+    fn console_with_fields(
+        cx: &mut TestAppContext,
+        text: &str,
+        selection: std::ops::Range<usize>,
+    ) -> (
+        gpui_kit::AnyWindowHandle,
+        Entity<Console>,
+        Entity<ListState<Targets>>,
+        Entity<EditorState>,
+    ) {
+        let (window, console, targets, _filter) = console_and_tree(cx);
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        cx.update_window(window, |_, window, cx| {
+            targets.update(cx, |list, cx| {
+                let d = list.delegate_mut();
+                d.set(
+                    Folder::Indices,
+                    vec![
+                        Row {
+                            label: "logs-1".into(),
+                            text: "GET logs-1/_search".into(),
+                            aliases: vec!["logs".into()],
+                            ..Default::default()
+                        },
+                        Row {
+                            label: "metrics-1".into(),
+                            text: "GET metrics-1/_search".into(),
+                            aliases: vec!["metrics".into()],
+                            ..Default::default()
+                        },
+                    ],
+                );
+                d.toggle_fields_in(
+                    Folder::Indices,
+                    "logs-1",
+                    Some(vec![
+                        FieldRow::new("user", "object"),
+                        FieldRow::new("user.name", "text"),
+                        FieldRow::new("user.name.keyword", "keyword"),
+                    ]),
+                );
+                d.toggle_field("logs-1", "user");
+                cx.notify();
+            });
+            editor.update(cx, |state, cx| {
+                state.set_value(text, window, cx);
+                state.set_selected_range(selection.clone(), cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        (window, console, targets, editor)
+    }
+
+    /// Selects a tree line and presses Enter on it, the keyboard way to activate it.
+    fn press_enter_on_line(
+        cx: &mut TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        targets: &Entity<ListState<Targets>>,
+        row: usize,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            targets.update(cx, |list, cx| {
+                list.set_selected_index(Some(gpui_kit::component::IndexPath::new(row)), window, cx);
+                list.focus(window, cx);
+            });
+        })
+        .unwrap();
+        cx.simulate_keystrokes(window, "enter");
+        cx.run_until_parked();
+    }
+
+    /// Enter on a field puts its whole dotted path where the caret is. Inside the quotes of a key
+    /// the path goes in bare, and the caret lands after it in the editor.
+    #[gpui_kit::test]
+    fn enter_on_a_field_inserts_its_path_at_the_caret(cx: &mut TestAppContext) {
+        let text = "POST logs-1/_search\n{\"query\": {\"match\": {\"\": \"x\"}}}";
+        let caret = text.find("\"\"").unwrap() + 1;
+        let (window, _console, targets, editor) = console_with_fields(cx, text, caret..caret);
+        press_enter_on_line(cx, window, &targets, 5);
+        cx.update_window(window, |_, window, cx| {
+            let state = editor.read(cx);
+            assert_eq!(
+                state.value(),
+                "POST logs-1/_search\n{\"query\": {\"match\": {\"user.name\": \"x\"}}}"
+            );
+            let end = caret + "user.name".len();
+            assert_eq!(
+                state.selected_range(),
+                end..end,
+                "the caret follows the path"
+            );
+            assert!(
+                state.focus_handle(cx).is_focused(window),
+                "typing can go on"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Outside a string the path is a quoted JSON string, and a selection is replaced by it.
+    /// Readonly mode only protects the cluster, so it does not stop an edit to the editor.
+    #[gpui_kit::test]
+    fn a_field_path_is_quoted_outside_strings_and_replaces_the_selection(cx: &mut TestAppContext) {
+        let text = "{\n  \n}";
+        let (window, console, targets, editor) = console_with_fields(cx, text, 4..4);
+        cx.update(|cx| console.update(cx, |this, cx| this.toggle_readonly(cx)));
+        press_enter_on_line(cx, window, &targets, 6);
+        assert_eq!(
+            cx.update(|cx| editor.read(cx).value().to_string()),
+            "{\n  \"user.name.keyword\"\n}"
+        );
+        // A selection inside a string is replaced, and stays bare.
+        let text = "{\"field\": \"old\"}";
+        let start = text.find("old").unwrap();
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_value(text, window, cx);
+                state.set_selected_range(start..start + 3, cx);
+            });
+        })
+        .unwrap();
+        press_enter_on_line(cx, window, &targets, 4);
+        assert_eq!(
+            cx.update(|cx| editor.read(cx).value().to_string()),
+            "{\"field\": \"user\"}",
+            "an object field inserts its own path"
+        );
+    }
+
+    /// A single click on a field only selects it; the second click of a double click inserts.
+    #[gpui_kit::test]
+    fn a_double_click_on_a_field_inserts_it_and_a_single_click_does_not(cx: &mut TestAppContext) {
+        let (window, _console, _targets, editor) = console_with_fields(cx, "{\"\"}", 2..2);
+        let id = ("tree-field", row_id("1/logs-1/user.name") as usize);
+        cx.update_window(window, |_, window, cx| window.click(id, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| editor.read(cx).value().to_string()),
+            "{\"\"}",
+            "one click selects"
+        );
+        cx.update_window(window, |_, window, cx| window.click(id, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| editor.read(cx).value().to_string()),
+            "{\"user.name\"}"
+        );
+    }
+
+    /// A click on an alias chip narrows the tree to that alias without opening or selecting the
+    /// row under it; the filter field shows what the tree is narrowed to.
+    #[gpui_kit::test]
+    fn clicking_an_alias_chip_filters_the_tree_by_it(cx: &mut TestAppContext) {
+        let (window, console, targets, _editor) = console_with_fields(cx, "", 0..0);
+        let filter = cx.update(|cx| console.read(cx).tree_filter.clone());
+        let before = visible_rows(cx, &targets);
+        cx.update_window(window, |_, window, cx| {
+            window.click(("tree-alias", row_id("metrics-1/metrics") as usize), cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| filter.read(cx).value().to_string()),
+            "metrics"
+        );
+        assert!(visible_rows(cx, &targets) < before);
+        cx.update(|cx| {
+            let rows = targets.read(cx).delegate().rows(Folder::Indices).len();
+            assert_eq!(rows, 2, "the filter narrows the view, not the data");
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(("tree-alias", row_id("logs-1/logs") as usize))
+                    .is_none(),
+                "the other index's chip is filtered out"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The chip's right-click menu has the alias commands; removing is a write and is greyed in
+    /// readonly mode while the reads stay.
+    #[gpui_kit::test]
+    fn an_alias_chip_has_a_menu_of_its_own(cx: &mut TestAppContext) {
+        let (window, console, _targets, _editor) = console_with_fields(cx, "", 0..0);
+        let chip = ("tree-alias", row_id("logs-1/logs") as usize);
+        cx.update_window(window, |_, window, cx| window.right_click(chip, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            assert_eq!(menu.find(0usize).label(), Some("Filter by alias"));
+            assert_eq!(menu.find(1usize).label(), Some("Open in Data Browser"));
+            assert_eq!(menu.find(2usize).label(), Some("Copy alias name"));
+            assert_eq!(menu.find(4usize).label(), Some("Remove from index…"));
+            assert_ne!(menu.find(4usize).disabled(), Some(true));
+        })
+        .unwrap();
+        // Close the menu, then turn readonly on and open it again.
+        cx.simulate_keystrokes(window, "escape");
+        cx.update(|cx| console.update(cx, |this, cx| this.toggle_readonly(cx)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(chip, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            assert_ne!(menu.find(0usize).disabled(), Some(true));
+            assert_ne!(menu.find(2usize).disabled(), Some(true));
+            assert_eq!(menu.find(4usize).disabled(), Some(true));
+        })
+        .unwrap();
+    }
+
+    /// Copying an alias puts its name, not the row's, on the clipboard.
+    #[gpui_kit::test]
+    fn copying_an_alias_name_fills_the_clipboard(cx: &mut TestAppContext) {
+        let (window, console, _targets, _editor) = console_with_fields(cx, "", 0..0);
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| {
+                this.run_tree_op(ConsoleOp::CopyName, "logs".into(), window, cx)
+            });
+        })
+        .unwrap();
+        let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("logs"));
+    }
+
+    /// Ctrl/Cmd+F in the tree moves focus to the filter and selects its text, so the next key
+    /// replaces it. The editor keeps the chord for its own search.
+    #[gpui_kit::test]
+    fn the_find_key_focuses_the_tree_filter_only_from_the_tree(cx: &mut TestAppContext) {
+        let (window, console, targets, editor) = console_with_fields(cx, "GET _search", 0..0);
+        cx.update(bind_keys);
+        let filter = cx.update(|cx| console.read(cx).tree_filter.clone());
+        cx.update_window(window, |_, window, cx| {
+            filter.update(cx, |state, cx| state.set_value("logs", window, cx));
+            targets.update(cx, |list, cx| list.focus(window, cx));
+        })
+        .unwrap();
+        cx.simulate_keystrokes(window, FILTER_KEY);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            let state = filter.read(cx);
+            assert!(state.focus_handle(cx).is_focused(window));
+            assert_eq!(state.selected_range(), 0..4, "the text is selected");
+        })
+        .unwrap();
+        // Already in the field, the chord selects it again.
+        cx.update(|cx| filter.update(cx, |state, cx| state.set_selected_range(4..4, cx)));
+        cx.simulate_keystrokes(window, FILTER_KEY);
+        cx.update(|cx| assert_eq!(filter.read(cx).selected_range(), 0..4));
+        // From the editor the chord is not the tree's.
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        })
+        .unwrap();
+        cx.simulate_keystrokes(window, FILTER_KEY);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            assert!(!filter.read(cx).focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
+    }
+
+    /// Escape in the filter hands focus back to the rows and leaves the filter's text alone.
+    #[gpui_kit::test]
+    fn escape_leaves_the_tree_filter_for_the_rows(cx: &mut TestAppContext) {
+        let (window, targets, filter) = console_with_indices(cx);
+        cx.update_window(window, |_, window, cx| {
+            filter.update(cx, |state, cx| state.set_value("logs", window, cx));
+            filter.update(cx, |state, cx| state.focus(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window, "escape");
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            assert!(targets.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(filter.read(cx).value(), "logs");
+        })
+        .unwrap();
+    }
+
+    /// The first read of a cluster says so in the tree and on the reload button, and goes away
+    /// with the first pass that reaches the tree.
+    #[gpui_kit::test]
+    fn the_first_read_shows_a_loading_line_until_a_pass_finishes(cx: &mut TestAppContext) {
+        let (window, console, _targets, _editor) = console_with_fields(cx, "", 0..0);
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                this.tree_passes = 0;
+                this.begin_tree_sync(TreeSync::Loading, cx);
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("tree-status").is_some(),
+                "the tree says it loads"
+            );
+            assert_eq!(window.find("tree-refresh").label(), Some("Loading…"));
+        })
+        .unwrap();
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                let pass = this.tree_pass_started();
+                this.tree_pass_done(pass, cx);
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("tree-status").is_none());
+            assert_eq!(window.find("tree-refresh").label(), Some("Reload the tree"));
+        })
+        .unwrap();
+    }
+
+    /// A reload keeps every row and the selection, and ends only with a pass that began after
+    /// it was asked for: a pass already running may have read the cluster before.
+    #[gpui_kit::test]
+    fn a_reload_shows_refreshing_and_keeps_the_rows(cx: &mut TestAppContext) {
+        let (window, console, targets, _editor) = console_with_fields(cx, "", 0..0);
+        let meta = es_client::ClusterMeta::default();
+        let rows = visible_rows(cx, &targets);
+        cx.update_window(window, |_, window, cx| {
+            targets.update(cx, |list, cx| {
+                list.set_selected_index(Some(gpui_kit::component::IndexPath::new(5)), window, cx)
+            });
+            console.update(cx, |this, cx| {
+                // A pass is running when the user asks.
+                this.tree_pass_started();
+                this.refresh_tree(&meta, cx);
+                assert_eq!(this.tree_sync, TreeSync::Refreshing);
+                // Asking again while it runs changes nothing.
+                this.refresh_tree(&meta, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("tree-refresh").label(), Some("Refreshing…"));
+            assert!(
+                window.try_find("tree-status").is_none(),
+                "no line for a reload"
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            visible_rows(cx, &targets),
+            rows,
+            "the rows stay while it reloads"
+        );
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                // The pass that was already running finishes: not the answer to the reload.
+                this.tree_pass_done(1, cx);
+                assert_eq!(this.tree_sync, TreeSync::Refreshing);
+                // The next one is.
+                let pass = this.tree_pass_started();
+                this.tree_pass_done(pass, cx);
+                assert_eq!(this.tree_sync, TreeSync::Idle);
+            })
+        });
+        assert_eq!(
+            cx.update(|cx| targets.read(cx).delegate().selected_index()),
+            Some(gpui_kit::component::IndexPath::new(5)),
+            "the selection stays on its field"
+        );
     }
 
     /// `Ctrl+Tab` and `Ctrl+Shift+Tab` move the selection and wrap at the ends.

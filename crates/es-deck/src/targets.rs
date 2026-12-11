@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    AnyElement, App, ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     Task, TestSupportExt as _, Window, div, px, rems,
 };
@@ -110,6 +111,10 @@ pub enum ConsoleOp {
     OpenIndex,
     /// Index rows only; the console asks before sending it.
     CloseIndex,
+    /// Alias chips: narrow the tree to the rows that answer the alias named by the row.
+    FilterByAlias,
+    /// Alias chips: put the name in the clipboard.
+    CopyName,
 }
 
 impl ConsoleOp {
@@ -171,34 +176,41 @@ fn alias_tooltip(aliases: &[String]) -> String {
     format!("Aliases\n{}", aliases.join("\n"))
 }
 
+/// What the alias line under an index draws.
+struct AliasLine<'a> {
+    id: usize,
+    index: &'a str,
+    aliases: &'a [String],
+    radius: Pixels,
+    glyph: Hsla,
+    muted: Hsla,
+    /// Runs a chip's commands. Without it the chips are plain tags.
+    menu: Option<ConsoleMenu>,
+    writes_allowed: bool,
+}
+
 /// The aliases bound to an index as one line of quiet chips, in the icon column's alignment:
 /// the first [`ALIASES_SHOWN`] by name and, when there are more, how many others. Aliases are
 /// plain metadata, so each chip is the kit's neutral outline tag. A chip gives way (and cuts its
-/// name) before the line overflows.
-fn alias_line(
-    id: usize,
-    index: &str,
-    aliases: &[String],
-    radius: Pixels,
-    glyph: Hsla,
-) -> impl IntoElement {
+/// name) before the line overflows. A click on a chip narrows the tree to that alias and its
+/// right-click menu has the rest; `+N` carries the tooltip listing every alias.
+fn alias_line(line: AliasLine<'_>) -> impl IntoElement {
+    let AliasLine {
+        id,
+        index,
+        aliases,
+        radius,
+        glyph,
+        muted,
+        menu,
+        writes_allowed,
+    } = line;
     let others = aliases.len().saturating_sub(ALIASES_SHOWN);
     let tip = SharedString::from(alias_tooltip(aliases));
-    let chips = aliases.iter().take(ALIASES_SHOWN).map(move |alias| {
-        Tag::secondary()
-            .outline()
-            .small()
-            .rounded(radius)
-            .min_w_0()
-            .max_w(rems(10.))
-            .text_xs()
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(SharedString::from(alias.clone())),
-            )
-    });
+    let chips = aliases
+        .iter()
+        .take(ALIASES_SHOWN)
+        .map(move |alias| alias_chip(index, alias, radius, muted, menu.clone(), writes_allowed));
     div()
         .id(("tree-aliases", id))
         .test_support()
@@ -213,7 +225,6 @@ fn alias_line(
         .gap_1p5()
         .min_w_0()
         .overflow_hidden()
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .child(div().size_4().flex_none())
         .child(tree_icon(IconName::Link2).text_color(glyph))
         .child(
@@ -225,9 +236,121 @@ fn alias_line(
                 .gap_1()
                 .overflow_hidden()
                 .children(chips)
-                .children(
-                    (others > 0).then(|| div().flex_none().text_xs().child(format!("+{others}"))),
-                ),
+                .children((others > 0).then(|| {
+                    div()
+                        .id(("tree-aliases-more", id))
+                        .flex_none()
+                        .text_xs()
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(format!("+{others}"))
+                })),
+        )
+}
+
+/// One alias of an index. It is a small target, so it says it is one: a pointer cursor and a
+/// hover fill, and the tooltip names what the click does.
+fn alias_chip(
+    index: &str,
+    alias: &str,
+    radius: Pixels,
+    muted: Hsla,
+    menu: Option<ConsoleMenu>,
+    writes_allowed: bool,
+) -> AnyElement {
+    let tag = Tag::secondary()
+        .outline()
+        .small()
+        .rounded(radius)
+        .min_w_0()
+        .max_w_full()
+        .text_xs()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(SharedString::from(alias.to_string())),
+        );
+    let Some(menu) = menu else {
+        return div()
+            .min_w_0()
+            .max_w(rems(10.))
+            .child(tag)
+            .into_any_element();
+    };
+    let tip = SharedString::from(format!("Show what {alias} points to"));
+    let (click_menu, click_alias) = (menu.clone(), alias.to_string());
+    let (index, name) = (index.to_string(), alias.to_string());
+    div()
+        .id(("tree-alias", row_id(&format!("{index}/{alias}")) as usize))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("Filter by alias {alias}"))
+        .min_w_0()
+        .max_w(rems(10.))
+        .rounded(radius)
+        .cursor_pointer()
+        .hover(|hover| hover.bg(muted.opacity(0.15)))
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .on_click(move |_, window, cx| {
+            // The chip is its own control: the row under it must not see the click.
+            cx.stop_propagation();
+            click_menu(ConsoleOp::FilterByAlias, click_alias.clone(), window, cx);
+        })
+        .child(tag)
+        .context_menu(move |popup, _, _| {
+            alias_menu(popup, &index, &name, writes_allowed, menu.clone())
+        })
+        .into_any_element()
+}
+
+/// The right-click menu of an alias chip. Removing is the only write, and it names the index it
+/// leaves: the alias itself stays on every other index.
+fn alias_menu(
+    popup: PopupMenu,
+    index: &str,
+    alias: &str,
+    writes_allowed: bool,
+    menu: ConsoleMenu,
+) -> PopupMenu {
+    popup
+        .item(
+            PopupMenuItem::new("Filter by alias")
+                .icon(IconName::Search)
+                .on_click(op_handler(
+                    menu.clone(),
+                    ConsoleOp::FilterByAlias,
+                    alias.to_string(),
+                )),
+        )
+        .item(
+            PopupMenuItem::new("Open in Data Browser")
+                .icon(IconName::Table2)
+                .on_click(op_handler(
+                    menu.clone(),
+                    ConsoleOp::OpenBrowser,
+                    alias.to_string(),
+                )),
+        )
+        .item(
+            PopupMenuItem::new("Copy alias name")
+                .icon(IconName::Copy)
+                .on_click(op_handler(
+                    menu.clone(),
+                    ConsoleOp::CopyName,
+                    alias.to_string(),
+                )),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("Remove from index…")
+                .icon(IconName::Unlink)
+                .danger()
+                .disabled(!writes_allowed)
+                .on_click(op_handler(
+                    menu,
+                    ConsoleOp::RemoveAlias(alias.to_string()),
+                    index.to_string(),
+                )),
         )
 }
 
@@ -531,6 +654,40 @@ pub fn search_text(name: &str) -> String {
     format!("GET {name}/_search\n{{\n  \"query\": {{\n    \"match_all\": {{}}\n  }}\n}}\n")
 }
 
+/// What a field's path becomes in the editor when it is inserted at `at`, a byte offset into
+/// `text`. Inside a JSON string the path goes in as it is; anywhere else it is a quoted JSON
+/// string, so the result is a key or a value without the user typing the quotes. A string cannot
+/// span lines, so the text before `at` on its own line decides which of the two it is.
+pub fn field_insertion(text: &str, at: usize, path: &str) -> String {
+    let quoted = serde_json::to_string(path).unwrap_or_else(|_| format!("\"{path}\""));
+    let line_start = text
+        .get(..at)
+        .map_or(0, |head| head.rfind('\n').map_or(0, |n| n + 1));
+    let inside = text.get(line_start..at).is_some_and(is_inside_string);
+    if inside {
+        quoted[1..quoted.len() - 1].to_string()
+    } else {
+        quoted
+    }
+}
+
+/// Whether the end of `prefix`, which starts at the start of a line, is inside a JSON string.
+fn is_inside_string(prefix: &str) -> bool {
+    let (mut inside, mut escaped) = (false, false);
+    for c in prefix.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if inside => escaped = true,
+            '"' => inside = !inside,
+            _ => {}
+        }
+    }
+    inside
+}
+
 /// One visible line of the tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Line {
@@ -550,6 +707,9 @@ enum Line {
     Failed(usize, usize),
     /// A mapping field of an expanded row: slot, row, field.
     Field(usize, usize, usize),
+    /// The first read of the cluster is still running. It is the last line, so nothing above it
+    /// moves when it goes away.
+    Status,
 }
 
 /// What a selected line is, independent of the position it happened to occupy. A relayout
@@ -606,6 +766,8 @@ pub struct Targets {
     /// Whether the row menus offer operations that write to the cluster. Read-only mode turns
     /// them off, and the console checks again when one runs.
     writes_allowed: bool,
+    /// Whether the first read of the cluster is still running, which adds a line saying so.
+    loading: bool,
 }
 
 impl Default for Targets {
@@ -627,6 +789,7 @@ impl Default for Targets {
             pointer_click: None,
             menu: None,
             writes_allowed: true,
+            loading: false,
         };
         t.relayout();
         t
@@ -682,6 +845,17 @@ impl Targets {
     /// menu that was already open when read-only mode was turned on cannot write.
     pub fn set_writes_allowed(&mut self, allowed: bool) {
         self.writes_allowed = allowed;
+    }
+
+    /// Shows or hides the line that says the cluster's first read is running. Returns whether
+    /// anything changed.
+    pub fn set_loading(&mut self, loading: bool) -> bool {
+        if self.loading == loading {
+            return false;
+        }
+        self.loading = loading;
+        self.relayout();
+        true
     }
 
     /// Drops every row, e.g. on disconnect.
@@ -827,6 +1001,7 @@ impl Targets {
     pub fn selected_path(&self) -> Option<SelectedPath<'_>> {
         match self.lines.get(self.selected?.row)? {
             Line::Folder(slot) | Line::Closed(slot) => Some((FOLDERS[*slot], None, None)),
+            Line::Status => None,
             Line::Item(slot, i) => {
                 let row = self.shown[*slot].get(*i)?;
                 Some((FOLDERS[*slot], Some(row.label.as_str()), None))
@@ -912,8 +1087,17 @@ impl Targets {
                 FOLDERS[*slot],
                 self.shown[*slot].get(*i)?.group.as_ref()?.alias.clone(),
             )),
-            Line::Folder(_) | Line::Closed(_) => None,
+            Line::Folder(_) | Line::Closed(_) | Line::Status => None,
         }
+    }
+
+    /// The full path of the mapping field on line `ix`, which Enter or a double click puts in the
+    /// editor. `None` for every other kind of line.
+    pub fn field_path(&self, ix: IndexPath) -> Option<String> {
+        let Line::Field(slot, i, f) = *self.lines.get(ix.row)? else {
+            return None;
+        };
+        Some(self.field_line(slot, i, f)?.path.clone())
     }
 
     /// Enter or click: a folder line opens or closes, a row or a group's alias returns its folder
@@ -938,7 +1122,8 @@ impl Targets {
             Line::Aliases(_, _)
             | Line::Loading(_, _)
             | Line::Failed(_, _)
-            | Line::Field(_, _, _) => None,
+            | Line::Field(_, _, _)
+            | Line::Status => None,
         }
     }
 
@@ -975,6 +1160,7 @@ impl Targets {
         match *self.lines.get(ix.row)? {
             Line::Folder(slot) => Some(Anchor::Folder(slot)),
             Line::Closed(slot) => Some(Anchor::Closed(slot)),
+            Line::Status => None,
             Line::Item(slot, i) => Some(Anchor::Item(slot, self.shown[slot].get(i)?.label.clone())),
             Line::Aliases(slot, i) => Some(Anchor::Aliases(
                 slot,
@@ -1120,6 +1306,9 @@ impl Targets {
                     None => self.lines.push(Line::Loading(slot, row)),
                 }
             }
+        }
+        if self.loading {
+            self.lines.push(Line::Status);
         }
         // A row that was loading has turned into its fields; the row itself is still there.
         self.selected = anchor.and_then(|anchor| {
@@ -1697,9 +1886,35 @@ impl ListDelegate for Targets {
             Line::Aliases(slot, i) => {
                 let r = self.shown[slot].get(i)?;
                 let id = row_id(&format!("{slot}/{}", r.label)) as usize;
-                item(("tree-alias-line", id))
-                    .child(alias_line(id, &r.label, &r.aliases, radius, glyph))
+                item(("tree-alias-line", id)).child(alias_line(AliasLine {
+                    id,
+                    index: &r.label,
+                    aliases: &r.aliases,
+                    radius,
+                    glyph,
+                    muted,
+                    menu: self.menu.clone(),
+                    writes_allowed: self.writes_allowed,
+                }))
             }
+            Line::Status => item(("tree-status", 0)).disabled(true).child(
+                div()
+                    .id("tree-status")
+                    .test_support()
+                    .aria_label("Loading…")
+                    .w_full()
+                    // Every line of the list has one height.
+                    .h(rems(1.75))
+                    .pl_6()
+                    .pr_4()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(Spinner::new().xsmall().color(muted))
+                    .child("Loading…"),
+            ),
             Line::GroupLabel(slot, i) => {
                 let (alias, members) = {
                     let group = self.shown[slot].get(i)?.group.as_ref()?;
@@ -2669,8 +2884,94 @@ mod tests {
             ConsoleOp::OpenConsole,
             ConsoleOp::ToggleFields(Folder::Indices),
             ConsoleOp::ShowSettings,
+            ConsoleOp::FilterByAlias,
+            ConsoleOp::CopyName,
         ] {
             assert!(!op.is_write(), "{op:?}");
         }
+    }
+
+    /// Inside a string the path goes in bare; anywhere else it is a quoted string, so the editor
+    /// ends up with valid JSON either way. `|` marks the caret.
+    #[test]
+    fn a_field_is_quoted_unless_the_caret_is_inside_a_string() {
+        for (text, inserted, expected) in [
+            // Between the quotes of a key or a value.
+            ("{\"match\": {\"|\": 1}}", "user.name", "user.name"),
+            ("{\"match\": {\"us|\": 1}}", "user.name", "user.name"),
+            ("{\"field\": \"|\"}", "user.name", "user.name"),
+            // Between tokens, at the start of a line, after a colon.
+            ("{\n  |\n}", "user.name", "\"user.name\""),
+            ("{\"field\": |}", "user.name", "\"user.name\""),
+            ("|", "user.name", "\"user.name\""),
+            // A closed string earlier on the line does not count; a string on a line above
+            // cannot be open, because JSON strings do not span lines.
+            ("{\"a\": \"b\", |}", "x", "\"x\""),
+            ("{\"a\": \"b\n|}", "x", "\"x\""),
+            // An escaped quote does not close the string.
+            ("{\"a\": \"b\\\"|\"}", "x", "x"),
+            // Characters JSON escapes are escaped either way.
+            ("{\"|\"}", "a\"b\\c", "a\\\"b\\\\c"),
+            ("{|}", "a\"b", "\"a\\\"b\""),
+        ] {
+            let at = text.find('|').expect("caret");
+            let text = text.replacen('|', "", 1);
+            assert_eq!(field_insertion(&text, at, inserted), expected, "{text:?}");
+        }
+    }
+
+    /// An offset that is not a character boundary quotes the path instead of panicking.
+    #[test]
+    fn a_bad_offset_quotes_the_field() {
+        assert_eq!(field_insertion("\u{e9}\"", 1, "a"), "\"a\"");
+        assert_eq!(field_insertion("{}", 99, "a"), "\"a\"");
+    }
+
+    /// Only a field line has a path to insert, and it is the full dotted one.
+    #[test]
+    fn a_field_line_names_its_path() {
+        let mut t = Targets::default();
+        t.set(Folder::Indices, vec![row("logs")]);
+        t.toggle_fields_in(
+            Folder::Indices,
+            "logs",
+            Some(vec![
+                FieldRow::new("user", "object"),
+                FieldRow::new("user.name", "text"),
+                FieldRow::new("user.name.keyword", "keyword"),
+            ]),
+        );
+        assert!(t.toggle_field("logs", "user"));
+        // Consoles, Indices, the row, then the fields.
+        assert_eq!(t.field_path(at(1)), None, "a folder");
+        assert_eq!(t.field_path(at(2)), None, "an index");
+        assert_eq!(t.field_path(at(3)).as_deref(), Some("user"), "an object");
+        assert_eq!(t.field_path(at(4)).as_deref(), Some("user.name"));
+        assert_eq!(t.field_path(at(5)).as_deref(), Some("user.name.keyword"));
+        assert_eq!(t.field_path(at(6)), None, "past the end");
+    }
+
+    /// The first read adds one line at the end of the list; nothing above it moves and the
+    /// selection stays where it was.
+    #[test]
+    fn the_loading_line_is_last_and_inert() {
+        let mut t = Targets::default();
+        t.set(Folder::Indices, vec![row("a")]);
+        t.selected = Some(at(2));
+        let before = t.lines.clone();
+        assert!(t.set_loading(true));
+        assert!(!t.set_loading(true), "already showing");
+        assert_eq!(t.lines[..before.len()], before[..]);
+        assert_eq!(t.lines.last(), Some(&Line::Status));
+        assert_eq!(t.selected, Some(at(2)), "the selection stays on its row");
+        // Selecting the line names nothing and activating it does nothing.
+        let status = at(t.lines.len() - 1);
+        t.selected = Some(status);
+        assert_eq!(t.selected_path(), None);
+        assert_eq!(t.selected_name(), None);
+        assert_eq!(t.activate(status), None);
+        t.selected = Some(at(2));
+        assert!(t.set_loading(false));
+        assert_eq!(t.lines, before);
     }
 }

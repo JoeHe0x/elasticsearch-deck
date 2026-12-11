@@ -218,6 +218,12 @@ impl ClusterMeta {
         }
     }
 
+    /// Wakes the loop that awaits [`ClusterMeta::wanted`], so a refresh runs now instead of on the
+    /// next tick. A wake sent while a refresh is running is kept, and the loop runs once more.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
     /// Records `target` for the next refresh and wakes the loop. Callers that show a mapping
     /// without completing a request — the tree's expanded rows — ask the same way completion
     /// does; a miss is served on the next refresh instead of leaving the callers blank.
