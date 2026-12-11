@@ -17,3 +17,12 @@ serde_json = { version = "1", features = ["preserve_order"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+# 控制 target 体积：dev 不带调试信息（保留增量编译）。
+# 注意：debug = 0 已是全量关闭，下面的 package."*" 覆盖此时是冗余的；
+# 想保留自己代码的行号回溯就把 debug 改成 "line-tables-only"。
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+debug = false
