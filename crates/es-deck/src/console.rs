@@ -4318,8 +4318,9 @@ impl Console {
     }
 
     /// Always-visible commands, in the title bar next to the menus; the same ones are in the menus.
-    /// Only window-level commands live here: layout, saving, history and the safety switch. The
-    /// request's own commands are docked above the request, see [`Self::render_request_toolbar`].
+    /// Only window-level commands live here: layout, saving and the safety switch. History is on
+    /// the rail, next to Settings. The request's own commands are docked above the request, see
+    /// [`Self::render_request_toolbar`].
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Without a connection there is no editor or tree for these commands to act on; leave
         // the connection switcher as the only live control.
@@ -4361,15 +4362,6 @@ impl Console {
                     .disabled(!connected)
                     .tooltip("Save a copy of the editor as a console")
                     .on_click(cx.listener(|this, _, window, cx| this.save_console(window, cx))),
-            )
-            .child(
-                Button::new("history")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Clock)
-                    .disabled(!connected)
-                    .tooltip("History")
-                    .on_click(cx.listener(|this, _, window, cx| this.show_history(window, cx))),
             )
             .child(divider())
             .child({
