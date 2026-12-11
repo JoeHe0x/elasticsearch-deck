@@ -7,10 +7,12 @@
 use std::ops::Range;
 
 use crate::candidate::describe;
-use crate::complete::{Root, body_root, match_endpoint, resolve};
+use crate::complete::{
+    Root, body_root, field_keyed, match_endpoint, resolve, takes_field, target_index,
+};
 use crate::request::{Block, split_blocks};
 use crate::schema::{doc_url, visible};
-use crate::{Endpoint, Index, Prop, Seg, Token, TypeRef, Version, keys};
+use crate::{Endpoint, Fields, Index, Prop, Seg, Token, TypeRef, Version, keys};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -429,6 +431,176 @@ fn join_version(v: Version) -> String {
     v.map(|n| n.to_string()).join(".")
 }
 
+/// An inline annotation: `label` is drawn at byte offset `at` of the text without becoming part
+/// of it. Unlike a hover it needs no pointing, so it serves reading a request at a glance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlayHint {
+    pub at: usize,
+    pub label: String,
+}
+
+/// The longest allowed-values annotation; anything longer would cover more of the line than the
+/// values it explains.
+const MAX_VALUES_HINT: usize = 48;
+/// Enums larger than this say too little in the space of a hint; completion and hover still list them.
+const MAX_VALUES: usize = 4;
+
+/// Annotations for the request text: the mapping type of each field the request names, and the
+/// allowed values of each property whose enum is short enough to spell out.
+///
+/// The type is parenthesized rather than written after a colon (`"title" (text): "x"`), because a
+/// JSON key already has a colon and a second one reads as part of the value. Field annotations
+/// follow the name in a field-keyed clause such as `match`, and follow the value in a slot that
+/// names a field (`"field": "title" (text)`). Nothing is annotated when the mapping does not know
+/// the field, so a request against an index without mappings stays quiet.
+pub fn inlay_hints(
+    index: &Index,
+    text: &str,
+    version: Option<Version>,
+    fields: &dyn Fields,
+) -> Vec<InlayHint> {
+    let mut out = Vec::new();
+    for block in split_blocks(text) {
+        let Some(endpoint) = match_endpoint(index, &block.method, &block.path, version) else {
+            continue;
+        };
+        let mapping = fields.fields(target_index(endpoint, &block.path));
+        for unit in units(text, &block, endpoint) {
+            for tok in keys(&unit.text) {
+                let l = Lookup::of(index, &unit.root, &tok.parent, &tok.name, version);
+                let key_end = unit.base + tok.range.end;
+                // A key under an object the schema keys by field (`match`, `term`, `sort`) names a
+                // mapping field. A user-chosen name elsewhere (`aggs.<name>`) is not a field, even
+                // when it happens to match one.
+                if l.props.is_empty() && l.open {
+                    let parent_types = resolve(index, &unit.root, &tok.parent, version);
+                    if parent_types.iter().any(|t| field_keyed(index, t)) {
+                        if let Some(f) = mapping.iter().find(|f| f.name == tok.name) {
+                            out.push(InlayHint {
+                                at: key_end,
+                                label: format!(" ({})", f.ty),
+                            });
+                        }
+                        continue;
+                    }
+                }
+                let Some(p) = l
+                    .props
+                    .iter()
+                    .find(|p| visible(p.since, version))
+                    .or_else(|| l.props.first())
+                else {
+                    continue;
+                };
+                // A value slot the schema types as a field name (`field`, `sort`, `_source`).
+                let mut path = tok.parent.clone();
+                path.push(Seg::Key(tok.name.clone()));
+                if resolve(index, &unit.root, &path, version)
+                    .iter()
+                    .any(|t| takes_field(t))
+                    && let Some((end, name)) = string_value_at(&unit.text, tok.range.end)
+                    && let Some(f) = mapping.iter().find(|f| f.name == name)
+                {
+                    out.push(InlayHint {
+                        at: unit.base + end,
+                        label: format!(" ({})", f.ty),
+                    });
+                }
+                let Some(values) = allowed_values(index, &p.ty, version) else {
+                    continue;
+                };
+                let label = format!(" ({})", values.join(" | "));
+                if label.len() > MAX_VALUES_HINT {
+                    continue;
+                }
+                if let Some(end) = value_end(&unit.text, tok.range.end) {
+                    out.push(InlayHint {
+                        at: unit.base + end,
+                        label,
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by_key(|h| h.at);
+    out
+}
+
+/// The members of the enum `ty` when the whole set is short enough to be worth showing inline.
+fn allowed_values<'a>(
+    index: &'a Index,
+    ty: &TypeRef,
+    version: Option<Version>,
+) -> Option<Vec<&'a str>> {
+    let TypeRef::Named(name) = ty else {
+        return None;
+    };
+    let members: Vec<&str> = index
+        .enums
+        .get(name)?
+        .iter()
+        .filter(|m| visible(m.since, version))
+        .map(|m| m.name.as_str())
+        .collect();
+    (2..=MAX_VALUES).contains(&members.len()).then_some(members)
+}
+
+/// Where the value for the key ending at `after` starts, if only whitespace sits between the key
+/// and its colon.
+fn value_start(text: &str, after: usize) -> Option<usize> {
+    let rest = text.get(after..)?;
+    let colon = rest.find(':')?;
+    if !rest[..colon].trim().is_empty() {
+        return None;
+    }
+    let tail = &rest[colon + 1..];
+    Some(after + colon + 1 + (tail.len() - tail.trim_start().len()))
+}
+
+/// The end of a scalar value written after the key ending at `after`: a closed string, a number,
+/// or a keyword. Containers and values still being typed have no stable end, so they get `None`.
+fn value_end(text: &str, after: usize) -> Option<usize> {
+    let at = value_start(text, after)?;
+    let first = text.get(at..)?.chars().next()?;
+    if first == '"' {
+        let mut escaped = false;
+        for (i, c) in text[at + 1..].char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => return Some(at + 1 + i + 1),
+                _ => {}
+            }
+        }
+        return None;
+    }
+    if first.is_alphanumeric() || matches!(first, '-' | '+') {
+        return Some(
+            text[at..]
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']'))
+                .map_or(text.len(), |i| at + i),
+        );
+    }
+    None
+}
+
+/// The quoted value for the key ending at `after` and its end offset. Field names carry no escapes
+/// worth unquoting, so one with a backslash is skipped rather than annotated with half a name.
+fn string_value_at(text: &str, after: usize) -> Option<(usize, &str)> {
+    let at = value_start(text, after)?;
+    let body = text.get(at..)?.strip_prefix('"')?;
+    let mut escaped = false;
+    for (i, c) in body.char_indices() {
+        match c {
+            _ if escaped => return None,
+            '\\' => escaped = true,
+            '"' => return Some((at + 1 + i + 1, &body[..i])),
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +649,8 @@ mod tests {
                     vec![
                         Prop::new("match", TypeRef::FieldDict(Box::new(TypeRef::Other))),
                         Prop::new("bool", named("Bool")),
+                        Prop::new("field", TypeRef::Field),
+                        Prop::new("order", named("Order")),
                     ],
                 ),
                 (
@@ -486,6 +660,19 @@ mod tests {
                 ("Action".into(), vec![Prop::new("index", TypeRef::Other)]),
                 ("Free".into(), Vec::new()),
             ]),
+            enums: BTreeMap::from([(
+                "Order".into(),
+                vec![
+                    crate::EnumMember {
+                        name: "asc".into(),
+                        since: None,
+                    },
+                    crate::EnumMember {
+                        name: "desc".into(),
+                        since: None,
+                    },
+                ],
+            )]),
             open: BTreeMap::from([(
                 "Free".into(),
                 OpenKey {
@@ -649,6 +836,83 @@ mod tests {
             doc_url("https://e.co/reference/{branch}/x.html", None),
             "https://e.co/reference/current/x.html"
         );
+    }
+
+    /// Mapping types are annotated after the names the request picks, and a short enum after the
+    /// value; a mapping that does not know a name leaves it unannotated.
+    #[test]
+    fn hints_field_types_and_short_enums() {
+        struct Mapping;
+        impl crate::Fields for Mapping {
+            fn fields(&self, _: &str) -> std::sync::Arc<[crate::Field]> {
+                std::sync::Arc::from([
+                    crate::Field {
+                        name: "title".into(),
+                        ty: "text".into(),
+                        nested: false,
+                    },
+                    crate::Field {
+                        name: "n".into(),
+                        ty: "long".into(),
+                        nested: false,
+                    },
+                ])
+            }
+        }
+        let text = "POST i/_search\n{\"query\":{\"match\":{\"title\":\"x\"},\"field\":\"n\",\"order\":\"asc\"}}";
+        let hints = inlay_hints(&index(), text, None, &Mapping);
+        let token = |at: usize| {
+            let before = &text[..at];
+            let close = before.rfind('"').unwrap();
+            let open = before[..close].rfind('"').unwrap();
+            &text[open..=close]
+        };
+        let got: Vec<(&str, &str)> = hints
+            .iter()
+            .map(|h| (token(h.at), h.label.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("\"title\"", " (text)"),
+                ("\"n\"", " (long)"),
+                ("\"asc\"", " (asc | desc)"),
+            ]
+        );
+
+        // Without a mapping the field hints go, but the schema's own enum hint stays.
+        let without_mapping = inlay_hints(&index(), text, None, &crate::NoFields);
+        let only_enum: Vec<&str> = without_mapping.iter().map(|h| h.label.as_str()).collect();
+        assert_eq!(only_enum, [" (asc | desc)"]);
+
+        // A user-chosen name (`aggs.<name>`) is not a field even when it matches one: only an
+        // object the schema keys by field says its keys are fields.
+        let mut index = index();
+        index.endpoints[0]
+            .body
+            .push(Prop::new("aggs", TypeRef::Dict(Box::new(TypeRef::Other))));
+        let text = "POST i/_search\n{\"aggs\":{\"title\":{}}}";
+        assert!(inlay_hints(&index, text, None, &Mapping).is_empty());
+    }
+
+    #[test]
+    fn hints_never_panic_on_a_prefix() {
+        struct Mapping;
+        impl crate::Fields for Mapping {
+            fn fields(&self, _: &str) -> std::sync::Arc<[crate::Field]> {
+                std::sync::Arc::from([crate::Field {
+                    name: "title".into(),
+                    ty: "text".into(),
+                    nested: false,
+                }])
+            }
+        }
+        let doc = "POST i/_search\n{\"query\":{\"match\":{\"title\":\"x\"}},\"field\":\"t\",\"order\":\"asc\"}\nPOST _bulk\n{\"index\":{}}\n{\"a\":1}\n";
+        let idx = index();
+        for (i, _) in doc.char_indices().chain([(doc.len(), ' ')]) {
+            inlay_hints(&idx, &doc[..i], None, &Mapping);
+            inlay_hints(&idx, &doc[..i], Some([8, 0, 0]), &crate::NoFields);
+        }
     }
 
     #[test]

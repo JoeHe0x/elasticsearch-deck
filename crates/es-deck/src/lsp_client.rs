@@ -7,7 +7,8 @@ use anyhow::{Result, anyhow, bail};
 use es_dsl_core::{Fields, Index, Version};
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
 use lsp_types::{
-    CompletionItem, CompletionResponse, Diagnostic, Hover, Position, PublishDiagnosticsParams,
+    CompletionItem, CompletionResponse, Diagnostic, Hover, InlayHint, Position,
+    PublishDiagnosticsParams,
 };
 use serde_json::{Value, json};
 
@@ -75,6 +76,29 @@ impl LspClient {
         s.hover_at(Position::new(0, 0))?;
         Ok(std::mem::take(&mut s.diagnostics))
     }
+
+    /// Syncs the document and returns its inlay hints over the whole text. Blocks; call it from a
+    /// background task.
+    pub fn inlay_hints(&self, text: String) -> Result<Vec<InlayHint>> {
+        let end = end_position(&text);
+        let mut s = self.0.lock().map_err(|_| anyhow!("lsp session poisoned"))?;
+        s.sync(&text)?;
+        let result = s.request(
+            "textDocument/inlayHint",
+            json!({
+                "textDocument": {"uri": URI},
+                "range": {"start": Position::new(0, 0), "end": end},
+            }),
+        )?;
+        Ok(serde_json::from_value(result)?)
+    }
+}
+
+/// The position just past the end of `text`, in LSP's line and UTF-16 column terms.
+fn end_position(text: &str) -> Position {
+    let line = text.matches('\n').count() as u32;
+    let start = text.rfind('\n').map_or(0, |i| i + 1);
+    Position::new(line, text[start..].encode_utf16().count() as u32)
 }
 
 impl Session {
@@ -169,5 +193,43 @@ mod tests {
             assert_eq!(items[0].label, "query");
         }
         assert!(client.complete("{".into(), at).unwrap().is_empty());
+    }
+
+    #[test]
+    fn inlay_hints_come_through_the_in_process_server() {
+        use es_dsl_core::{EnumMember, Prop, TypeRef};
+        let mut index = sample_index();
+        index.endpoints[0]
+            .body
+            .push(Prop::new("order", TypeRef::Named("Order".into())));
+        index.enums.insert(
+            "Order".into(),
+            ["asc", "desc"]
+                .into_iter()
+                .map(|name| EnumMember {
+                    name: name.into(),
+                    since: None,
+                })
+                .collect(),
+        );
+        let client = LspClient::start(index, None, es_dsl_core::NoFields).unwrap();
+        let hints = client
+            .inlay_hints("POST i/_search\n{\"order\":\"asc\"}".into())
+            .unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].position, Position::new(1, 14));
+        match &hints[0].label {
+            lsp_types::InlayHintLabel::String(label) => assert_eq!(label, " (asc | desc)"),
+            other => panic!("expected a string label, got {other:?}"),
+        }
+    }
+
+    /// The end position counts UTF-16 units, and a trailing newline opens a new, empty line.
+    #[test]
+    fn end_position_table() {
+        assert_eq!(end_position(""), Position::new(0, 0));
+        assert_eq!(end_position("ab"), Position::new(0, 2));
+        assert_eq!(end_position("a\n中😀"), Position::new(1, 3));
+        assert_eq!(end_position("a\n"), Position::new(1, 0));
     }
 }

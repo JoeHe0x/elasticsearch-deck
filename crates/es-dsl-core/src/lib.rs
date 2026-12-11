@@ -11,7 +11,9 @@ mod request;
 mod safety;
 mod schema;
 
-pub use analyze::{Diagnostic, Hover, Severity, diagnostics, doc_link, hover, key_tokens};
+pub use analyze::{
+    Diagnostic, Hover, InlayHint, Severity, diagnostics, doc_link, hover, inlay_hints, key_tokens,
+};
 pub use candidate::{Candidate, Kind, Shape};
 pub use complete::{NoCompletion, candidates_with, complete, complete_with};
 pub use fields::{Field, FieldKind, Fields, NoFields, parse_aliases, parse_mapping, parse_names};

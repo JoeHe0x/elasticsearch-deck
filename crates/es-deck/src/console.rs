@@ -52,7 +52,7 @@ use gpui_kit::{
 };
 
 use crate::appearance::{self, Pref};
-use crate::completion::{LspCompletion, LspHover};
+use crate::completion::{LspCompletion, LspHover, LspInlayHints};
 use crate::connect::{ConnectPanel, Connected, NeedsSecret, row_id};
 use crate::data_browser::DataBrowser;
 use crate::flagged_lines::FlaggedLines;
@@ -3925,6 +3925,7 @@ fn install(state: &mut EditorState, client: &Arc<LspClient>, card: &Entity<Hover
         client: client.clone(),
         card: card.clone(),
     }));
+    lsp.inlay_hint_provider = Some(Rc::new(LspInlayHints(client.clone())));
     lsp.set_completion_highlighter(Rc::new(crate::completion::highlight_subsequence));
 }
 
