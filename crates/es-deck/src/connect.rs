@@ -11,7 +11,7 @@ use es_dsl_core::Version;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dialog::AlertDialog;
+use gpui_kit::component::dialog::{AlertDialog, DialogId};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::notification::Notification;
@@ -96,6 +96,9 @@ pub struct ConnectPanel {
     secret_warning: Option<SharedString>,
     busy: bool,
     saved: Vec<Connection>,
+    /// The dialog this panel is shown in. A successful connect closes that dialog by id, so a
+    /// dialog opened above it in the meantime is left alone.
+    dialog: Option<DialogId>,
 }
 
 impl ConnectPanel {
@@ -125,6 +128,7 @@ impl ConnectPanel {
             editing: None,
             busy: false,
             saved,
+            dialog: None,
             path,
         };
         match panel.saved.first().cloned() {
@@ -133,6 +137,12 @@ impl ConnectPanel {
         }
         panel.load_warning = unreadable;
         panel
+    }
+
+    /// Records the connections dialog this panel was just opened in, so a successful connect can
+    /// close exactly that dialog.
+    pub fn set_dialog(&mut self, id: DialogId) {
+        self.dialog = Some(id);
     }
 
     /// Fills the form. The secret box stays empty, so connecting reuses the keychain entry.
@@ -376,6 +386,9 @@ impl ConnectPanel {
         cx: &mut Context<Self>,
     ) {
         let path = self.path.clone();
+        // Closing by id only touches the dialog that showed this form; `close_dialog` would close
+        // whatever is on top when the request finishes.
+        let dialog = self.dialog;
         self.busy = true;
         (
             self.load_warning,
@@ -421,7 +434,12 @@ impl ConnectPanel {
                         this.editing = Some(done.name.clone());
                         cx.emit(done);
                         if !quiet {
-                            window.close_dialog(cx);
+                            match dialog {
+                                Some(id) => window.close_dialog_by_id(id, cx),
+                                // A panel shown without its own dialog (tests, an inline host)
+                                // keeps the old behavior.
+                                None => window.close_dialog(cx),
+                            }
                         }
                     }
                     Err(e) => this.failed("Could not connect", e, !quiet, window, cx),
