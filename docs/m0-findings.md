@@ -551,3 +551,28 @@ the live check is `crates/es-client/tests/it_cluster.rs`, enabled by the `it-clu
 Not verified: the Docker Compose setup (no Docker daemon was available, so both clusters were
 tarballs); multi-node clusters; Elastic Cloud Serverless and restricted managed services, which may
 hide or reshape `_nodes/stats`; a real large cluster and the UI at that size.
+
+## Left tree: selection, filter and click model (2026-12-11)
+
+- **Selection followed its position, not its row.** Every relayout (expanding a mapping, folding a
+  folder, a filter, a cluster refresh) cleared the delegate's selection, while the kit's list kept
+  its own index and highlight. The crumb went stale and the `List`-scoped shortcuts silently stopped
+  finding a target. `Targets::relayout` now reads an `Anchor` (folder, row label, field path, alias)
+  before rebuilding the lines and looks it up afterwards; a loading line that turns into fields
+  falls back to its row. The console hands the result back with `ListState::set_selected_index`
+  after the actions that move lines.
+- **Click vs Enter.** The kit emits `Confirm` for a click and for Enter with no source field. The
+  tree listens for a pointer release on the list container; a confirm that follows one is the
+  first click and only selects, a second click on the same line within 400 ms opens it, and Enter
+  (no release) opens on the first press. Chevrons stop propagation so their clicks do not count as
+  row clicks; before this, Consoles opened on one click, indices needed two and a folder toggled
+  on one.
+- **Filter.** Matching now includes the aliases bound to a row and the alias a shared run is named
+  after, in addition to the label. While a filter narrows a folder its heading reads `matched/total`.
+  The kit's default empty state is a bare icon; the tree now says `No matches for “…”` and asks for
+  the filter to be cleared. A search highlights its first row without emitting `Select`, so the
+  title-bar crumb is recomputed after each filter change.
+- Tests: 276 `es-deck` tests pass, including a headless click test (one click keeps the folder open,
+  the second closes it), an Enter test, the empty state, and unit tests for anchors, alias matching
+  and counts. Not verified: rendered appearance on a display; match highlighting; searching field
+  names (mappings load lazily, so only loaded rows could be searched); everything outside the tree.
