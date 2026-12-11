@@ -396,6 +396,81 @@ Not verified: no build, test run or rendering was done for this re-check, so the
 0.12 changes (including the `gpui-fast` rasterizer behind the icon findings below) were not reviewed, and the visual
 conclusions in the typography section were taken on 0.12.
 
+## GPUI Kit 0.13.0: doc re-check
+
+The workspace is pinned at `gpui-kit = "=0.13.0"` (commit "es-deck: upgrade to GPUI Kit 0.13"). 0.13.0 was released on
+2026-12-07. The published crate ships no changelog, so the upstream GitHub release notes for `v0.13.0` were used, and the
+API shapes named below were read in the `gpui-kit` / `gpui-base` / `gpui-component` 0.13.0 sources. The upgrade moves the
+base to gpui-pre 0.3.16 and GPUI Fast 0.1.22, tree-sitter to 0.27, and requires Rust 1.100 (the toolchain file already
+pins 1.100.0).
+
+Breaking changes, and what this repo does about them:
+
+- `App::open_window` is asynchronous; `gpui_kit::open_window` returns `Task<Result<(AnyWindowHandle, Entity<V>)>>`.
+  The app spawns the open and reports a failure; the headless tests wait for their window through
+  `crates/es-deck/src/test_support.rs`.
+- `open_dialog` / `open_alert_dialog` return a `DialogId`. Closures that must return `()` end the call with `;`.
+- `TextMark` gained `script`; `BlockNode::Root` gained `align` and `indent`. This repo constructs neither.
+- Custom tree-sitter grammars must build against tree-sitter 0.27. This repo only enables the kit's `tree-sitter`
+  feature and registers no grammar of its own.
+
+Adopted in this repo:
+
+- **Dialogs close by id.** History and Connections both closed "the topmost dialog" after an asynchronous step
+  (`close_dialog`); when another dialog was opened in the meantime, that was the one that closed. Each now keeps the
+  `DialogId` returned by `open_dialog` and calls `close_dialog_by_id` (`crates/es-deck/src/console.rs`,
+  `crates/es-deck/src/connect.rs`). A headless test opens a second dialog while a History pick is queued and checks that
+  it survives.
+- **Undo grouping.** By default the editor coalesces compatible edits regardless of elapsed time, so a whole typing
+  session undoes as one step (`InputBaseState::undo_group_interval`). The console editor and the Data Browser's filter,
+  draft and cell editors set a 300 ms interval after which a new undo step starts.
+- **`ContextMenu::occlude`.** The tree's context menus use it so the click that dismisses a menu does not reach the row
+  underneath.
+- **Grouped column headers.** `TableDelegate::th_bg` tints the header of the result table's field columns by their
+  top-level object (`user.*`, `http.*`) once the table has 12 or more columns, alternating two low-alpha shades over
+  `table_head` (`crates/es-deck/src/hits_table.rs`).
+- **Inlay hints.** `es-dsl-core` now produces `InlayHint`s — the mapping type of each field the request names, and the
+  allowed values of properties whose enum has at most four members; `es-dsl-lsp` answers
+  `textDocument/inlayHint`, advertises it, and cuts the answer to the requested range; the console editor installs an
+  `InlayHintProvider` over the same in-process client (`crates/es-deck/src/completion.rs`, `console.rs`). Field
+  annotations appear after the name in field-keyed clauses (`"title" (text): "x"`) and after the value in slots that
+  name a field (`"field": "title" (text)`); without a mapping they are omitted.
+- **Tooltip slide.** `TooltipDefaults::new().with_move_transition(false)` is installed at startup, so a tooltip that
+  replaces another appears in its own place instead of sliding from the previous one
+  (`crates/es-deck/src/main.rs`).
+
+Relevant to this app, without a code change:
+
+- The text layer no longer panics when a CJK line wraps inside a multi-byte character or next to inline code; the hover
+  card and the documentation page render Markdown for a Chinese UI, so this is a direct fix.
+- Markdown gained numbered footnotes, `<sup>`/`<sub>`, inline `<code>`/`<kbd>`/`<samp>`/`<a href>`/`<ins>`/`<var>`,
+  alignment on HTML blocks, `<dt>`/`<dd>` blocks and a broken-image placeholder.
+- The syntax highlighter gives a buffer's first parse a larger synchronous budget and no debounce, and
+  `SyntaxHighlighter::styles` no longer allocates per token.
+- A virtual list inside a scrolling page takes the wheel; a revealed resizable panel returns at its share and width; a
+  dialog takes focus back when its focused control is removed, so Escape still closes it. The Monitoring page shows its
+  tables inside a scrolling page and the console uses `h_resizable` / `v_resizable`, so the first two apply.
+
+Available but not adopted:
+
+- `TableState::multi_sort` with `TableDelegate::perform_multi_sort`. The result table still sorts by one column;
+  multi-key sorting is a product decision and would need the extra keys in the request's `sort` array.
+- `TableState::frozen_rows`: no table freezes data rows yet.
+- `Table::id` sets an element id for the plain `Table`; `DataTable` still renders a fixed table id, so it does not
+  separate sibling data tables. `TitleBar::window_controls`, `SidebarMenuItem::id`, `SettingsState::query`,
+  `MessageScroller`, `Diff`, `WebView`, `SliderState` and `BarChart` changes are in components this app does not use.
+- Menus and popovers can extend past the window only with GPUI Fast; this app keeps the default gpui-pre backend.
+
+Verification: the 0.13 upgrade and the adopted changes pass `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace --exclude es-deck-schema` (267
+es-deck tests, 50 es-dsl-core tests, 5 es-dsl-lsp tests, plus es-client). `es-deck-schema`'s `completion_cases` needs
+`ES_SPEC_SCHEMA` and was not run.
+
+Not verified: the 0.13 release notes were not reproduced item by item; only the APIs this app uses were read, not the
+full 0.13 diff. Nothing was rendered or interacted with on a real display, so the Markdown, scrolling, resizable,
+header-tint and tooltip changes are known from the source only, and the inlay hints were not seen in the editor.
+Multi-column sorting was not tried.
+
 ## Installer packaging (survey, no code yet)
 
 Today the app ships only as a bare `cargo build --release` binary. Survey order per CLAUDE.md: repo -> GPUI Kit -> standard tooling -> third-party -> hand-written. The repo and GPUI Kit have no packaging support; the options below are third-party cargo subcommands (checked via crates.io and GitHub READMEs on 2026-11-19).
