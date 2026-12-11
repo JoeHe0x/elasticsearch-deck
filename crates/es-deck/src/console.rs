@@ -2538,6 +2538,7 @@ impl Console {
                             },
                         ))
                 })
+                .occlude(true)
                 .into_any_element()
             }));
         // The new-console button stays outside the scrolling strip, so it is still there when the
@@ -5562,6 +5563,7 @@ fn path_text(path: &[es_dsl_core::Seg]) -> String {
 mod tests {
     use super::*;
     use crate::lsp_client::sample_index;
+    use crate::test_support::WaitForWindow as _;
     use gpui_kit::component::ThemeMode;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{TestAppContext, VisualTestContext, WindowVisibility};
@@ -5695,7 +5697,7 @@ mod tests {
                     })
                 })
             })
-            .unwrap();
+            .wait(cx);
         attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let doc = "POST idx/_search\n{\n  \"";
@@ -5770,7 +5772,7 @@ mod tests {
                     })
                 })
             })
-            .unwrap();
+            .wait(cx);
         attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let doc = "POST idx/_search\n{\n  \"";
@@ -5861,7 +5863,7 @@ mod tests {
                     })
                 })
             })
-            .unwrap();
+            .wait(cx);
         attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let doc = "POST idx/_search\n{\n  \n}";
@@ -5972,7 +5974,7 @@ mod tests {
                     })
                 })
             })
-            .unwrap();
+            .wait(cx);
         attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         cx.update_window(window, |_, window, cx| {
@@ -6033,7 +6035,7 @@ mod tests {
                     })
                 })
             })
-            .unwrap();
+            .wait(cx);
         attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let doc = "POST idx/_search\n{\"nope\": 1";
@@ -6155,7 +6157,7 @@ mod tests {
                     })
                 })
             })
-            .unwrap();
+            .wait(cx);
         attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let library = cx.update(|cx| console.read(cx).library.clone());
@@ -6734,7 +6736,7 @@ mod tests {
                     })
                 })
             })
-            .unwrap();
+            .wait(cx);
         attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let library = cx.update(|cx| console.read(cx).library.clone());
@@ -7405,7 +7407,7 @@ mod tests {
                     })
                 })
             })
-            .unwrap();
+            .wait(cx);
         attach_cluster(cx, &opened.1);
         opened
     }
@@ -8511,12 +8513,13 @@ mod tests {
         let client = LspClient::start(documented(), None, es_dsl_core::NoFields).unwrap();
         let (window, console) = cx
             .update(|cx| {
-                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                let index = documented();
+                gpui_kit::open_window(Default::default(), cx, move |window, cx| {
                     let library = cx.new(|_| Library::blank());
                     cx.new(|cx| {
                         Console::new(
                             "",
-                            documented(),
+                            index,
                             client,
                             library,
                             PathBuf::from("unused.json"),
@@ -8526,7 +8529,7 @@ mod tests {
                     })
                 })
             })
-            .unwrap();
+            .wait(cx);
         attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let doc = "POST idx/_search\n{\n  \"query\": {}\n}";
@@ -8623,14 +8626,13 @@ mod tests {
         let connections = dir.join("connections.json");
         let (window, console) = cx
             .update(|cx| {
-                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                let index = documented();
+                gpui_kit::open_window(Default::default(), cx, move |window, cx| {
                     let library = cx.new(|_| Library::blank());
-                    cx.new(|cx| {
-                        Console::new("", documented(), client, library, connections, window, cx)
-                    })
+                    cx.new(|cx| Console::new("", index, client, library, connections, window, cx))
                 })
             })
-            .unwrap();
+            .wait(cx);
         attach_cluster(cx, &console);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         let card = cx.update(|cx| console.read(cx).hover_card.clone());

@@ -27,6 +27,8 @@ mod schema_source;
 mod settings;
 mod surface;
 mod targets;
+#[cfg(test)]
+mod test_support;
 #[cfg(windows)]
 mod tray;
 
@@ -88,10 +90,13 @@ fn main() -> Result<()> {
                     console::Console::new(&draft, index, client, library, connections, window, cx)
                 })
             });
-            if let Err(e) = opened {
-                eprintln!("failed to open window: {e}");
-                cx.quit();
-            }
+            cx.spawn(async move |cx| {
+                if let Err(e) = opened.await {
+                    eprintln!("failed to open window: {e}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
     Ok(())
 }

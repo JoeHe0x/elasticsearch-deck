@@ -1347,6 +1347,7 @@ impl Render for DataBrowser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::WaitForWindow as _;
     use gpui_kit::ElementId;
     use gpui_kit::TestAppContext;
     use gpui_kit::test::TestQueryExt as _;
@@ -1396,7 +1397,7 @@ mod tests {
                     cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
                 })
             })
-            .unwrap();
+            .wait(cx);
         settle(cx);
         first.assert();
         cx.update(|cx| {
@@ -1515,7 +1516,7 @@ mod tests {
                     cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
                 })
             })
-            .unwrap();
+            .wait(cx);
         settle(cx);
         cx.update(|cx| match &browser.read(cx).state {
             State::Failed(m) => assert_eq!(m.as_ref(), "400: Failed to parse query [a:]"),
@@ -1540,7 +1541,7 @@ mod tests {
                     cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
                 })
             })
-            .unwrap();
+            .wait(cx);
         // A refused connection to a closed local port can take a couple of seconds to be reported
         // on Windows, so wait for the request to finish rather than for a fixed time.
         cx.executor().allow_parking();
@@ -1593,7 +1594,7 @@ mod tests {
                     cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
                 })
             })
-            .unwrap();
+            .wait(cx);
         settle(cx);
 
         // Delete row 1 and stage a new document. Both live only in this browser.
@@ -1712,7 +1713,7 @@ mod tests {
                     cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
                 })
             })
-            .unwrap();
+            .wait(cx);
         settle(cx);
 
         // Row 0, the `msg` field: _id, _index, _score come first.
@@ -1818,7 +1819,7 @@ mod tests {
                     cx.new(|cx| DataBrowser::new("logs".into(), client, None, true, window, cx))
                 })
             })
-            .unwrap();
+            .wait(cx);
         settle(cx);
         // A cell can still be read and copied, but not staged.
         cx.update_window(window, |_, window, cx| {

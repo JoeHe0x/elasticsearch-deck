@@ -274,6 +274,7 @@ fn age_label(at: u64, now: u64) -> String {
 mod tests {
     use std::cell::{Cell, RefCell};
 
+    use crate::test_support::WaitForWindow as _;
     use gpui_kit::component::list::{List, ListEvent};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, Entity, Render, TestAppContext, px};
@@ -349,23 +350,26 @@ mod tests {
         cx.update(gpui_kit::init);
         let (old, new) = (entry("a/_search", 10), entry("b/_search", 20));
         let (deleted, confirms) = (Rc::new(RefCell::new(None)), Rc::new(Cell::new(0)));
+        let (open_old, open_new) = (old.clone(), new.clone());
+        let open_deleted = deleted.clone();
+        let open_confirms = confirms.clone();
         let (window, page) = cx
-            .update(|cx| {
-                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            .update(move |cx| {
+                gpui_kit::open_window(Default::default(), cx, move |window, cx| {
                     let list = cx.new(|cx| {
                         let mut delegate = HistoryList::default();
-                        delegate.set([old.clone(), new.clone()].into_iter());
-                        let deleted = deleted.clone();
+                        delegate.set([open_old, open_new].into_iter());
+                        let deleted = open_deleted.clone();
                         delegate.set_on_delete(move |entry, _| {
                             *deleted.borrow_mut() = Some(entry.clone())
                         });
                         ListState::new(delegate, window, cx)
                     });
-                    let confirms = confirms.clone();
+                    let confirms = open_confirms.clone();
                     cx.new(|cx| Page::new(list, confirms, cx))
                 })
             })
-            .unwrap();
+            .wait(cx);
         let list = page.read_with(cx, |page, _| page.list.clone());
         // Newest first, so the row under the test is row 0.
         let (row, button) = (

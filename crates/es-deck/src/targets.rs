@@ -1291,38 +1291,42 @@ impl ListDelegate for Targets {
                                         window,
                                         cx,
                                     )
-                                }),
+                                })
+                                .occlude(true),
                         )
                     }
                     (Some(menu), Folder::Consoles) if label != es_client::saved::AUTO_CONSOLE => {
                         let menu = menu.clone();
-                        entry.child(inner.id(("tree-console", id as usize)).context_menu(
-                            move |popup, _, _| {
-                                let (rename, delete) = (menu.clone(), menu.clone());
-                                let (rename_name, delete_name) = (label.clone(), label.clone());
-                                popup
-                                    .item(PopupMenuItem::new("Rename…").on_click(
-                                        move |_, window, cx| {
-                                            rename(
-                                                ConsoleOp::Rename,
-                                                rename_name.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        },
-                                    ))
-                                    .item(PopupMenuItem::new("Delete").danger().on_click(
-                                        move |_, window, cx| {
-                                            delete(
-                                                ConsoleOp::Delete,
-                                                delete_name.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        },
-                                    ))
-                            },
-                        ))
+                        entry.child(
+                            inner
+                                .id(("tree-console", id as usize))
+                                .context_menu(move |popup, _, _| {
+                                    let (rename, delete) = (menu.clone(), menu.clone());
+                                    let (rename_name, delete_name) = (label.clone(), label.clone());
+                                    popup
+                                        .item(PopupMenuItem::new("Rename…").on_click(
+                                            move |_, window, cx| {
+                                                rename(
+                                                    ConsoleOp::Rename,
+                                                    rename_name.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            },
+                                        ))
+                                        .item(PopupMenuItem::new("Delete").danger().on_click(
+                                            move |_, window, cx| {
+                                                delete(
+                                                    ConsoleOp::Delete,
+                                                    delete_name.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            },
+                                        ))
+                                })
+                                .occlude(true),
+                        )
                     }
                     _ => entry.child(inner),
                 }
