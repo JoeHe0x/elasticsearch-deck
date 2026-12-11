@@ -17,7 +17,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandState};
-use gpui_kit::component::dialog::{AlertDialog, DialogFooter};
+use gpui_kit::component::dialog::{AlertDialog, DialogFooter, DialogId};
 use gpui_kit::component::input::{
     Copy as CopyText, Cut as CutText, Editor, EditorState, Enter, Input, InputEditsEvent,
     InputEvent, InputState, Paste as PasteText, SelectAll, ShowCompletions, ShowHover,
@@ -903,6 +903,9 @@ pub struct Console {
     /// The in-flight catalog read; replaced by the next one.
     catalog: Option<Task<()>>,
     history_list: Entity<ListState<HistoryList>>,
+    /// The History dialog's id while it is open. A pick from its list lands asynchronously, and
+    /// closing by id leaves any dialog opened above it alone.
+    history_dialog: Option<DialogId>,
     view: View,
     /// The window-level page the rail shows. Tabs and the editor belong to `Console` and keep
     /// their state while another page is shown.
@@ -1213,7 +1216,7 @@ impl Console {
                         }
                         _ => {
                             if double {
-                                this.append_request(text, false, cx);
+                                this.append_request(text, None, cx);
                             }
                         }
                     }
@@ -1254,7 +1257,8 @@ impl Console {
                 let entry = list.read(cx).delegate().entry(*ix).cloned();
                 if let Some(e) = entry {
                     let body = e.body.unwrap_or_default();
-                    this.append_request(format!("{} {}\n{body}", e.method, e.path), true, cx);
+                    let dialog = this.history_dialog;
+                    this.append_request(format!("{} {}\n{body}", e.method, e.path), dialog, cx);
                 }
             }
         })
@@ -1308,6 +1312,7 @@ impl Console {
             library,
             catalog: None,
             history_list,
+            history_dialog: None,
             view: View::Table,
             page: Page::default(),
             rail_focus: RailFocus::new(cx),
@@ -2575,10 +2580,15 @@ impl Console {
     }
 
     /// Appends a request to the editor, puts the cursor on its first line and checks the document.
-    /// `close_dialog` also closes the dialog the request was picked from. A Data Browser or the
-    /// Dashboard in front of the editor gives way to the console first; appending to a hidden
-    /// console would look like nothing happened.
-    fn append_request(&mut self, request: String, close_dialog: bool, cx: &mut Context<Self>) {
+    /// `dialog` is the dialog the request was picked from, closed by id once the append runs. A
+    /// Data Browser or the Dashboard in front of the editor gives way to the console first;
+    /// appending to a hidden console would look like nothing happened.
+    fn append_request(
+        &mut self,
+        request: String,
+        dialog: Option<DialogId>,
+        cx: &mut Context<Self>,
+    ) {
         if self.browsers.contains_key(&self.active) {
             self.show_console(cx);
         }
@@ -2590,8 +2600,8 @@ impl Console {
         // inside that event would be refused; the task runs once the event is done.
         cx.spawn(async move |this, cx| {
             let _ = window.update(cx, |_, window, cx| {
-                if close_dialog {
-                    window.close_dialog(cx);
+                if let Some(id) = dialog {
+                    window.close_dialog_by_id(id, cx);
                 }
                 // History can be opened from the Dashboard; the request lands in the console's
                 // editor, so the page holding it must come back or the click is invisible.
@@ -3207,13 +3217,14 @@ impl Console {
         if let Some(copy) = start {
             panel.update(cx, |p, cx| p.start_new(copy, window, cx));
         }
-        window.open_dialog(cx, move |dialog, window, _| {
+        let id = window.open_dialog(cx, move |dialog, window, _| {
             // The list (12rem) plus the form need more than the default 448px, or the two squeeze together.
             dialog
                 .title("Connections")
                 .w(rems(45.).to_pixels(window.rem_size()))
                 .child(panel.clone())
         });
+        self.panel.update(cx, |panel, _| panel.set_dialog(id));
     }
 
     /// Drops the connection: stops refreshing and cancels whatever is in flight.
@@ -3250,7 +3261,7 @@ impl Console {
     pub(crate) fn show_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let list = self.history_list.clone();
         let console = cx.entity();
-        window.open_dialog(cx, move |dialog, window, _| {
+        let dialog = window.open_dialog(cx, move |dialog, window, _| {
             let console = console.clone();
             dialog
                 .title("History")
@@ -3273,6 +3284,7 @@ impl Console {
                     ),
                 )
         });
+        self.history_dialog = Some(dialog);
     }
 
     /// Opens the command palette over a snapshot of the console: what it offers is read once, so
@@ -9842,6 +9854,52 @@ mod tests {
             assert!(
                 window.try_find_by_label("Clear history").is_none(),
                 "the dialog closes"
+            );
+        })
+        .unwrap();
+    }
+
+    /// A pick from History is appended by a queued task. If another dialog is opened before that
+    /// task runs, only History may close; closing the topmost dialog would take the newer one.
+    #[gpui_kit::test]
+    fn a_queued_history_pick_closes_only_the_history_dialog(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let library = cx.update(|cx| console.read(cx).library.clone());
+        let entry = Entry {
+            connection: "c1".into(),
+            method: "GET".into(),
+            path: "_cat/health".into(),
+            body: None,
+            at: 1_700_000_001,
+        };
+        cx.update(|cx| library.update(cx, |library, cx| library.record(entry.clone(), cx)));
+        cx.run_until_parked();
+        let key = format!("{}{}{}{:?}", entry.at, entry.method, entry.path, entry.body);
+        let row = ("history-row", row_id(&key));
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.click("rail-history", cx);
+            window.render_frame(cx);
+            window.click(row, cx);
+            // The append is queued, not run yet. This dialog is on top when it runs.
+            window.open_dialog(cx, |dialog, _, _| {
+                dialog
+                    .title("Above history")
+                    .child(Button::new("above-marker").label("Above marker"))
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("Clear history").is_none(),
+                "History closes by its own id"
+            );
+            assert!(
+                window.try_find_by_label("Above marker").is_some(),
+                "the dialog opened above History stays"
             );
         })
         .unwrap();
