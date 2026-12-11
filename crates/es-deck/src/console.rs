@@ -84,6 +84,10 @@ const CATALOG_EVERY: u32 = 30;
 /// Quiet time after the last keystroke before the document is checked.
 const LINT_DELAY: Duration = Duration::from_millis(400);
 
+/// A pause between edits starts a new undo step. Without a limit, compatible edits coalesce
+/// regardless of elapsed time, so a whole typing session undoes as one.
+const UNDO_GROUP_INTERVAL: Duration = Duration::from_millis(300);
+
 /// The response viewer shows at most this much; the status line says when it cut the body.
 const MAX_SHOWN: usize = 2 * 1024 * 1024;
 
@@ -1025,6 +1029,7 @@ impl Console {
             let mut state = EditorState::new(window, cx)
                 .language("json")
                 .soft_wrap(false)
+                .undo_group_interval(UNDO_GROUP_INTERVAL)
                 .default_value(text.to_string());
             install(&mut state, &client, &hover_card);
             state
