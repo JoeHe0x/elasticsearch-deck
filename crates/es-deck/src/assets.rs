@@ -51,6 +51,7 @@ icon_assets!(
         Type,
         UnfoldVertical,
         Unplug,
+        Waypoints,
         X
     ]
 );
@@ -232,6 +233,7 @@ mod tests {
                 Folder::Consoles,
                 Folder::Indices,
                 Folder::Aliases,
+                Folder::DataStreams,
                 Folder::Nodes,
                 Folder::Templates,
                 Folder::Tasks,

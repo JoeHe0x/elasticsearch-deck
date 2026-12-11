@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use es_client::catalog::{Catalog, Item};
 use es_client::history::Entry;
+use es_client::monitoring::HealthStatus;
 use es_client::saved::{self, Kind, Saved};
 use es_client::{Client, Request};
 use es_dsl_core::Index;
@@ -754,6 +755,8 @@ fn target_rows(
     bound: &HashMap<String, Vec<String>>,
     closed: &[String],
     sizes: &HashMap<String, u64>,
+    health: &HashMap<String, HealthStatus>,
+    docs: &HashMap<String, u64>,
 ) -> (Vec<Row>, Vec<Row>) {
     let closed: HashSet<&str> = closed.iter().map(String::as_str).collect();
     let indices: Vec<&str> = names
@@ -833,6 +836,8 @@ fn target_rows(
                 text: search_text(index),
                 closed: closed.contains(index),
                 size: sizes.get(*index).copied(),
+                health: health.get(*index).copied(),
+                docs: docs.get(*index).copied(),
                 aliases,
                 group,
             }
@@ -1222,9 +1227,11 @@ impl Console {
                         match folder {
                             Folder::Consoles => this.open_console(label, text, cx),
                             // A first click only selects; a second click or Enter opens the
-                            // object. Indices and aliases have a Data Browser; the rest have
-                            // only a request, which belongs in the REST console.
-                            Folder::Indices | Folder::Aliases => this.open_browser(label, cx),
+                            // object. Indices, aliases and data streams have a Data Browser; the
+                            // rest have only a request, which belongs in the REST console.
+                            Folder::Indices | Folder::Aliases | Folder::DataStreams => {
+                                this.open_browser(label, cx)
+                            }
                             _ => this.append_request(text, None, cx),
                         }
                     }
@@ -2104,7 +2111,7 @@ impl Console {
     fn selected_target(&self, cx: &Context<Self>) -> Option<String> {
         let list = self.targets.read(cx);
         match list.delegate().selected_name()? {
-            (Folder::Indices | Folder::Aliases, name) => Some(name),
+            (Folder::Indices | Folder::Aliases | Folder::DataStreams, name) => Some(name),
             _ => None,
         }
     }
@@ -2779,6 +2786,9 @@ impl Console {
             ConsoleOp::OpenBrowser => self.open_browser(name, cx),
             ConsoleOp::OpenConsole => self.open_named(name, cx),
             ConsoleOp::ToggleFields(folder) => self.toggle_fields(folder, &name, window, cx),
+            ConsoleOp::ShowSettings => {
+                self.append_request(format!("GET {name}/_settings\n"), None, cx)
+            }
             ConsoleOp::AddAlias => self.add_alias_dialog(name, window, cx),
             ConsoleOp::RemoveAlias(alias) => self.confirm_remove_alias(name, alias, window, cx),
             ConsoleOp::RemoveAliasEverywhere => {
@@ -3521,6 +3531,10 @@ impl Console {
     /// Reloads everything the tree lists from the cluster.
     fn refresh_tree(&mut self, meta: &es_client::ClusterMeta, cx: &mut Context<Self>) {
         meta.invalidate();
+        // A manual refresh is also the retry for an expanded row whose mapping read failed.
+        for (_, target) in self.targets.read(cx).delegate().expanded_targets() {
+            meta.request(&target);
+        }
         self.load_catalog(cx);
     }
 
@@ -3679,12 +3693,32 @@ impl Console {
                 }
                 // A failed refresh keeps the previous data; the next tick retries.
                 let reached = meta.refresh(&http).await.is_ok();
-                let names = es_dsl_core::Fields::names(&meta);
+                let streams = meta.data_streams();
+                let stream_names: HashSet<&str> =
+                    streams.iter().map(|stream| stream.name.as_str()).collect();
+                // `names` offers data streams too, because they are valid index expressions; the
+                // tree lists them in a folder of their own, not among the indices.
+                let names = es_dsl_core::Fields::names(&meta)
+                    .into_iter()
+                    .filter(|name| !stream_names.contains(name.as_str()))
+                    .collect();
                 let aliases = es_dsl_core::Fields::aliases(&meta);
                 let closed = meta.closed();
                 let sizes = meta.sizes();
+                let health = meta.health();
+                let docs = meta.docs();
                 let bound = meta.bound_aliases();
-                let (indices, aliases) = target_rows(names, &aliases, &bound, &closed, &sizes);
+                let (indices, aliases) =
+                    target_rows(names, &aliases, &bound, &closed, &sizes, &health, &docs);
+                let streams = streams
+                    .into_iter()
+                    .map(|stream| Row {
+                        label: stream.name.clone(),
+                        text: search_text(&stream.name),
+                        health: Some(stream.health).filter(|h| *h != HealthStatus::Unknown),
+                        ..Default::default()
+                    })
+                    .collect();
                 let alive = this.update(cx, |this, cx| {
                     if this.online != reached {
                         this.online = reached;
@@ -3692,14 +3726,19 @@ impl Console {
                     }
                     this.targets.update(cx, |list, cx| {
                         let d = list.delegate_mut();
-                        let mut changed =
-                            d.set(Folder::Indices, indices) | d.set(Folder::Aliases, aliases);
+                        let mut changed = d.set(Folder::Indices, indices)
+                            | d.set(Folder::Aliases, aliases)
+                            | d.set(Folder::DataStreams, streams);
                         // An expanded row shows the mapping the refresh loop fetched. Reading the
                         // cache does not ask for anything, so a failed fetch is retried only when
                         // the user collapses and reopens the row, not on every tick.
                         for (folder, target) in d.expanded_targets() {
                             let fields = meta.cached(&target).map(|fields| field_rows(&fields));
+                            let failed = fields.is_none() && meta.failed(&target);
                             changed |= d.set_fields(folder, &target, fields);
+                            if failed {
+                                changed |= d.set_fields_failed(folder, &target);
+                            }
                         }
                         if changed {
                             cx.notify();
@@ -4036,7 +4075,7 @@ impl Console {
             );
             if let Some(label) = crumb.label {
                 steps.push(match crumb.folder {
-                    Folder::Indices | Folder::Aliases => self
+                    Folder::Indices | Folder::Aliases | Folder::DataStreams => self
                         .render_target_crumb(label.to_string(), cx)
                         .into_any_element(),
                     _ => context_crumb("crumb-row", crumb.folder.icon(), label, muted)
@@ -5636,7 +5675,10 @@ mod tests {
         ]);
         let closed = vec!["archived".to_string()];
         let sizes = HashMap::from([("logs-1".to_string(), 100), ("logs-2".to_string(), 200)]);
-        let (indices, alias_rows) = target_rows(names, &aliases, &bound, &closed, &sizes);
+        let health = HashMap::from([("logs-1".to_string(), HealthStatus::Green)]);
+        let docs = HashMap::from([("logs-2".to_string(), 42)]);
+        let (indices, alias_rows) =
+            target_rows(names, &aliases, &bound, &closed, &sizes, &health, &docs);
         let labels: Vec<&str> = indices.iter().map(|row| row.label.as_str()).collect();
         assert_eq!(labels, ["logs-1", "logs-2", "orders", "archived"]);
 
@@ -5648,6 +5690,9 @@ mod tests {
             "the group alias is not repeated as a chip"
         );
         assert_eq!(indices[0].size, Some(100));
+        assert_eq!(indices[0].health, Some(HealthStatus::Green));
+        assert_eq!(indices[0].docs, None);
+        assert_eq!(indices[1].docs, Some(42));
 
         let last = indices[1].group.as_ref().expect("logs-2 joins the run");
         assert_eq!(last.alias, "logs");
@@ -5667,7 +5712,15 @@ mod tests {
         let bound = HashMap::from([("logs-1".to_string(), vec!["logs".to_string()])]);
         let closed = Vec::new();
         let sizes = HashMap::from([("logs-1".to_string(), 100)]);
-        let (indices, _) = target_rows(names, &aliases, &bound, &closed, &sizes);
+        let (indices, _) = target_rows(
+            names,
+            &aliases,
+            &bound,
+            &closed,
+            &sizes,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert_eq!(indices.len(), 1);
         assert_eq!(indices[0].label, "logs-1");
         assert!(indices[0].group.is_none());
@@ -5685,7 +5738,15 @@ mod tests {
             ("logs-2".to_string(), vec!["logs".to_string()]),
         ]);
         let closed = vec!["logs-2".to_string()];
-        let (indices, _) = target_rows(names, &aliases, &bound, &closed, &HashMap::new());
+        let (indices, _) = target_rows(
+            names,
+            &aliases,
+            &bound,
+            &closed,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert_eq!(indices.len(), 2);
         assert!(indices.iter().all(|row| row.group.is_none()));
         assert_eq!(indices[0].aliases, ["logs"]);
@@ -5708,6 +5769,8 @@ mod tests {
             &bound,
             &[],
             &HashMap::from([("a".to_string(), 1), ("z".to_string(), 1)]),
+            &HashMap::new(),
+            &HashMap::new(),
         );
         let labels: Vec<&str> = indices.iter().map(|row| row.label.as_str()).collect();
         assert_eq!(labels, ["a", "z", "m"]);
@@ -8228,14 +8291,31 @@ mod tests {
             assert_eq!(menu.find(0usize).label(), Some("Open in Data Browser"));
             assert_eq!(menu.find(1usize).label(), Some("Open in REST Console"));
             assert_eq!(menu.find(3usize).label(), Some("Show mapping"));
-            assert_eq!(menu.find(5usize).label(), Some("Add alias…"));
-            assert_eq!(menu.find(6usize).label(), Some("Remove alias"));
-            assert_eq!(menu.find(8usize).label(), Some("Close index…"));
+            assert_eq!(menu.find(4usize).label(), Some("Show settings"));
+            assert_eq!(menu.find(6usize).label(), Some("Add alias…"));
+            assert_eq!(menu.find(7usize).label(), Some("Remove alias"));
+            assert_eq!(menu.find(9usize).label(), Some("Close index…"));
             // An enabled item reports no disabled state at all.
-            assert_ne!(menu.find(5usize).disabled(), Some(true));
-            assert_ne!(menu.find(8usize).disabled(), Some(true));
+            assert_ne!(menu.find(6usize).disabled(), Some(true));
+            assert_ne!(menu.find(9usize).disabled(), Some(true));
         })
         .unwrap();
+    }
+
+    /// Settings are a read, so the row menu can show them without a connection write.
+    #[gpui_kit::test]
+    fn show_settings_puts_the_index_settings_request_in_the_editor(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            console.update(cx, |this, cx| {
+                this.run_tree_op(ConsoleOp::ShowSettings, "logs-1".into(), window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let text = cx.update(|cx| console.read(cx).editor.read(cx).value().to_string());
+        assert!(text.contains("GET logs-1/_settings"), "{text}");
     }
 
     /// Read-only mode greys the writes out in the row menu.
@@ -8269,9 +8349,10 @@ mod tests {
             let menu = window.within("popup-menu");
             // The mapping is a read and stays available.
             assert_ne!(menu.find(3usize).disabled(), Some(true));
-            assert_eq!(menu.find(5usize).disabled(), Some(true));
+            assert_ne!(menu.find(4usize).disabled(), Some(true));
             assert_eq!(menu.find(6usize).disabled(), Some(true));
-            assert_eq!(menu.find(8usize).disabled(), Some(true));
+            assert_eq!(menu.find(7usize).disabled(), Some(true));
+            assert_eq!(menu.find(9usize).disabled(), Some(true));
         })
         .unwrap();
     }

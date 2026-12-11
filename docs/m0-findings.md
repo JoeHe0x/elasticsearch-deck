@@ -576,3 +576,30 @@ hide or reshape `_nodes/stats`; a real large cluster and the UI at that size.
   the second closes it), an Enter test, the empty state, and unit tests for anchors, alias matching
   and counts. Not verified: rendered appearance on a display; match highlighting; searching field
   names (mappings load lazily, so only loaded rows could be searched); everything outside the tree.
+
+## Left tree: index facts, data streams and mapping failures (2026-12-11)
+
+- **Index facts ride on the listing that was already read.** `_cat/indices` now asks for `health`
+  and `docs.count` beside `status` and `store.size`, so the tree gained a health dot, a document
+  count badge and the size it already had without another round trip. A closed index reports no
+  health and no document count, and those are left absent rather than painted as unknown.
+- **Data streams are a folder of their own.** `GET _data_stream` supplies the names and their
+  status, read once per metadata TTL with the index names. A cluster older than 7.9, or a user
+  without the privilege, returns 403/404 for it; the read is optional, keeps the previous list and
+  never fails the index refresh. Data streams join `Fields::names`, because they are valid index
+  expressions for completion (PRD A5); the tree filters them out of Indices before building rows.
+  Their rows expand to the mapping like an index row, open in the Data Browser, and start folded.
+- **Settings.** An index row's menu gained `Show settings`, which appends `GET <index>/_settings`
+  to the REST console. It is a read, so read-only mode keeps it enabled. Data stream rows do not
+  offer it.
+- **A failed mapping read no longer loads forever.** `ClusterMeta` records a target whose
+  `_mapping` read returned a non-200 or failed; the tree draws `Could not load fields` with a
+  retry hint instead of `Loading fields…`. Collapsing and reopening the row asks again, and a
+  later success replaces the line with the fields. A manual refresh also re-requests the mappings
+  of expanded rows.
+- Tests: 281 `es-deck` tests, 97 `es-client` tests. Added parse tests for health, document counts
+  and data streams, optional-failure tests for `_data_stream`, a failed-mapping test, and tree
+  tests for the failed line, data stream expansion, count formatting and the settings request.
+- Not verified: a live cluster with restricted `_cat/indices` columns or `_data_stream`; the
+  rendered health dot and badge layout in a narrow sidebar; data stream row ordering against a
+  large stream list.
