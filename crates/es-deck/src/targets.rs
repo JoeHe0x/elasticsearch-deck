@@ -1,6 +1,7 @@
 //! The connection's tree: saved items and cluster objects as filterable, collapsible folders.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
@@ -490,6 +491,26 @@ enum Line {
     Field(usize, usize, usize),
 }
 
+/// What a selected line is, independent of the position it happened to occupy. A relayout
+/// rebuilds `lines`, so the index path alone would point at whatever line moved into its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Anchor {
+    Folder(usize),
+    Closed(usize),
+    Item(usize, String),
+    Aliases(usize, String),
+    GroupLabel(usize, String),
+    Loading(usize, String),
+    Field(usize, String, String),
+}
+
+/// How long a pointer release may precede the confirm it causes. The list emits one confirm for
+/// a click and another for Enter, so the release is what tells the two apart.
+const POINTER_CONFIRM: Duration = Duration::from_millis(500);
+
+/// Two clicks on the same line within this time open it; the first only selects.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
 /// The tree is one flat list: a folder line followed by its rows while it is open. The kit's list
 /// draws no header for an empty section, so real sections would make a collapsed folder vanish.
 pub struct Targets {
@@ -512,7 +533,10 @@ pub struct Targets {
     /// Object fields opened inside an expanded row, by slot, row label and full path.
     expanded_fields: HashSet<(usize, String, String)>,
     /// The last activated line and when, to tell a double click from two clicks.
-    last_click: Option<(usize, std::time::Instant)>,
+    last_click: Option<(usize, Instant)>,
+    /// When the pointer was last released over the list. A confirm that follows soon after is a
+    /// click; one without a release is the keyboard, which always opens.
+    pointer_click: Option<Instant>,
     menu: Option<ConsoleMenu>,
     /// Whether the row menus offer operations that write to the cluster. Read-only mode turns
     /// them off, and the console checks again when one runs.
@@ -534,6 +558,7 @@ impl Default for Targets {
             fields: HashMap::new(),
             expanded_fields: HashSet::new(),
             last_click: None,
+            pointer_click: None,
             menu: None,
             writes_allowed: true,
         };
@@ -702,20 +727,6 @@ impl Targets {
         matches!(FOLDERS[slot], Folder::Indices | Folder::Aliases)
     }
 
-    /// The selected row of a folder; a selected folder line, alias line, group label or field
-    /// gives `None`.
-    pub fn selected(&self) -> Option<(Folder, &Row)> {
-        match self.lines.get(self.selected?.row)? {
-            Line::Item(slot, i) => Some((FOLDERS[*slot], self.shown[*slot].get(*i)?)),
-            Line::Folder(_)
-            | Line::Closed(_)
-            | Line::Aliases(_, _)
-            | Line::GroupLabel(_, _)
-            | Line::Loading(_, _)
-            | Line::Field(_, _, _) => None,
-        }
-    }
-
     /// The selected line as the title bar names it: its folder, the row's label, and for a field
     /// line the field's name and type. A folder line has neither name, so selecting `Nodes` reads
     /// as the folder alone.
@@ -746,14 +757,66 @@ impl Targets {
         }
     }
 
-    /// Whether this activation of the line follows another one on it within the double-click time.
-    pub fn double_click(&mut self, ix: IndexPath) -> bool {
-        let now = std::time::Instant::now();
-        let double = self.last_click.is_some_and(|(row, at)| {
-            row == ix.row && now.duration_since(at) < std::time::Duration::from_millis(400)
-        });
+    /// Records that the next confirm comes from a pointer release rather than the keyboard. The
+    /// list emits the same event for both, and only a click may be a select-only first click.
+    pub fn note_pointer_click(&mut self) {
+        self.pointer_click = Some(Instant::now());
+    }
+
+    /// Whether this confirm opens the line. Enter always does: the keyboard has no second
+    /// gesture. A pointer click only selects the first time; a second click on the same line
+    /// within the double-click interval opens it.
+    pub fn activation(&mut self, ix: IndexPath) -> bool {
+        let now = Instant::now();
+        let pointer = self
+            .pointer_click
+            .take()
+            .is_some_and(|at| now.duration_since(at) < POINTER_CONFIRM);
+        if !pointer {
+            self.last_click = None;
+            return true;
+        }
+        let double = self
+            .last_click
+            .is_some_and(|(row, at)| row == ix.row && now.duration_since(at) < DOUBLE_CLICK);
         self.last_click = (!double).then_some((ix.row, now));
         double
+    }
+
+    /// The count on a folder heading: the total, or the matches out of the total while a filter
+    /// is narrowing the tree. The slash keeps the heading from reading as if the folder shrank.
+    fn folder_count(&self, slot: usize) -> String {
+        let shown = self.shown[slot].len();
+        let total = self.all[slot].len();
+        if self.query.trim().is_empty() || shown == total {
+            total.to_string()
+        } else {
+            format!("{shown}/{total}")
+        }
+    }
+
+    /// The line the list should highlight, as the list addresses it. Relayouts move lines, so
+    /// the app hands this back to the list after a structural change.
+    pub fn selected_index(&self) -> Option<IndexPath> {
+        self.selected
+    }
+
+    /// The folder and name the shortcuts act on. A field or alias line belongs to the index above
+    /// it, and a group label names its alias, so selecting any of them still has a target.
+    pub fn selected_name(&self) -> Option<(Folder, String)> {
+        match self.lines.get(self.selected?.row)? {
+            Line::Item(slot, i) | Line::Aliases(slot, i) | Line::Loading(slot, i) => {
+                Some((FOLDERS[*slot], self.shown[*slot].get(*i)?.label.clone()))
+            }
+            Line::Field(slot, i, _) => {
+                Some((FOLDERS[*slot], self.shown[*slot].get(*i)?.label.clone()))
+            }
+            Line::GroupLabel(slot, i) => Some((
+                FOLDERS[*slot],
+                self.shown[*slot].get(*i)?.group.as_ref()?.alias.clone(),
+            )),
+            Line::Folder(_) | Line::Closed(_) => None,
+        }
     }
 
     /// Enter or click: a folder line opens or closes, a row or a group's alias returns its folder
@@ -807,6 +870,70 @@ impl Targets {
         self.closed_open || !self.query.trim().is_empty()
     }
 
+    /// What the line at `ix` is, so [`Targets::relayout`] can put the selection back on it.
+    fn anchor(&self, ix: IndexPath) -> Option<Anchor> {
+        match *self.lines.get(ix.row)? {
+            Line::Folder(slot) => Some(Anchor::Folder(slot)),
+            Line::Closed(slot) => Some(Anchor::Closed(slot)),
+            Line::Item(slot, i) => Some(Anchor::Item(slot, self.shown[slot].get(i)?.label.clone())),
+            Line::Aliases(slot, i) => Some(Anchor::Aliases(
+                slot,
+                self.shown[slot].get(i)?.label.clone(),
+            )),
+            Line::Loading(slot, i) => Some(Anchor::Loading(
+                slot,
+                self.shown[slot].get(i)?.label.clone(),
+            )),
+            Line::GroupLabel(slot, i) => Some(Anchor::GroupLabel(
+                slot,
+                self.shown[slot].get(i)?.group.as_ref()?.alias.clone(),
+            )),
+            Line::Field(slot, i, f) => {
+                let row = self.shown[slot].get(i)?;
+                let field = self.fields.get(&(slot, row.label.clone()))?.get(f)?;
+                Some(Anchor::Field(slot, row.label.clone(), field.path.clone()))
+            }
+        }
+    }
+
+    /// The line `anchor` moved to, or `None` when the row, field or folder it names is gone.
+    fn locate(&self, anchor: &Anchor) -> Option<IndexPath> {
+        self.lines
+            .iter()
+            .position(|line| match (line, anchor) {
+                (Line::Folder(slot), Anchor::Folder(found)) => slot == found,
+                (Line::Closed(slot), Anchor::Closed(found)) => slot == found,
+                (Line::Item(slot, i), Anchor::Item(found, label))
+                | (Line::Aliases(slot, i), Anchor::Aliases(found, label))
+                | (Line::Loading(slot, i), Anchor::Loading(found, label)) => {
+                    slot == found
+                        && self.shown[*slot]
+                            .get(*i)
+                            .is_some_and(|row| row.label.as_str() == label.as_str())
+                }
+                (Line::GroupLabel(slot, i), Anchor::GroupLabel(found, alias)) => {
+                    slot == found
+                        && self.shown[*slot]
+                            .get(*i)
+                            .and_then(|row| row.group.as_ref())
+                            .is_some_and(|group| group.alias.as_str() == alias.as_str())
+                }
+                (Line::Field(slot, i, f), Anchor::Field(found, label, path)) => {
+                    slot == found
+                        && self.shown[*slot]
+                            .get(*i)
+                            .is_some_and(|row| row.label.as_str() == label.as_str())
+                        && self
+                            .fields
+                            .get(&(*slot, label.clone()))
+                            .and_then(|fields| fields.get(*f))
+                            .is_some_and(|line| line.path.as_str() == path.as_str())
+                }
+                _ => false,
+            })
+            .map(IndexPath::new)
+    }
+
     fn refilter(&mut self) {
         self.shown = self.all.clone().map(|rows| {
             let mut rows = matching(rows, &self.query);
@@ -820,6 +947,9 @@ impl Targets {
     }
 
     fn relayout(&mut self) {
+        // The selection belongs to a row, field or folder, not to the position it had. Read its
+        // anchor before the lines move, then follow it through the new layout.
+        let anchor = self.selected.and_then(|ix| self.anchor(ix));
         self.lines.clear();
         // Re-flatten the open part of every expanded mapping; rows without a tree keep loading.
         let keys: Vec<(usize, String)> = self.expanded.iter().cloned().collect();
@@ -880,15 +1010,37 @@ impl Targets {
                 }
             }
         }
-        self.selected = None;
+        // A row that was loading has turned into its fields; the row itself is still there.
+        self.selected = anchor.and_then(|anchor| {
+            let fallback = match &anchor {
+                Anchor::Loading(slot, label) => Some(Anchor::Item(*slot, label.clone())),
+                _ => None,
+            };
+            self.locate(&anchor)
+                .or_else(|| fallback.and_then(|anchor| self.locate(&anchor)))
+        });
     }
 }
 
-/// Case-insensitive substring match on the label; an empty query keeps everything.
+/// Case-insensitive substring match on the label or one of its aliases; an empty query keeps
+/// everything.
 fn matching(rows: Vec<Row>, query: &str) -> Vec<Row> {
     let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return rows;
+    }
     rows.into_iter()
-        .filter(|r| r.label.to_lowercase().contains(&q))
+        .filter(|row| {
+            row.label.to_lowercase().contains(&q)
+                || row
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.to_lowercase().contains(&q))
+                || row
+                    .group
+                    .as_ref()
+                    .is_some_and(|group| group.alias.to_lowercase().contains(&q))
+        })
         .collect()
 }
 
@@ -1046,6 +1198,56 @@ impl ListDelegate for Targets {
         self.lines.len()
     }
 
+    /// The list has no lines only while a filter matches nothing (Consoles keeps the tree
+    /// non-empty otherwise), so say that instead of leaving a bare icon with no explanation.
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        let (title, detail) = if self.query.trim().is_empty() {
+            (
+                "Nothing here yet".to_string(),
+                "The cluster listed no objects.".to_string(),
+            )
+        } else {
+            (
+                format!("No matches for “{}”", self.query.trim()),
+                "Clear the filter to see everything.".to_string(),
+            )
+        };
+        let theme = cx.theme();
+        div()
+            .id("tree-empty")
+            .test_support()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .px_4()
+            .child(
+                Icon::new(IconName::Search)
+                    .size_8()
+                    .text_color(theme.muted_foreground.opacity(0.6)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_center()
+                    .text_color(theme.foreground)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_center()
+                    .text_color(theme.muted_foreground)
+                    .child(detail),
+            )
+    }
+
     fn render_item(
         &mut self,
         ix: IndexPath,
@@ -1121,7 +1323,7 @@ impl ListDelegate for Targets {
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child(self.shown[slot].len().to_string())
+                                .child(self.folder_count(slot))
                         })),
                 )
             }
@@ -1170,6 +1372,7 @@ impl ListDelegate for Targets {
                 let open = self.expanded.contains(&(slot, label.clone()));
                 let writes_allowed = self.writes_allowed;
                 let toggle = self.menu.clone();
+                let owner = cx.entity();
                 let chevron = div()
                     .size_4()
                     .flex_none()
@@ -1179,6 +1382,7 @@ impl ListDelegate for Targets {
                     .children(expandable.then(|| {
                         let (menu, name, open, folder) =
                             (toggle, label.clone(), open, FOLDERS[slot]);
+                        let owner = owner.clone();
                         div()
                             .id(("tree-expand", id as usize))
                             .test_support()
@@ -1195,6 +1399,14 @@ impl ListDelegate for Targets {
                             .cursor_pointer()
                             .hover(|hover| hover.bg(muted.opacity(0.15)))
                             .on_click(move |_, window, cx| {
+                                // The chevron is its own control: a click here must not count as
+                                // a click on the row, or two quick expands would open the index.
+                                // It still selects the row, the way a tree's disclosure does.
+                                cx.stop_propagation();
+                                owner.update(cx, |list, cx| {
+                                    list.set_selected_index(Some(ix), window, cx);
+                                    cx.notify();
+                                });
                                 if let Some(menu) = &menu {
                                     menu(ConsoleOp::ToggleFields(folder), name.clone(), window, cx);
                                 }
@@ -1421,9 +1633,17 @@ impl ListDelegate for Targets {
                             .rounded(radius)
                             .cursor_pointer()
                             .hover(|hover| hover.bg(muted.opacity(0.15)))
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
                                 list.update(cx, |list, cx| {
+                                    // A disclosure click selects its field line as well, so the
+                                    // title bar names the depth the user is working at.
+                                    list.set_selected_index(Some(ix), window, cx);
                                     list.delegate_mut().toggle_field(&row, &path);
+                                    // The click toggled a row that may be selected; keep the
+                                    // list's highlight on the line the delegate still names.
+                                    let selected = list.delegate().selected_index();
+                                    list.set_selected_index(selected, window, cx);
                                     cx.notify();
                                 });
                             })
@@ -1557,7 +1777,11 @@ mod tests {
             t.selected_path(),
             Some((Folder::Indices, Some("logs-1"), None))
         );
-        assert_eq!(t.selected(), None);
+        assert_eq!(
+            t.selected_name(),
+            Some((Folder::Indices, "logs-1".into())),
+            "the alias line belongs to its index"
+        );
         assert_eq!(t.activate(at(3)), None);
     }
 
@@ -1629,6 +1853,38 @@ mod tests {
         assert!(matching(rows, "zzz").is_empty());
     }
 
+    /// A row is found by any alias bound to it, including the alias a run is named after.
+    #[test]
+    fn a_filter_matches_aliases_as_well_as_the_row_name() {
+        let bound = Row {
+            aliases: vec!["logs".into()],
+            ..row("logs-1")
+        };
+        let grouped = Row {
+            group: Some(Group {
+                alias: "events".into(),
+                members: vec!["a".into(), "b".into()],
+            }),
+            ..row("a")
+        };
+        let rows = vec![bound, grouped, row("metrics")];
+        assert_eq!(
+            matching(rows.clone(), "logs")
+                .iter()
+                .map(|r| &r.label)
+                .collect::<Vec<_>>(),
+            ["logs-1"]
+        );
+        assert_eq!(
+            matching(rows.clone(), "EVENT")
+                .iter()
+                .map(|r| &r.label)
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert!(matching(rows, "nothing").is_empty());
+    }
+
     #[test]
     fn only_folders_with_rows_show_and_only_the_indices_start_open() {
         let mut t = Targets::default();
@@ -1647,13 +1903,18 @@ mod tests {
     }
 
     #[test]
-    fn a_second_activation_of_the_same_line_is_a_double_click() {
+    fn a_second_click_on_the_same_line_opens_it() {
         let mut t = Targets::default();
-        assert!(!t.double_click(at(1)));
-        assert!(t.double_click(at(1)));
-        assert!(!t.double_click(at(1)), "a third click starts over");
-        assert!(!t.double_click(at(2)));
-        assert!(!t.double_click(at(1)), "another line resets it");
+        // Enter arrives without a pointer release and opens on the first press.
+        assert!(t.activation(at(1)));
+        t.note_pointer_click();
+        assert!(!t.activation(at(1)), "the first click only selects");
+        t.note_pointer_click();
+        assert!(t.activation(at(1)), "the second click opens");
+        t.note_pointer_click();
+        assert!(!t.activation(at(1)), "a third click starts over");
+        t.note_pointer_click();
+        assert!(!t.activation(at(2)), "another line resets it");
     }
 
     #[test]
@@ -1681,6 +1942,111 @@ mod tests {
         assert_eq!(t.selected_path(), Some((Folder::Nodes, Some("n1"), None)));
         t.selected = None;
         assert_eq!(t.selected_path(), None);
+    }
+
+    /// A relayout rebuilds the lines; the selection has to follow its row, not its old index.
+    #[test]
+    fn a_relayout_keeps_the_selected_row() {
+        let mut t = Targets::default();
+        t.set(Folder::Indices, vec![row("logs")]);
+        // Lines: the Consoles heading, the Indices heading, then the index.
+        t.selected = Some(at(2));
+        t.toggle_fields_in(
+            Folder::Indices,
+            "logs",
+            Some(vec![
+                field("access", "object"),
+                field("access.token", "keyword"),
+            ]),
+        );
+        assert_eq!(t.selected, Some(at(2)), "the index keeps its line");
+        assert_eq!(
+            t.selected_path(),
+            Some((Folder::Indices, Some("logs"), None))
+        );
+
+        // Selecting the object field and opening it moves no line above the field.
+        t.selected = Some(at(3));
+        assert_eq!(t.selected_name(), Some((Folder::Indices, "logs".into())));
+        assert!(t.toggle_field("logs", "access"));
+        assert_eq!(t.selected, Some(at(3)), "the field keeps its line");
+
+        // Collapsing the row removes the field it selected.
+        t.toggle_fields_in(Folder::Indices, "logs", None);
+        assert_eq!(t.selected, None, "a line that is gone takes the selection");
+    }
+
+    /// When the selected loading line turns into fields, the selection returns to its row rather
+    /// than disappearing with the placeholder.
+    #[test]
+    fn a_loading_line_becomes_its_row() {
+        let mut t = Targets::default();
+        t.set(Folder::Indices, vec![row("logs")]);
+        t.toggle_fields_in(Folder::Indices, "logs", None);
+        // Consoles, Indices, the row, then the loading line.
+        t.selected = Some(at(3));
+        assert!(t.set_fields(Folder::Indices, "logs", Some(vec![field("msg", "text")])));
+        assert_eq!(t.selected, Some(at(2)));
+        assert_eq!(
+            t.selected_path(),
+            Some((Folder::Indices, Some("logs"), None))
+        );
+    }
+
+    /// A folder heading keeps the selection when its rows are shown or hidden under it.
+    #[test]
+    fn collapsing_a_folder_keeps_its_heading_selected() {
+        let mut t = Targets::default();
+        t.set(Folder::Indices, vec![row("logs")]);
+        t.selected = Some(at(1));
+        assert_eq!(t.activate(at(1)), None, "the folder closes");
+        assert_eq!(t.selected, Some(at(1)));
+        assert_eq!(t.selected_path(), Some((Folder::Indices, None, None)));
+    }
+
+    /// The shortcuts act on the index that owns a field or alias line.
+    #[test]
+    fn a_field_or_alias_line_names_its_index() {
+        let mut t = Targets::default();
+        let bound = Row {
+            aliases: vec!["logs".into()],
+            ..row("logs-1")
+        };
+        t.set(Folder::Indices, vec![bound]);
+        t.toggle_fields_in(Folder::Indices, "logs-1", Some(vec![field("msg", "text")]));
+        // Consoles, Indices, the row, its alias line, its field.
+        t.selected = Some(at(3));
+        assert_eq!(
+            t.selected_name(),
+            Some((Folder::Indices, "logs-1".into())),
+            "the alias line belongs to its index"
+        );
+        t.selected = Some(at(4));
+        assert_eq!(
+            t.selected_name(),
+            Some((Folder::Indices, "logs-1".into())),
+            "the field line belongs to its index"
+        );
+        t.selected = Some(at(1));
+        assert_eq!(t.selected_name(), None, "a folder heading has no target");
+    }
+
+    /// While filtering, a heading counts what matched out of what the folder holds.
+    #[test]
+    fn a_folder_count_shows_matches_out_of_the_total() {
+        let mut t = Targets::default();
+        t.set(
+            Folder::Indices,
+            vec![row("logs-1"), row("metrics-1"), row("logs-2")],
+        );
+        assert_eq!(t.folder_count(1), "3");
+        t.query = "logs".into();
+        t.refilter();
+        assert_eq!(t.folder_count(1), "2/3");
+        // Clearing the filter goes back to the total.
+        t.query.clear();
+        t.refilter();
+        assert_eq!(t.folder_count(1), "3");
     }
 
     fn field(name: &str, ty: &str) -> FieldRow {
@@ -1776,7 +2142,11 @@ mod tests {
             t.selected_path(),
             Some((Folder::Indices, Some("logs"), None))
         );
-        assert_eq!(t.selected(), None, "the label is not a folder row");
+        assert_eq!(
+            t.selected_name(),
+            Some((Folder::Indices, "logs".into())),
+            "the label names its alias"
+        );
         assert_eq!(
             t.activate(at(4)),
             Some((Folder::Indices, search_text("logs")))
@@ -1970,7 +2340,11 @@ mod tests {
                 Some(("msg", es_dsl_core::FieldKind::of("text")))
             ))
         );
-        assert_eq!(t.selected(), None, "a field is not a row that opens");
+        assert_eq!(
+            t.selected_name(),
+            Some((Folder::Indices, "logs".into())),
+            "a field belongs to its index"
+        );
         assert_eq!(t.activate(at(3)), None, "activating a field does nothing");
     }
 

@@ -1147,6 +1147,13 @@ impl Console {
                     let query = filter.read(cx).value();
                     this.targets
                         .update(cx, |list, cx| list.set_query(&query, window, cx));
+                    // A search highlights its first row without emitting a selection event, so
+                    // the title bar would otherwise keep naming the row from before the filter.
+                    let path = tree_crumb(this.targets.read(cx).delegate());
+                    if path != this.tree_crumb {
+                        this.tree_crumb = path;
+                        cx.notify();
+                    }
                 }
                 // The list's own search box confirms the highlighted row on Enter; this field is
                 // outside the list, so Enter asks it to.
@@ -1168,66 +1175,62 @@ impl Console {
                     let _ = owner.update(cx, |this, cx| this.run_tree_op(op, name, window, cx));
                 }));
         });
-        cx.subscribe(&targets, |this, list, ev: &ListEvent, cx| {
-            // Every selection is a place the user went, so the title bar names it until a tab or
-            // the editor takes over. A click arrives as `Confirm`, the arrow keys as `Select`.
-            match ev {
-                ListEvent::Select(_) | ListEvent::Confirm(_) => {
-                    let path =
-                        list.read(cx)
-                            .delegate()
-                            .selected_path()
-                            .map(|(folder, label, field)| TreeCrumb {
-                                folder,
-                                label: label.map(SharedString::from),
-                                field: field.map(|(name, kind)| (SharedString::from(name), kind)),
-                            });
-                    if path != this.tree_crumb {
-                        this.tree_crumb = path;
-                        cx.notify();
-                    }
-                }
-                // Escape drops the highlight; the title bar must not keep naming a line that no
-                // longer reads as selected.
-                ListEvent::Cancel => {
-                    if this.tree_crumb.take().is_some() {
-                        cx.notify();
-                    }
-                }
-            }
-            if let ListEvent::Confirm(ix) = ev {
-                let mut double = false;
-                let picked = list.update(cx, |list, cx| {
-                    double = list.delegate_mut().double_click(*ix);
-                    let picked = list.delegate_mut().activate(*ix);
-                    cx.notify();
-                    picked
-                });
-                let label = list
-                    .read(cx)
-                    .delegate()
-                    .selected_path()
-                    .and_then(|(_, label, _)| label.map(str::to_string));
-                if let (Some((folder, text)), Some(label)) = (picked, label) {
-                    match folder {
-                        Folder::Consoles => this.open_console(label, text, cx),
-                        // A single click only selects; the second one opens the object's console.
-                        // Indices and aliases have a Data Browser to open; the rest have only a
-                        // request, which belongs in the REST console.
-                        Folder::Indices | Folder::Aliases => {
-                            if double {
-                                this.open_browser(label, cx);
-                            }
+        cx.subscribe_in(
+            &targets,
+            window,
+            |this, list, ev: &ListEvent, window, cx| {
+                // Every selection is a place the user went, so the title bar names it until a tab or
+                // the editor takes over. A click arrives as `Confirm`, the arrow keys as `Select`.
+                match ev {
+                    ListEvent::Select(_) | ListEvent::Confirm(_) => {
+                        let path = tree_crumb(list.read(cx).delegate());
+                        if path != this.tree_crumb {
+                            this.tree_crumb = path;
+                            cx.notify();
                         }
-                        _ => {
-                            if double {
-                                this.append_request(text, None, cx);
-                            }
+                    }
+                    // Escape drops the highlight; the title bar must not keep naming a line that no
+                    // longer reads as selected.
+                    ListEvent::Cancel => {
+                        if this.tree_crumb.take().is_some() {
+                            cx.notify();
                         }
                     }
                 }
-            }
-        })
+                if let ListEvent::Confirm(ix) = ev {
+                    let (opened, picked) = list.update(cx, |list, cx| {
+                        let opened = list.delegate_mut().activation(*ix);
+                        let picked = if opened {
+                            list.delegate_mut().activate(*ix)
+                        } else {
+                            None
+                        };
+                        // Expanding a row or toggling a folder moves the lines below it. Hand the
+                        // list back the line the delegate still calls selected, so the highlight
+                        // and the keyboard target do not drift apart.
+                        let selected = list.delegate().selected_index();
+                        list.set_selected_index(selected, window, cx);
+                        cx.notify();
+                        (opened, picked)
+                    });
+                    let label = list
+                        .read(cx)
+                        .delegate()
+                        .selected_path()
+                        .and_then(|(_, label, _)| label.map(str::to_string));
+                    if let (true, Some((folder, text)), Some(label)) = (opened, picked, label) {
+                        match folder {
+                            Folder::Consoles => this.open_console(label, text, cx),
+                            // A first click only selects; a second click or Enter opens the
+                            // object. Indices and aliases have a Data Browser; the rest have
+                            // only a request, which belongs in the REST console.
+                            Folder::Indices | Folder::Aliases => this.open_browser(label, cx),
+                            _ => this.append_request(text, None, cx),
+                        }
+                    }
+                }
+            },
+        )
         .detach();
         // The kit does not follow the system appearance by itself: apply the remembered choice now
         // and, while it is `System`, on every change.
@@ -2100,8 +2103,8 @@ impl Console {
     /// The index or alias selected in the tree, for the keyboard shortcuts.
     fn selected_target(&self, cx: &Context<Self>) -> Option<String> {
         let list = self.targets.read(cx);
-        match list.delegate().selected()? {
-            (Folder::Indices | Folder::Aliases, row) => Some(row.label.clone()),
+        match list.delegate().selected_name()? {
+            (Folder::Indices | Folder::Aliases, name) => Some(name),
             _ => None,
         }
     }
@@ -2775,7 +2778,7 @@ impl Console {
             ConsoleOp::Delete => self.confirm_delete_console(name, window, cx),
             ConsoleOp::OpenBrowser => self.open_browser(name, cx),
             ConsoleOp::OpenConsole => self.open_named(name, cx),
-            ConsoleOp::ToggleFields(folder) => self.toggle_fields(folder, &name, cx),
+            ConsoleOp::ToggleFields(folder) => self.toggle_fields(folder, &name, window, cx),
             ConsoleOp::AddAlias => self.add_alias_dialog(name, window, cx),
             ConsoleOp::RemoveAlias(alias) => self.confirm_remove_alias(name, alias, window, cx),
             ConsoleOp::RemoveAliasEverywhere => {
@@ -3523,7 +3526,13 @@ impl Console {
 
     /// Shows or hides an index or alias row's mapping fields. A cached mapping appears at once; a
     /// miss leaves a loading line and records the target, which wakes the metadata loop to fetch it.
-    fn toggle_fields(&mut self, folder: Folder, target: &str, cx: &mut Context<Self>) {
+    fn toggle_fields(
+        &mut self,
+        folder: Folder,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let fields = self
             .meta
             .as_ref()
@@ -3537,6 +3546,10 @@ impl Console {
             });
         self.targets.update(cx, |list, cx| {
             list.delegate_mut().toggle_fields_in(folder, target, fields);
+            // Expanding or collapsing moves the lines below the row; put the highlight back on
+            // the line the delegate still names.
+            let selected = list.delegate().selected_index();
+            list.set_selected_index(selected, window, cx);
             cx.notify();
         });
     }
@@ -3718,6 +3731,18 @@ struct TreeCrumb {
     /// The field under `label`: the selected line belongs to an expansion, so the index has to
     /// stay in the path instead of being replaced by the field.
     field: Option<(SharedString, es_dsl_core::FieldKind)>,
+}
+
+/// The selected line as the title bar names it. One place so the click, the keyboard and a filter
+/// that moves the highlight all describe the path the same way.
+fn tree_crumb(targets: &Targets) -> Option<TreeCrumb> {
+    targets
+        .selected_path()
+        .map(|(folder, label, field)| TreeCrumb {
+            folder,
+            label: label.map(SharedString::from),
+            field: field.map(|(name, kind)| (SharedString::from(name), kind)),
+        })
 }
 
 /// What the title bar's path names: the Data Browser's target, or, under the Consoles folder, the
@@ -5209,6 +5234,16 @@ impl Render for Console {
                     .px_2()
                     .pb_2()
                     .pt_1()
+                    // The list emits one confirm per click and one per Enter; a release just
+                    // before it is what tells the two apart, so the tree can select on the
+                    // first click and open on the second or on Enter.
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.targets
+                                .update(cx, |list, _| list.delegate_mut().note_pointer_click());
+                        }),
+                    )
                     .child(List::new(&self.targets)),
             );
         // The splitter is the tree's trailing edge. A hidden panel (`visible(false)`) still
@@ -6345,14 +6380,14 @@ mod tests {
                 cx.notify();
             });
         });
-        // The kit asks for a confirm on every click and the handler reads two in a row as a
-        // double click. Emitting both inside one window update puts the handler in the same state
-        // a click does — the window is busy while the list dispatches its event — and keeps the
-        // pair inside the double-click interval whatever the machine is doing.
+        // A click is a pointer release followed by a confirm; the second release within the
+        // double-click interval opens. Emitting both inside one window update keeps the pair
+        // inside the interval whatever the machine is doing.
         let confirm = |window: &mut Window, cx: &mut App| {
             targets.update(cx, |list, cx| {
                 let ix = IndexPath::new(2);
                 list.set_selected_index(Some(ix), window, cx);
+                list.delegate_mut().note_pointer_click();
                 cx.emit(ListEvent::Confirm(ix));
             });
         };
@@ -7053,6 +7088,7 @@ mod tests {
             targets.update(cx, |list, cx| {
                 let ix = IndexPath::new(2);
                 list.set_selected_index(Some(ix), window, cx);
+                list.delegate_mut().note_pointer_click();
                 cx.emit(ListEvent::Confirm(ix));
             });
             window.render_frame(cx);
@@ -7118,6 +7154,7 @@ mod tests {
             targets.update(cx, |list, cx| {
                 let ix = IndexPath::new(3);
                 list.set_selected_index(Some(ix), window, cx);
+                list.delegate_mut().note_pointer_click();
                 cx.emit(ListEvent::Confirm(ix));
             });
             window.render_frame(cx);
@@ -7503,6 +7540,75 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(visible_rows(cx, &targets), before);
+    }
+
+    /// A click selects, and a second click on the same line opens it. The folder heading is the
+    /// simplest line to observe: selecting it changes nothing, activating it closes the folder.
+    #[gpui_kit::test]
+    fn a_click_selects_and_a_second_click_opens(cx: &mut TestAppContext) {
+        let (window, targets, _filter) = console_with_indices(cx);
+        let before = visible_rows(cx, &targets);
+        cx.update_window(window, |_, window, cx| {
+            window.click(("tree-folder", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(visible_rows(cx, &targets), before, "one click only selects");
+        assert_eq!(
+            cx.update(|cx| targets.read(cx).delegate().selected_index()),
+            Some(gpui_kit::component::IndexPath::new(1)),
+            "the heading is selected"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.click(("tree-folder", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            visible_rows(cx, &targets) < before,
+            "a second click on the heading closes the folder"
+        );
+    }
+
+    /// Enter opens the selected line on the first press; only the pointer needs a second click.
+    #[gpui_kit::test]
+    fn enter_opens_the_selected_line_on_the_first_press(cx: &mut TestAppContext) {
+        let (window, targets, _filter) = console_with_indices(cx);
+        let before = visible_rows(cx, &targets);
+        cx.update_window(window, |_, window, cx| {
+            targets.update(cx, |list, cx| {
+                list.set_selected_index(Some(gpui_kit::component::IndexPath::new(1)), window, cx);
+                list.focus(window, cx);
+            });
+        })
+        .unwrap();
+        cx.simulate_keystrokes(window, "enter");
+        cx.run_until_parked();
+        assert!(
+            visible_rows(cx, &targets) < before,
+            "Enter toggles the folder on the first press"
+        );
+    }
+
+    /// A filter that matches nothing explains the empty list; the kit's default is a bare icon
+    /// with no text, which reads as a loading failure.
+    #[gpui_kit::test]
+    fn a_filter_with_no_matches_explains_itself(cx: &mut TestAppContext) {
+        let (window, _targets, filter) = console_with_indices(cx);
+        cx.update_window(window, |_, window, cx| {
+            filter.update(cx, |state, cx| state.focus(window, cx));
+            window.input("nothing-matches", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("tree-empty").is_some(),
+                "the empty list names the failed filter"
+            );
+        })
+        .unwrap();
     }
 
     /// Enter in the filter confirms the highlighted row, as the list's own search box did.
