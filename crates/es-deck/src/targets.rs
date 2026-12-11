@@ -18,6 +18,8 @@ use gpui_kit::{
 
 use gpui_kit::actions;
 
+use es_client::monitoring::HealthStatus;
+
 use crate::assets::tree_icon_path;
 use crate::connect::row_id;
 
@@ -26,6 +28,7 @@ pub enum Folder {
     Consoles,
     Indices,
     Aliases,
+    DataStreams,
     Nodes,
     Templates,
     Tasks,
@@ -33,10 +36,11 @@ pub enum Folder {
 }
 
 /// Display order.
-const FOLDERS: [Folder; 7] = [
+const FOLDERS: [Folder; 8] = [
     Folder::Consoles,
     Folder::Indices,
     Folder::Aliases,
+    Folder::DataStreams,
     Folder::Nodes,
     Folder::Templates,
     Folder::Tasks,
@@ -53,6 +57,7 @@ impl Folder {
             Self::Consoles => "Consoles",
             Self::Indices => "Indices",
             Self::Aliases => "Aliases",
+            Self::DataStreams => "Data streams",
             Self::Nodes => "Nodes",
             Self::Templates => "Templates",
             Self::Tasks => "Tasks",
@@ -66,6 +71,7 @@ impl Folder {
             Self::Consoles => IconName::SquareTerminal,
             Self::Indices => IconName::Table2,
             Self::Aliases => IconName::Link2,
+            Self::DataStreams => IconName::Waypoints,
             Self::Nodes => IconName::Server,
             Self::Tasks => IconName::Clock,
             Self::Pipelines => IconName::ListTree,
@@ -89,9 +95,11 @@ pub enum ConsoleOp {
     /// Index and alias rows only.
     OpenBrowser,
     OpenConsole,
-    /// Index and alias rows only: show or hide the row's mapping fields. The folder tells an
-    /// index apart from an alias row that shares its name.
+    /// Index, alias and data stream rows: show or hide the row's mapping fields. The folder tells
+    /// an index apart from an alias row that shares its name.
     ToggleFields(Folder),
+    /// Index rows only: put the index's settings request in the console.
+    ShowSettings,
     /// Index rows only: add an alias, typed in a dialog, to the named index.
     AddAlias,
     /// Index rows only: remove `alias` from the named index.
@@ -142,6 +150,10 @@ pub struct Row {
     pub closed: bool,
     /// Bytes on disk, drawn as a badge at the end of the row; `None` draws no badge.
     pub size: Option<u64>,
+    /// The index's or data stream's health, drawn as a dot before the badges; `None` draws none.
+    pub health: Option<HealthStatus>,
+    /// Documents in the index, drawn as a badge before the size; `None` draws no badge.
+    pub docs: Option<u64>,
     /// Aliases bound to an index, sorted; drawn on a line of their own under the row. Empty for
     /// every other kind of row, which gets no such line.
     pub aliases: Vec<String>,
@@ -275,6 +287,53 @@ pub fn format_size(bytes: u64) -> String {
         }
         return format!("{rounded:.digits$}{}", UNITS[unit]);
     }
+}
+
+/// A document count as a row badge shows it: exact up to five digits, then one decimal and a
+/// magnitude, so a badge stays narrow next to the size.
+pub fn format_count(count: u64) -> String {
+    match count {
+        0..=9_999 => count.to_string(),
+        10_000..=999_999 => format!("{:.1}k", count as f64 / 1_000.0),
+        1_000_000..=999_999_999 => format!("{:.1}M", count as f64 / 1_000_000.0),
+        _ => format!("{:.1}B", count as f64 / 1_000_000_000.0),
+    }
+}
+
+/// The word a health dot's tooltip and accessible name use.
+fn health_text(status: HealthStatus) -> &'static str {
+    match status {
+        HealthStatus::Green => "green",
+        HealthStatus::Yellow => "yellow",
+        HealthStatus::Red => "red",
+        HealthStatus::Unknown => "unknown",
+    }
+}
+
+/// The colour of the health dot. Unknown stays quiet instead of borrowing a real status's colour.
+fn health_color(status: HealthStatus, theme: &gpui_kit::component::Theme) -> Hsla {
+    match status {
+        HealthStatus::Green => theme.success,
+        HealthStatus::Yellow => theme.warning,
+        HealthStatus::Red => theme.danger,
+        HealthStatus::Unknown => theme.muted_foreground,
+    }
+}
+
+/// A small health dot for an index or data stream row. The status is in its tooltip rather than a
+/// second label: the colour is the glance value, and the word is one hover away.
+fn health_dot(status: HealthStatus, color: Hsla, id: usize) -> impl IntoElement {
+    let word = health_text(status);
+    div()
+        .id(("tree-health", id))
+        .flex_none()
+        .size(px(6.))
+        .rounded_full()
+        .bg(color)
+        .aria_label(format!("Health: {word}"))
+        .tooltip(move |window, cx| {
+            Tooltip::new(SharedString::from(format!("Health: {word}"))).build(window, cx)
+        })
 }
 
 /// How many trailing characters of a long name always stay visible.
@@ -487,6 +546,8 @@ enum Line {
     GroupLabel(usize, usize),
     /// An expanded row whose mapping has not arrived yet, by slot and row.
     Loading(usize, usize),
+    /// An expanded row whose mapping read failed, by slot and row.
+    Failed(usize, usize),
     /// A mapping field of an expanded row: slot, row, field.
     Field(usize, usize, usize),
 }
@@ -501,6 +562,7 @@ enum Anchor {
     Aliases(usize, String),
     GroupLabel(usize, String),
     Loading(usize, String),
+    Failed(usize, String),
     Field(usize, String, String),
 }
 
@@ -514,22 +576,25 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// The tree is one flat list: a folder line followed by its rows while it is open. The kit's list
 /// draws no header for an empty section, so real sections would make a collapsed folder vanish.
 pub struct Targets {
-    all: [Vec<Row>; 7],
+    all: [Vec<Row>; 8],
     query: String,
-    shown: [Vec<Row>; 7],
+    shown: [Vec<Row>; 8],
     lines: Vec<Line>,
     selected: Option<IndexPath>,
     /// Folders the user collapsed, by slot; everything but the indices starts closed.
-    collapsed: [bool; 7],
+    collapsed: [bool; 8],
     /// Whether the closed indices at the end of the Indices folder are open.
     closed_open: bool,
-    /// Index and alias rows whose fields are shown, by slot and label.
+    /// Index, alias and data stream rows whose fields are shown, by slot and label.
     expanded: HashSet<(usize, String)>,
     /// The mapping fields of rows that have been read, as trees. A missing entry under an
     /// expanded row means the mapping is still on its way.
     trees: HashMap<(usize, String), Vec<FieldNode>>,
     /// The open part of those trees, flattened for the list. Rebuilt on every relayout.
     fields: HashMap<(usize, String), Vec<FieldLine>>,
+    /// Expanded rows whose mapping read failed: they show an error line instead of loading until
+    /// the row is collapsed and reopened.
+    failed: HashSet<(usize, String)>,
     /// Object fields opened inside an expanded row, by slot, row label and full path.
     expanded_fields: HashSet<(usize, String, String)>,
     /// The last activated line and when, to tell a double click from two clicks.
@@ -556,6 +621,7 @@ impl Default for Targets {
             expanded: HashSet::new(),
             trees: HashMap::new(),
             fields: HashMap::new(),
+            failed: HashSet::new(),
             expanded_fields: HashSet::new(),
             last_click: None,
             pointer_click: None,
@@ -594,6 +660,8 @@ impl Targets {
             .retain(|(s, label), _| *s != slot || labels.contains(&label.as_str()));
         self.fields
             .retain(|(s, label), _| *s != slot || labels.contains(&label.as_str()));
+        self.failed
+            .retain(|(s, label)| *s != slot || labels.contains(&label.as_str()));
         self.expanded_fields
             .retain(|(s, label, _)| *s != slot || labels.contains(&label.as_str()));
         self.refilter();
@@ -622,20 +690,25 @@ impl Targets {
         self.expanded.clear();
         self.trees.clear();
         self.fields.clear();
+        self.failed.clear();
         self.expanded_fields.clear();
         self.refilter();
     }
 
-    /// Opens or closes an index or alias row's disclosure. An index or a plain alias row shows
-    /// its fields (`fields` is the mapping when it is already known; `None` leaves a loading line
-    /// until [`Targets::set_fields`] supplies one). Returns whether the row is now expanded.
+    /// Opens or closes an index, alias or data stream row's disclosure. A row shows its fields
+    /// (`fields` is the mapping when it is already known; `None` leaves a loading line until
+    /// [`Targets::set_fields`] or [`Targets::set_fields_failed`] reports the outcome). Returns
+    /// whether the row is now expanded.
     pub fn toggle_fields_in(
         &mut self,
         folder: Folder,
         label: &str,
         fields: Option<Vec<FieldRow>>,
     ) -> bool {
-        if !matches!(folder, Folder::Indices | Folder::Aliases) {
+        if !matches!(
+            folder,
+            Folder::Indices | Folder::Aliases | Folder::DataStreams
+        ) {
             return false;
         }
         let slot = folder.slot();
@@ -651,6 +724,8 @@ impl Targets {
             self.relayout();
             return false;
         }
+        // Reopening is how the user retries a failed read.
+        self.failed.remove(&key);
         if let Some(fields) = fields {
             self.trees.insert(key.clone(), field_tree(&fields));
         }
@@ -673,10 +748,26 @@ impl Targets {
         }
         let Some(fields) = fields else { return false };
         let tree = field_tree(&fields);
-        if self.trees.get(&key) == Some(&tree) {
+        let recovered = self.failed.remove(&key);
+        if !recovered && self.trees.get(&key) == Some(&tree) {
             return false;
         }
         self.trees.insert(key, tree);
+        self.relayout();
+        true
+    }
+
+    /// Shows that an expanded row's mapping read failed. The error line stays until the row is
+    /// collapsed and reopened, which asks again, or a later read succeeds. Returns whether the
+    /// tree changed.
+    pub fn set_fields_failed(&mut self, folder: Folder, target: &str) -> bool {
+        let key = (folder.slot(), target.to_string());
+        if !self.expanded.contains(&key) || self.trees.contains_key(&key) {
+            return false;
+        }
+        if !self.failed.insert(key) {
+            return false;
+        }
         self.relayout();
         true
     }
@@ -724,7 +815,10 @@ impl Targets {
 
     /// Whether rows of this folder expand to show fields.
     fn expandable(slot: usize) -> bool {
-        matches!(FOLDERS[slot], Folder::Indices | Folder::Aliases)
+        matches!(
+            FOLDERS[slot],
+            Folder::Indices | Folder::Aliases | Folder::DataStreams
+        )
     }
 
     /// The selected line as the title bar names it: its folder, the row's label, and for a field
@@ -750,7 +844,7 @@ impl Targets {
                 let group = self.shown[*slot].get(*i)?.group.as_ref()?;
                 Some((FOLDERS[*slot], Some(group.alias.as_str()), None))
             }
-            Line::Aliases(slot, i) | Line::Loading(slot, i) => {
+            Line::Aliases(slot, i) | Line::Loading(slot, i) | Line::Failed(slot, i) => {
                 let row = self.shown[*slot].get(*i)?;
                 Some((FOLDERS[*slot], Some(row.label.as_str()), None))
             }
@@ -805,7 +899,10 @@ impl Targets {
     /// it, and a group label names its alias, so selecting any of them still has a target.
     pub fn selected_name(&self) -> Option<(Folder, String)> {
         match self.lines.get(self.selected?.row)? {
-            Line::Item(slot, i) | Line::Aliases(slot, i) | Line::Loading(slot, i) => {
+            Line::Item(slot, i)
+            | Line::Aliases(slot, i)
+            | Line::Loading(slot, i)
+            | Line::Failed(slot, i) => {
                 Some((FOLDERS[*slot], self.shown[*slot].get(*i)?.label.clone()))
             }
             Line::Field(slot, i, _) => {
@@ -838,7 +935,10 @@ impl Targets {
                 let alias = &self.shown[slot].get(i)?.group.as_ref()?.alias;
                 Some((FOLDERS[slot], search_text(alias)))
             }
-            Line::Aliases(_, _) | Line::Loading(_, _) | Line::Field(_, _, _) => None,
+            Line::Aliases(_, _)
+            | Line::Loading(_, _)
+            | Line::Failed(_, _)
+            | Line::Field(_, _, _) => None,
         }
     }
 
@@ -884,6 +984,9 @@ impl Targets {
                 slot,
                 self.shown[slot].get(i)?.label.clone(),
             )),
+            Line::Failed(slot, i) => {
+                Some(Anchor::Failed(slot, self.shown[slot].get(i)?.label.clone()))
+            }
             Line::GroupLabel(slot, i) => Some(Anchor::GroupLabel(
                 slot,
                 self.shown[slot].get(i)?.group.as_ref()?.alias.clone(),
@@ -905,7 +1008,8 @@ impl Targets {
                 (Line::Closed(slot), Anchor::Closed(found)) => slot == found,
                 (Line::Item(slot, i), Anchor::Item(found, label))
                 | (Line::Aliases(slot, i), Anchor::Aliases(found, label))
-                | (Line::Loading(slot, i), Anchor::Loading(found, label)) => {
+                | (Line::Loading(slot, i), Anchor::Loading(found, label))
+                | (Line::Failed(slot, i), Anchor::Failed(found, label)) => {
                     slot == found
                         && self.shown[*slot]
                             .get(*i)
@@ -1002,10 +1106,17 @@ impl Targets {
                 if !self.expanded.contains(&(slot, label.clone())) {
                     continue;
                 }
-                match self.fields.get(&(slot, label)).map(|fields| fields.len()) {
+                match self
+                    .fields
+                    .get(&(slot, label.clone()))
+                    .map(|fields| fields.len())
+                {
                     Some(count) => self
                         .lines
                         .extend((0..count).map(|f| Line::Field(slot, row, f))),
+                    None if self.failed.contains(&(slot, label.clone())) => {
+                        self.lines.push(Line::Failed(slot, row))
+                    }
                     None => self.lines.push(Line::Loading(slot, row)),
                 }
             }
@@ -1013,7 +1124,9 @@ impl Targets {
         // A row that was loading has turned into its fields; the row itself is still there.
         self.selected = anchor.and_then(|anchor| {
             let fallback = match &anchor {
-                Anchor::Loading(slot, label) => Some(Anchor::Item(*slot, label.clone())),
+                Anchor::Loading(slot, label) | Anchor::Failed(slot, label) => {
+                    Some(Anchor::Item(*slot, label.clone()))
+                }
                 _ => None,
             };
             self.locate(&anchor)
@@ -1103,7 +1216,7 @@ fn target_menu(
                 )),
         );
     // A closed index has no readable mapping, so the row does not offer to show one.
-    if folder == Folder::Aliases || !closed {
+    if folder == Folder::Aliases || folder == Folder::DataStreams || !closed {
         popup = popup.separator().item(
             PopupMenuItem::new(if expanded {
                 "Hide mapping"
@@ -1120,6 +1233,22 @@ fn target_menu(
                 ConsoleOp::ToggleFields(folder),
                 label.clone(),
             )),
+        );
+    }
+    // A data stream row stops at the read-only commands: aliases and open/close are index
+    // operations, and the settings request is an index endpoint.
+    if folder == Folder::DataStreams {
+        return popup;
+    }
+    if folder == Folder::Indices {
+        popup = popup.item(
+            PopupMenuItem::new("Show settings")
+                .icon(IconName::Settings)
+                .on_click(op_handler(
+                    menu.clone(),
+                    ConsoleOp::ShowSettings,
+                    label.clone(),
+                )),
         );
     }
     if folder == Folder::Aliases {
@@ -1349,12 +1478,14 @@ impl ListDelegate for Targets {
                 )
             }
             Line::Item(slot, i) => {
-                let (label, closed, size, group, mut aliases) = {
+                let (label, closed, size, health, docs, group, mut aliases) = {
                     let r = self.shown[slot].get(i)?;
                     (
                         r.label.clone(),
                         r.closed,
                         r.size,
+                        r.health,
+                        r.docs,
                         r.group.clone(),
                         r.aliases.clone(),
                     )
@@ -1467,8 +1598,28 @@ impl ListDelegate for Targets {
                                     .child(SharedString::from(tail.to_string()))
                             }))
                     })
-                    // Mono keeps the digits of a column of sizes the same width; the tint sets
-                    // the badge apart from the name without a second text color to read.
+                    // Health is a dot rather than a word: the colour is the glance value and the
+                    // tooltip has the name. The document count sits beside the size in the same
+                    // mono badge treatment, so the two readings line up down a column.
+                    .children(
+                        health.map(|status| {
+                            health_dot(status, health_color(status, theme), id as usize)
+                        }),
+                    )
+                    .children(docs.map(|count| {
+                        let tip = SharedString::from(format!("{count} documents"));
+                        div()
+                            .id(("tree-docs", id as usize))
+                            .flex_none()
+                            .px_1()
+                            .rounded(radius)
+                            .bg(muted.opacity(0.12))
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(format_count(count))
+                    }))
                     .children(size.map(|bytes| {
                         div()
                             .flex_none()
@@ -1482,7 +1633,7 @@ impl ListDelegate for Targets {
                     }));
                 let entry = item(("tree-item", id as usize));
                 match (&self.menu, FOLDERS[slot]) {
-                    (Some(menu), Folder::Indices | Folder::Aliases) => {
+                    (Some(menu), Folder::Indices | Folder::Aliases | Folder::DataStreams) => {
                         let (menu, folder) = (menu.clone(), FOLDERS[slot]);
                         entry.child(
                             inner
@@ -1607,6 +1758,32 @@ impl ListDelegate for Targets {
                         .text_xs()
                         .text_color(muted)
                         .child("Loading fields…"),
+                )
+            }
+            Line::Failed(slot, i) => {
+                let label = self.shown[slot].get(i)?.label.clone();
+                let id = row_id(&format!("{slot}/{label}")) as usize;
+                let tip = SharedString::from(format!(
+                    "Reading the mapping of {label} failed. Collapse and reopen the row to retry."
+                ));
+                item(("tree-failed", id)).child(
+                    div()
+                        .id(("tree-failed-note", id))
+                        .relative()
+                        .w_full()
+                        // The list measures one row and gives every item that height, so every
+                        // kind of row has to be the same height or the slots drift apart.
+                        .h(rems(1.75))
+                        .pl_16()
+                        .pr_4()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(muted)
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(tree_icon(IconName::CircleAlert).text_color(theme.danger))
+                        .child("Could not load fields"),
                 )
             }
             Line::Field(slot, i, f) => {
@@ -1923,10 +2100,10 @@ mod tests {
         t.set(Folder::Nodes, vec![row("node-1"), row("other")]);
         t.query = "node".into();
         t.refilter();
-        assert_eq!(t.lines, [Line::Folder(3), Line::Item(3, 0)]);
+        assert_eq!(t.lines, [Line::Folder(4), Line::Item(4, 0)]);
         t.query.clear();
         t.refilter();
-        assert_eq!(t.lines, [Line::Folder(0), Line::Folder(3)]);
+        assert_eq!(t.lines, [Line::Folder(0), Line::Folder(4)]);
     }
 
     #[test]
@@ -2387,6 +2564,94 @@ mod tests {
     }
 
     #[test]
+    fn a_data_stream_row_expands_to_its_mapping() {
+        let mut t = Targets::default();
+        t.set(
+            Folder::DataStreams,
+            vec![Row {
+                health: Some(HealthStatus::Yellow),
+                ..row("logs-stream")
+            }],
+        );
+        assert!(t.toggle_fields_in(Folder::DataStreams, "logs-stream", None));
+        // Data streams start folded; open the folder before looking at the row's fields.
+        assert_eq!(t.activate(at(1)), None, "a folder line toggles");
+        assert_eq!(
+            t.lines.last(),
+            Some(&Line::Loading(3, 0)),
+            "the data streams folder sits after aliases"
+        );
+        assert!(t.set_fields(
+            Folder::DataStreams,
+            "logs-stream",
+            Some(vec![field("msg", "text")])
+        ));
+        assert_eq!(t.lines.last(), Some(&Line::Field(3, 0, 0)));
+        assert_eq!(
+            t.selected_name(),
+            None,
+            "the selection did not move to the new row"
+        );
+        assert_eq!(
+            t.expanded_targets(),
+            [(Folder::DataStreams, "logs-stream".into())]
+        );
+    }
+
+    #[test]
+    fn a_failed_mapping_shows_an_error_line_until_the_row_is_reopened() {
+        let mut t = Targets::default();
+        t.set(Folder::Indices, vec![row("logs")]);
+        t.toggle_fields_in(Folder::Indices, "logs", None);
+        assert_eq!(t.lines.last(), Some(&Line::Loading(1, 0)));
+        assert!(t.set_fields_failed(Folder::Indices, "logs"));
+        assert_eq!(t.lines.last(), Some(&Line::Failed(1, 0)));
+        assert!(!t.set_fields_failed(Folder::Indices, "logs"), "no change");
+        assert!(
+            !t.set_fields(Folder::Indices, "logs", None),
+            "a miss does not clear the error"
+        );
+        assert_eq!(t.lines.last(), Some(&Line::Failed(1, 0)));
+
+        // Reopening retries, so the error line gives way to the loading line.
+        assert!(!t.toggle_fields_in(Folder::Indices, "logs", None));
+        assert!(t.toggle_fields_in(Folder::Indices, "logs", None));
+        assert_eq!(t.lines.last(), Some(&Line::Loading(1, 0)));
+        assert!(t.set_fields_failed(Folder::Indices, "logs"));
+        assert!(t.set_fields(Folder::Indices, "logs", Some(vec![field("msg", "text")])));
+        assert_eq!(
+            t.lines.last(),
+            Some(&Line::Field(1, 0, 0)),
+            "a later success replaces the error"
+        );
+    }
+
+    #[test]
+    fn a_failed_mapping_is_dropped_with_its_row() {
+        let mut t = Targets::default();
+        t.set(Folder::Indices, vec![row("logs")]);
+        t.toggle_fields_in(Folder::Indices, "logs", None);
+        t.set_fields_failed(Folder::Indices, "logs");
+        t.set(Folder::Indices, vec![row("other")]);
+        assert!(t.failed.is_empty());
+        assert!(!t.set_fields_failed(Folder::Indices, "logs"));
+    }
+
+    #[test]
+    fn counts_stay_exact_then_shorten_by_magnitude() {
+        for (count, shown) in [
+            (0, "0"),
+            (9_999, "9999"),
+            (10_000, "10.0k"),
+            (999_999, "1000.0k"),
+            (1_000_000, "1.0M"),
+            (2_500_000_000, "2.5B"),
+        ] {
+            assert_eq!(format_count(count), shown, "{count}");
+        }
+    }
+
+    #[test]
     fn only_cluster_changes_count_as_writes() {
         for op in [
             ConsoleOp::AddAlias,
@@ -2403,6 +2668,7 @@ mod tests {
             ConsoleOp::OpenBrowser,
             ConsoleOp::OpenConsole,
             ConsoleOp::ToggleFields(Folder::Indices),
+            ConsoleOp::ShowSettings,
         ] {
             assert!(!op.is_write(), "{op:?}");
         }

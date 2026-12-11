@@ -76,7 +76,7 @@ pub trait Fields {
     /// same table without copying its strings.
     fn fields(&self, target: &str) -> Arc<[Field]>;
 
-    /// Index and alias names offered for the `{index}` URL segment.
+    /// Index, alias and data stream names offered for the `{index}` URL segment.
     fn names(&self) -> Vec<String> {
         Vec::new()
     }

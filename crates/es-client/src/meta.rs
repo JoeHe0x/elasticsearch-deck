@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use es_dsl_core::{Field, Fields, parse_aliases, parse_mapping, parse_names};
 use tokio::sync::Notify;
 
+use crate::monitoring::{HealthStatus, status_of};
 use crate::{Client, Request};
 
 /// A cached mapping and when it was read. `at` is `None` after [`ClusterMeta::invalidate`]: the
@@ -19,6 +20,13 @@ struct Mapping {
     at: Option<Instant>,
 }
 
+/// One data stream from `GET _data_stream`, as the tree and index-name completion need it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataStream {
+    pub name: String,
+    pub health: HealthStatus,
+}
+
 #[derive(Default)]
 struct State {
     names: Vec<String>,
@@ -26,10 +34,20 @@ struct State {
     closed: Vec<String>,
     /// Bytes on disk by index name, from the same listing as the names.
     sizes: HashMap<String, u64>,
+    /// Health by index name, from the same listing as the names. A closed index has none.
+    health: HashMap<String, HealthStatus>,
+    /// Document count by index name, from the same listing as the names.
+    docs: HashMap<String, u64>,
     /// Aliases bound to each index, sorted, from the `_alias` read that also yields the names.
     /// An index with no alias has no entry.
     bound: HashMap<String, Vec<String>>,
+    /// Data streams, sorted by name. Every data stream is also offered as an index expression in
+    /// `names`, but the tree lists the two apart.
+    streams: Vec<DataStream>,
     mappings: HashMap<String, Mapping>,
+    /// Targets whose mapping read did not return a mapping. They stay out of `mappings` so a later
+    /// read can succeed, but the tree can say the read failed instead of loading forever.
+    failed: HashSet<String>,
     wanted: HashSet<String>,
     names_at: Option<Instant>,
 }
@@ -63,10 +81,20 @@ impl ClusterMeta {
         };
         let stale = self.lock().names_at.is_none_or(|t| t.elapsed() > NAMES_TTL);
         if stale {
-            // The size rides on the request that already lists the names; a second round trip per
-            // refresh would double the load for a column the tree shows.
-            let cat = get("_cat/indices?format=json&bytes=b&h=index,status,store.size").await?;
+            // The size, health and document count ride on the request that already lists the
+            // names; a second round trip per refresh would double the load for columns the tree
+            // shows.
+            let cat =
+                get("_cat/indices?format=json&bytes=b&h=index,status,store.size,health,docs.count")
+                    .await?;
             let alias = get("_alias").await?;
+            // Data streams are optional: a cluster older than 7.9, or a user without the read
+            // privilege, still gets the index tree. A refused read keeps the previous list
+            // instead of failing the whole refresh or blanking the folder.
+            let streams = match get("_data_stream").await {
+                Ok(response) if response.status == 200 => Some(parse_data_streams(&response.body)),
+                _ => None,
+            };
             // Both reads build one picture of the cluster. A refused or failed read must not
             // replace the previous names with an empty tree, and must not refresh the TTL: the
             // next tick retries instead of showing an empty, "online" cluster for a minute.
@@ -82,13 +110,20 @@ impl ClusterMeta {
             let (cat, alias) = (cat.body, alias.body);
             let (names, aliases) = (parse_names(&cat, &alias), parse_aliases(&alias));
             let (closed, sizes) = (parse_closed(&cat), parse_sizes(&cat));
+            let health = parse_health(&cat);
+            let docs = parse_docs(&cat);
             let bound = parse_bound_aliases(&alias);
             let mut s = self.lock();
             s.closed = closed;
             s.sizes = sizes;
+            s.health = health;
+            s.docs = docs;
             s.bound = bound;
             s.names = names;
             s.aliases = aliases;
+            if let Some(streams) = streams {
+                s.streams = streams;
+            }
             s.names_at = Some(Instant::now());
         }
         let wanted: Vec<String> = self.lock().wanted.drain().collect();
@@ -100,10 +135,15 @@ impl ClusterMeta {
                         fields: Arc::from(parse_mapping(&r.body)),
                         at: Some(Instant::now()),
                     };
-                    self.lock().mappings.insert(target, mapping);
+                    let mut s = self.lock();
+                    s.mappings.insert(target.clone(), mapping);
+                    s.failed.remove(&target);
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    self.lock().failed.insert(target);
+                }
                 Err(e) => {
+                    self.lock().failed.insert(target);
                     first_err.get_or_insert(e);
                 }
             }
@@ -126,6 +166,29 @@ impl ClusterMeta {
     /// did not report a size for, is absent.
     pub fn sizes(&self) -> HashMap<String, u64> {
         self.lock().sizes.clone()
+    }
+
+    /// Health by index name, from the last name read. A closed index, or one the cluster did not
+    /// report a health for, is absent.
+    pub fn health(&self) -> HashMap<String, HealthStatus> {
+        self.lock().health.clone()
+    }
+
+    /// Document count by index name, from the last name read. A closed index is absent.
+    pub fn docs(&self) -> HashMap<String, u64> {
+        self.lock().docs.clone()
+    }
+
+    /// The data streams the cluster last reported, sorted by name. Empty before the first read,
+    /// after a cluster that does not support them, and for a user who cannot read them.
+    pub fn data_streams(&self) -> Vec<DataStream> {
+        self.lock().streams.clone()
+    }
+
+    /// Whether the last mapping read for `target` failed. The target is not cached either way;
+    /// this only lets a display tell a failure apart from a read that is still in flight.
+    pub fn failed(&self, target: &str) -> bool {
+        self.lock().failed.contains(target)
     }
 
     /// The aliases bound to each index, sorted by name, from the last name read. An index that has
@@ -176,7 +239,7 @@ impl ClusterMeta {
     }
 }
 
-/// From `GET _cat/indices?format=json&bytes=b&h=index,status,store.size`: size by index name.
+/// From `GET _cat/indices?format=json&bytes=b&h=index,status,store.size,health,docs.count`.
 fn parse_sizes(cat: &str) -> HashMap<String, u64> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(cat).unwrap_or_default();
     rows.iter()
@@ -187,6 +250,51 @@ fn parse_sizes(cat: &str) -> HashMap<String, u64> {
             ))
         })
         .collect()
+}
+
+/// From the same listing: health by index name. A closed index reports none, which is not the
+/// same as an unknown health, so it is left out rather than stored as `Unknown`.
+fn parse_health(cat: &str) -> HashMap<String, HealthStatus> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(cat).unwrap_or_default();
+    rows.iter()
+        .filter_map(|r| {
+            let health = status_of(r.get("health"));
+            (health != HealthStatus::Unknown).then_some(())?;
+            Some((r["index"].as_str()?.to_string(), health))
+        })
+        .collect()
+}
+
+/// From the same listing: document count by index name. A closed index reports none.
+fn parse_docs(cat: &str) -> HashMap<String, u64> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(cat).unwrap_or_default();
+    rows.iter()
+        .filter_map(|r| {
+            Some((
+                r["index"].as_str()?.to_string(),
+                crate::catalog::bytes(&r["docs.count"])?,
+            ))
+        })
+        .collect()
+}
+
+/// From `GET _data_stream`: the streams the cluster has, sorted by name. A body that is not a
+/// data-stream response has no `data_streams` array and contributes nothing.
+fn parse_data_streams(body: &str) -> Vec<DataStream> {
+    let root: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let mut streams: Vec<DataStream> = root["data_streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|stream| {
+            Some(DataStream {
+                name: stream["name"].as_str()?.to_string(),
+                health: status_of(stream.get("status")),
+            })
+        })
+        .collect();
+    streams.sort_by(|a, b| a.name.cmp(&b.name));
+    streams
 }
 
 /// From `GET _alias` (`{index: {aliases: {name: {...}}}}`): the aliases of each index, sorted.
@@ -246,7 +354,14 @@ impl Fields for ClusterMeta {
     }
 
     fn names(&self) -> Vec<String> {
-        self.lock().names.clone()
+        let s = self.lock();
+        let mut names = s.names.clone();
+        // A data stream is a valid index expression, so completion offers it beside the indices
+        // and aliases even though the tree lists it in a folder of its own.
+        names.extend(s.streams.iter().map(|stream| stream.name.clone()));
+        names.sort();
+        names.dedup();
+        names
     }
 
     fn aliases(&self) -> Vec<String> {
@@ -289,6 +404,52 @@ mod tests {
         assert!(parse_bound_aliases("nope").is_empty());
         assert!(parse_bound_aliases("[]").is_empty());
     }
+
+    /// A closed index reports no health and no document count, so it has neither; an unknown
+    /// health is not a value the tree should paint.
+    #[test]
+    fn health_and_docs_are_read_by_index_and_skip_what_is_missing() {
+        let cat = r#"[{"index":"a","status":"open","health":"green","docs.count":"12"},
+            {"index":"b","status":"close","health":null,"docs.count":null},
+            {"index":"c","status":"open","health":"RED","docs.count":7},
+            {"index":"d","status":"open","health":"blue","docs.count":""}]"#;
+        let health = parse_health(cat);
+        let docs = parse_docs(cat);
+        assert_eq!(health.len(), 2);
+        assert_eq!(
+            (health["a"], health["c"]),
+            (HealthStatus::Green, HealthStatus::Red)
+        );
+        assert!(!health.contains_key("b"), "closed has no health");
+        assert!(!health.contains_key("d"), "unknown is not stored");
+        assert_eq!(docs, HashMap::from([("a".into(), 12), ("c".into(), 7)]));
+        assert!(parse_health("nope").is_empty());
+        assert!(parse_docs("nope").is_empty());
+    }
+
+    #[test]
+    fn data_streams_are_sorted_and_keep_their_health() {
+        let body = r#"{"data_streams":[
+            {"name":"logs-b","status":"YELLOW"},
+            {"name":"logs-a","status":"green"},
+            {"name":"older"}
+        ]}"#;
+        let streams = parse_data_streams(body);
+        assert_eq!(
+            streams
+                .iter()
+                .map(|s| (s.name.as_str(), s.health))
+                .collect::<Vec<_>>(),
+            [
+                ("logs-a", HealthStatus::Green),
+                ("logs-b", HealthStatus::Yellow),
+                ("older", HealthStatus::Unknown),
+            ]
+        );
+        assert!(parse_data_streams("nope").is_empty());
+        assert!(parse_data_streams("[]").is_empty());
+    }
+
     use crate::Config;
     use httpmock::prelude::*;
 
@@ -335,6 +496,68 @@ mod tests {
         let f = meta.fields("logs");
         assert_eq!((f[0].name.as_str(), f[0].ty.as_str()), ("msg", "text"));
         assert!(!meta.lock().wanted.contains("../x?"));
+    }
+
+    #[tokio::test]
+    async fn data_streams_join_the_names_but_stay_a_separate_list() {
+        let server = MockServer::start_async().await;
+        names_mocks(&server);
+        server.mock(|when, then| {
+            when.method(GET).path("/_data_stream");
+            then.status(200)
+                .body(r#"{"data_streams":[{"name":"logs-stream","status":"GREEN"}]}"#);
+        });
+        let client = Client::new(Config::new(server.base_url())).unwrap();
+        let meta = ClusterMeta::default();
+        meta.refresh(&client).await.unwrap();
+
+        assert_eq!(meta.names(), ["logs", "logs-1", "logs-stream"]);
+        assert_eq!(
+            meta.data_streams(),
+            [DataStream {
+                name: "logs-stream".into(),
+                health: HealthStatus::Green,
+            }]
+        );
+        assert_eq!(
+            meta.aliases(),
+            ["logs"],
+            "a data stream is not an alias row"
+        );
+    }
+
+    /// Older clusters and restricted users have no data-stream endpoint; the index tree still has
+    /// to load.
+    #[tokio::test]
+    async fn a_failed_data_stream_read_does_not_fail_the_refresh() {
+        let server = MockServer::start_async().await;
+        names_mocks(&server);
+        server.mock(|when, then| {
+            when.method(GET).path("/_data_stream");
+            then.status(403).body("");
+        });
+        let client = Client::new(Config::new(server.base_url())).unwrap();
+        let meta = ClusterMeta::default();
+        meta.refresh(&client).await.unwrap();
+        assert_eq!(meta.names(), ["logs", "logs-1"]);
+        assert!(meta.data_streams().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_mapping_read_is_recorded_as_failed() {
+        let server = MockServer::start_async().await;
+        names_mocks(&server);
+        server.mock(|when, then| {
+            when.method(GET).path("/logs/_mapping");
+            then.status(403).body("");
+        });
+        let client = Client::new(Config::new(server.base_url())).unwrap();
+        let meta = ClusterMeta::default();
+        meta.request("logs");
+        meta.refresh(&client).await.unwrap();
+        assert!(meta.cached("logs").is_none());
+        assert!(meta.failed("logs"));
+        assert!(!meta.failed("other"));
     }
 
     #[tokio::test]

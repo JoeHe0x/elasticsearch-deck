@@ -1153,7 +1153,7 @@ fn max_finite(values: impl Iterator<Item = f64>) -> Option<f64> {
     values.filter(|value| value.is_finite()).reduce(f64::max)
 }
 
-fn status_of(value: Option<&Value>) -> HealthStatus {
+pub(crate) fn status_of(value: Option<&Value>) -> HealthStatus {
     match value.and_then(Value::as_str) {
         Some(name) if name.eq_ignore_ascii_case("green") => HealthStatus::Green,
         Some(name) if name.eq_ignore_ascii_case("yellow") => HealthStatus::Yellow,
