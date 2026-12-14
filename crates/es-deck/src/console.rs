@@ -5947,7 +5947,7 @@ impl Render for Console {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))),
             );
-        let muted = theme.muted_foreground;
+        let accent = theme.blue;
         let targets = card()
             .key_context(TREE_CONTEXT)
             .size_full()
@@ -5962,6 +5962,7 @@ impl Render for Console {
                     .gap_1()
                     .px_2()
                     .py_2()
+                    .bg(surfaces.header)
                     .border_b_1()
                     .border_color(theme.border)
                     // The field is outside the list, so the arrow into the rows is forwarded: the
@@ -5984,7 +5985,7 @@ impl Render for Console {
                         div().flex_1().min_w_0().child(
                             Input::new(&self.tree_filter)
                                 .small()
-                                .prefix(Icon::new(IconName::Search).text_color(muted))
+                                .prefix(Icon::new(IconName::Search).text_color(accent))
                                 .cleanable(true),
                         ),
                     )
