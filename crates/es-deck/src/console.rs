@@ -41,7 +41,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, GlobalState, IndexPath, Selectable as _, Side,
-    Sizable as _, WindowExt as _,
+    Sizable as _, Theme, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -4314,24 +4314,54 @@ fn block_request_line(text: &str, block: Option<&Range<usize>>) -> String {
         .map_or_else(String::new, |line| line.trim_end().to_owned())
 }
 
+/// The colours and corner radius a crumb needs, copied out of the theme so building the path does
+/// not keep a borrow of `cx` while a Data Browser crumb also needs it mutably.
+#[derive(Clone, Copy)]
+struct CrumbStyle {
+    text: Hsla,
+    current_text: Hsla,
+    accent: Hsla,
+    tint: Hsla,
+    radius: Pixels,
+    dark: bool,
+}
+
+impl CrumbStyle {
+    fn new(theme: &Theme) -> Self {
+        let dark = theme.is_dark();
+        Self {
+            text: theme.secondary_foreground,
+            current_text: theme.foreground,
+            accent: theme.blue,
+            tint: theme.blue.opacity(if dark { 0.16 } else { 0.09 }),
+            radius: theme.radius,
+            dark,
+        }
+    }
+}
+
 /// The root of a REST console's path: the same folder crumb the tree's path starts with.
-fn consoles_crumb(muted: Hsla) -> impl IntoElement {
+fn consoles_crumb(style: CrumbStyle) -> impl IntoElement {
     context_crumb(
         "crumb-consoles",
         Folder::Consoles.icon(),
         Folder::Consoles.title(),
-        muted,
+        style,
+        false,
     )
 }
 
 /// A read-only crumb: an icon and a label, truncated so a long target does not push the title
-/// bar's commands off screen. The id and accessible name let a test read the crumb without
-/// guessing which of the tree's matching labels it found.
+/// bar's commands off screen. Type is one step below the window's body text and uses text colors
+/// rather than the disabled grey; the current step is marked by weight and a faint blue tint.
+/// The id and accessible name let a test read the crumb without guessing which of the tree's
+/// matching labels it found.
 fn context_crumb(
     id: &'static str,
     icon: IconName,
     label: SharedString,
-    muted: Hsla,
+    style: CrumbStyle,
+    current: bool,
 ) -> impl IntoElement {
     let name = label.clone();
     div()
@@ -4340,12 +4370,29 @@ fn context_crumb(
         .flex()
         .items_center()
         .gap_1()
+        .h(rems(1.5))
         .min_w_0()
         .max_w(rems(20.))
         .px_1()
-        .text_sm()
-        .text_color(muted)
-        .child(Icon::new(icon).size_4().flex_none())
+        .rounded(style.radius)
+        .text_xs()
+        .font_weight(if current {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if current {
+            style.current_text
+        } else {
+            style.text
+        })
+        .when(current, |this| this.bg(style.tint))
+        .child(
+            Icon::new(icon)
+                .size_3p5()
+                .flex_none()
+                .text_color(style.accent.opacity(0.85)),
+        )
         .child(div().min_w_0().truncate().child(label))
         // A plain div is not part of the native tree; observing it lets a test read the crumb's
         // name without matching the same text in the tree below.
@@ -4364,15 +4411,9 @@ fn request_parts(line: &str) -> (&str, &str) {
     }
 }
 
-/// A request in the title bar: the method as a badge in Postman's colors, the target as a
-/// link-styled path. The accessible name stays the whole line.
-fn request_crumb(
-    id: &'static str,
-    line: SharedString,
-    dark: bool,
-    link: Hsla,
-    muted: Hsla,
-) -> impl IntoElement {
+/// A request in the title bar: the method as a badge in Postman's colors, the target as the path.
+/// The accessible name stays the whole line.
+fn request_crumb(id: &'static str, line: SharedString, style: CrumbStyle) -> impl IntoElement {
     let (method, target) = request_parts(line.as_ref());
     let (method, target) = (method.to_owned(), target.to_owned());
     let mut crumb = div()
@@ -4380,13 +4421,17 @@ fn request_crumb(
         .aria_label(line)
         .flex()
         .items_center()
-        .gap_1p5()
+        .gap_1()
+        .h(rems(1.5))
         .min_w_0()
         .max_w(rems(20.))
         .px_1()
-        .text_sm()
-        .text_color(muted);
-    if let Some(color) = paint::method_color(&method, dark) {
+        .rounded(style.radius)
+        .bg(style.tint)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(style.current_text);
+    if let Some(color) = paint::method_color(&method, style.dark) {
         crumb = crumb.child(
             Tag::custom(color.opacity(0.12), color, color.opacity(0.35))
                 .flex_none()
@@ -4399,9 +4444,7 @@ fn request_crumb(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(link)
-                    .text_decoration_1()
-                    .text_decoration_color(link.opacity(0.5))
+                    .text_color(style.current_text)
                     .child(SharedString::from(target)),
             )
         })
@@ -4471,14 +4514,12 @@ impl Console {
     /// panes. The connection is not part of the path: it is in the status bar, see
     /// [`Self::render_connection_switcher`]. `None` when there is nothing to name.
     fn render_crumbs(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let muted = cx.theme().muted_foreground;
-        let link = cx.theme().link;
-        let dark = cx.theme().is_dark();
+        let style = CrumbStyle::new(cx.theme());
         let separator = || {
             Icon::new(IconName::ChevronRight)
-                .size_3()
+                .size_2p5()
                 .flex_none()
-                .text_color(muted)
+                .text_color(style.accent.opacity(0.45))
         };
         let connected = self.summary.is_some();
         let tree = connected.then(|| self.tree_crumb.clone()).flatten();
@@ -4496,7 +4537,8 @@ impl Console {
                     "crumb-page",
                     Page::Monitoring.icon(),
                     Page::Monitoring.title(),
-                    muted,
+                    style,
+                    true,
                 )
                 .into_any_element(),
             );
@@ -4506,46 +4548,60 @@ impl Console {
                     "crumb-folder",
                     crumb.folder.icon(),
                     crumb.folder.title(),
-                    muted,
+                    style,
+                    crumb.label.is_none(),
                 )
                 .into_any_element(),
             );
             if let Some(label) = crumb.label {
                 steps.push(match crumb.folder {
                     Folder::Indices | Folder::Aliases | Folder::DataStreams => self
-                        .render_target_crumb(label.to_string(), cx)
+                        .render_target_crumb(label.to_string(), crumb.field.is_none(), cx)
                         .into_any_element(),
-                    _ => context_crumb("crumb-row", crumb.folder.icon(), label, muted)
-                        .into_any_element(),
+                    _ => context_crumb(
+                        "crumb-row",
+                        crumb.folder.icon(),
+                        label,
+                        style,
+                        crumb.field.is_none(),
+                    )
+                    .into_any_element(),
                 });
             }
             if let Some((field, kind)) = crumb.field {
                 steps.push(
-                    context_crumb("crumb-field", field_icon(kind), field, muted).into_any_element(),
+                    context_crumb("crumb-field", field_icon(kind), field, style, true)
+                        .into_any_element(),
                 );
             }
         } else if let Some(context) = context {
             match context {
-                TitleContext::Browser(target) => {
-                    steps.push(self.render_target_crumb(target, cx).into_any_element())
-                }
+                TitleContext::Browser(target) => steps.push(
+                    self.render_target_crumb(target, true, cx)
+                        .into_any_element(),
+                ),
                 // A REST console starts at the Consoles folder, as the tree's path does, then
                 // names the request under the caret. The console's own name is on the active tab
                 // right below, so it is not repeated while a request is named.
                 TitleContext::Request(line) => {
-                    steps.push(consoles_crumb(muted).into_any_element());
+                    steps.push(consoles_crumb(style).into_any_element());
                     steps.push(
-                        request_crumb("crumb-request", line.into(), dark, link, muted)
-                            .into_any_element(),
+                        request_crumb("crumb-request", line.into(), style).into_any_element(),
                     );
                 }
                 // No request under the caret: the path falls back to the console's name instead
                 // of ending at the folder.
                 TitleContext::Console(name) => {
-                    steps.push(consoles_crumb(muted).into_any_element());
+                    steps.push(consoles_crumb(style).into_any_element());
                     steps.push(
-                        context_crumb("crumb-console", Folder::Consoles.icon(), name.into(), muted)
-                            .into_any_element(),
+                        context_crumb(
+                            "crumb-console",
+                            Folder::Consoles.icon(),
+                            name.into(),
+                            style,
+                            true,
+                        )
+                        .into_any_element(),
                     );
                 }
             }
@@ -4664,13 +4720,33 @@ impl Console {
 
     /// The active Data Browser's target. Its menu leads to the REST console for the same target,
     /// where a request that the table cannot express belongs.
-    fn render_target_crumb(&self, target: String, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_target_crumb(
+        &self,
+        target: String,
+        current: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let style = CrumbStyle::new(cx.theme());
         let console = cx.entity();
         let open_name = target.clone();
         let copy_name = target.clone();
         Button::new("crumb-target")
             .ghost()
-            .small()
+            .xsmall()
+            .h(rems(1.5))
+            .px_1p5()
+            .rounded(style.radius)
+            .font_weight(if current {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if current {
+                style.current_text
+            } else {
+                style.text
+            })
+            .when(current, |this| this.bg(style.tint))
             .icon(IconName::Table2)
             .label(SharedString::from(target))
             .max_w(rems(16.))
