@@ -43,6 +43,22 @@ pub fn format_body(text: &str, cursor: usize) -> Option<Edit> {
 mod tests {
     use super::*;
 
+    /// Either comment style alone keeps the body from being rewritten.
+    #[test]
+    fn a_comment_of_either_style_blocks_formatting() {
+        assert_eq!(apply("GET a/_search\n# note\n{\"a\":1}", 2), None);
+        assert_eq!(apply("GET a/_search\n// note\n{\"a\":1}", 2), None);
+    }
+
+    /// The edit covers exactly the JSON, not the blank space before it.
+    #[test]
+    fn the_edit_starts_at_the_first_character_of_the_body() {
+        let text = "GET a/_search\n   {\"a\":1}";
+        let e = format_body(text, 2).unwrap();
+        assert_eq!(&text[e.range.clone()], "{\"a\":1}");
+        assert_eq!(e.range.start, text.find('{').unwrap());
+    }
+
     fn apply(text: &str, cursor: usize) -> Option<String> {
         let e = format_body(text, cursor)?;
         Some(format!(

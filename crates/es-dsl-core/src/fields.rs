@@ -186,6 +186,13 @@ mod tests {
 
     use super::*;
 
+    /// A source that lists no names says so; it does not invent any.
+    #[test]
+    fn a_source_without_names_or_aliases_lists_none() {
+        assert!(NoFields.names().is_empty());
+        assert!(NoFields.aliases().is_empty());
+    }
+
     #[test]
     fn names_merge_indices_and_aliases() {
         let cat = r#"[{"index": "b"}, {"index": "a"}]"#;

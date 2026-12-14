@@ -234,6 +234,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cursor_inside_a_character_moves_back_to_its_start() {
+        // `é` takes bytes 1..3, so offset 2 is inside it.
+        assert_eq!(safe_cursor("aé", 2), 1);
+        assert_eq!(safe_cursor("aé", 3), 3);
+        assert_eq!(safe_cursor("aé", 99), 3);
+        assert_eq!(safe_cursor("中", 1), 0);
+        assert_eq!(safe_cursor("", 5), 0);
+    }
+
+    #[test]
     fn a_cursor_outside_the_text_or_inside_a_character_is_clamped() {
         let text = "GET a/_search\n{\"query\": {\"q\": \"é\"}}";
         let inside = text.find('é').unwrap() + 1;

@@ -133,6 +133,42 @@ fn body(text: &str, range: Range<usize>, out: &mut Vec<(Range<usize>, Token)>) {
 mod tests {
     use super::*;
 
+    /// Leading whitespace and runs of spaces move nothing: every span is the text it names.
+    #[test]
+    fn request_line_spans_follow_indentation_and_spacing() {
+        assert_eq!(classes("  GET"), [("GET", Token::Method)]);
+        assert_eq!(
+            classes("  GET   idx/_search  "),
+            [
+                ("GET", Token::Method),
+                ("idx", Token::Target),
+                ("_search", Token::Endpoint),
+            ]
+        );
+    }
+
+    /// A number or keyword that runs to the very end of the text is still one token.
+    #[test]
+    fn json_tokens_reach_the_end_of_the_text() {
+        let kinds = |text: &str| -> Vec<(String, Token)> {
+            json_tokens(text)
+                .into_iter()
+                .map(|(r, t)| (text[r].to_string(), t))
+                .collect()
+        };
+        assert_eq!(kinds("12"), [("12".to_string(), Token::Number)]);
+        assert_eq!(kinds("true"), [("true".to_string(), Token::Keyword)]);
+        assert_eq!(
+            kinds("{\"a\": -1.5e3, \"b\": null}"),
+            [
+                ("\"a\"".to_string(), Token::Key),
+                ("-1.5e3".to_string(), Token::Number),
+                ("\"b\"".to_string(), Token::Key),
+                ("null".to_string(), Token::Keyword),
+            ]
+        );
+    }
+
     fn classes(text: &str) -> Vec<(&str, Token)> {
         tokens(text)
             .into_iter()

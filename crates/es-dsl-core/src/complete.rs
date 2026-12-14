@@ -994,6 +994,265 @@ fn children<'a>(index: &'a Index, ty: &'a TypeRef, version: Option<Version>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open_index_with_policy_types() -> Index {
+        let mut idx = Index::default();
+        idx.types.insert(
+            "a.TermsAggregation".into(),
+            vec![prop("field", TypeRef::Field)],
+        );
+        idx.types
+            .insert("a.Other".into(), vec![prop("field", TypeRef::Field)]);
+        idx.types
+            .insert("a.NestedQuery".into(), vec![prop("path", TypeRef::Field)]);
+        idx.open.insert(
+            "a.TermQuery".into(),
+            crate::OpenKey {
+                is_field: true,
+                value: TypeRef::Other,
+            },
+        );
+        idx
+    }
+
+    #[test]
+    fn matches_a_prefix_ignoring_case_only_from_the_start() {
+        assert!(starts_with_ignore_case("Hello", "he"));
+        assert!(starts_with_ignore_case("Hello", ""));
+        assert!(!starts_with_ignore_case("Hello", "ello"));
+        assert!(!starts_with_ignore_case("He", "hello"));
+    }
+
+    /// Skips count both the characters before the first match and those between matches.
+    #[test]
+    fn subsequence_skip_counts_leading_and_internal_gaps() {
+        assert_eq!(subsequence_skip("abc", "abc"), Some(0));
+        assert_eq!(subsequence_skip("abc", "aXbXc"), Some(2));
+        assert_eq!(subsequence_skip("bc", "aXbXc"), Some(3));
+        assert_eq!(subsequence_skip("ac", "abc"), Some(1));
+        assert_eq!(subsequence_skip("AC", "abc"), Some(1));
+        assert_eq!(subsequence_skip("z", "abc"), None);
+        assert_eq!(subsequence_skip("ab", "a"), None);
+        assert_eq!(subsequence_skip("", "abc"), None);
+    }
+
+    #[test]
+    fn a_boolean_is_found_through_arrays_and_unions() {
+        let b = || Box::new(TypeRef::Bool);
+        assert!(bool_scalar(&TypeRef::Bool));
+        assert!(bool_scalar(&TypeRef::Array(b())));
+        assert!(bool_scalar(&TypeRef::Union(vec![
+            TypeRef::Other,
+            TypeRef::Bool
+        ])));
+        assert!(!bool_scalar(&TypeRef::Other));
+        assert!(!bool_scalar(&TypeRef::Array(Box::new(TypeRef::Other))));
+    }
+
+    /// `field: true` is a clause shorthand only when the type has a boolean `value` or `query`.
+    #[test]
+    fn an_inline_boolean_needs_a_boolean_value_property() {
+        let mut idx = Index::default();
+        idx.types
+            .insert("WithBool".into(), vec![prop("value", TypeRef::Bool)]);
+        idx.types.insert(
+            "WithBoolArray".into(),
+            vec![prop("query", TypeRef::Array(Box::new(TypeRef::Bool)))],
+        );
+        idx.types
+            .insert("ValueNotBool".into(), vec![prop("value", TypeRef::Other)]);
+        idx.types
+            .insert("BoolNotValue".into(), vec![prop("flag", TypeRef::Bool)]);
+        assert!(takes_inline_bool(&idx, &TypeRef::Bool));
+        assert!(takes_inline_bool(&idx, &named("WithBool")));
+        assert!(takes_inline_bool(&idx, &named("WithBoolArray")));
+        assert!(!takes_inline_bool(&idx, &named("ValueNotBool")));
+        assert!(!takes_inline_bool(&idx, &named("BoolNotValue")));
+        assert!(!takes_inline_bool(&idx, &named("Missing")));
+    }
+
+    #[test]
+    fn only_known_object_types_count_as_objects() {
+        let idx = index();
+        assert!(matches!(
+            classify(&idx, &named("Q")),
+            Some(ShapeClass::Object)
+        ));
+        // A type the index does not hold cannot be filled in as an object.
+        assert!(matches!(
+            classify(&idx, &named("NotInTheIndex")),
+            Some(ShapeClass::Scalar)
+        ));
+        assert!(matches!(
+            classify(&idx, &TypeRef::Array(Box::new(TypeRef::Other))),
+            Some(ShapeClass::Array)
+        ));
+    }
+
+    #[test]
+    fn the_field_key_of_an_aggregation_and_the_path_of_a_nested_query_get_their_policies() {
+        let idx = open_index_with_policy_types();
+        let policies = |ty: &str, key: &str| {
+            let t = named(ty);
+            let root = Root::Types(vec![&t]);
+            value_field_policies(&idx, &root, &[Seg::Key(key.into())], &[], None)
+        };
+        assert_eq!(
+            policies("a.TermsAggregation", "field"),
+            Some(vec![FieldPolicy::Aggregatable])
+        );
+        assert_eq!(
+            policies("a.NestedQuery", "path"),
+            Some(vec![FieldPolicy::NestedPath])
+        );
+        // A `field` under a type that is not an aggregation, or another key, gets nothing.
+        assert_eq!(policies("a.Other", "field"), None);
+        assert_eq!(policies("a.TermsAggregation", "size"), None);
+        assert_eq!(policies("a.NestedQuery", "field"), None);
+    }
+
+    /// Containers and slots look through arrays to the element type.
+    #[test]
+    fn array_wrappers_do_not_hide_field_slots_or_policies() {
+        let idx = open_index_with_policy_types();
+        let arr = |t: TypeRef| TypeRef::Array(Box::new(t));
+        assert!(takes_field(&arr(TypeRef::Field)));
+        assert!(!takes_field(&arr(TypeRef::Other)));
+        assert!(field_keyed(
+            &idx,
+            &arr(TypeRef::FieldDict(Box::new(TypeRef::Other)))
+        ));
+        assert!(field_keyed(&idx, &arr(named("a.TermQuery"))));
+        assert!(!field_keyed(&idx, &arr(TypeRef::Other)));
+        // A field-keyed container written as an array element.
+        let by_container = arr(named("a.TermQuery"));
+        assert_eq!(
+            field_policies(&idx, &[&by_container]),
+            Some(vec![FieldPolicy::Exact])
+        );
+        // A field dict whose value is an array of a policy-bearing type.
+        let by_value = TypeRef::FieldDict(Box::new(arr(named("TermQuery"))));
+        assert_eq!(
+            field_policies(&idx, &[&by_value]),
+            Some(vec![FieldPolicy::Exact])
+        );
+    }
+
+    /// A single object where the schema says array is walked as the element type.
+    #[test]
+    fn a_key_below_an_array_slot_resolves_to_the_element() {
+        let idx = index();
+        let arr = TypeRef::Array(Box::new(named("Q")));
+        let root = Root::Types(vec![&arr]);
+        let got = resolve(&idx, &root, &[Seg::Key("bool".into())], None);
+        assert_eq!(got, vec![&named("Bool")]);
+        let got = resolve(&idx, &root, &[Seg::Index(0), Seg::Key("bool".into())], None);
+        assert_eq!(got, vec![&named("Bool")]);
+    }
+
+    #[test]
+    fn the_index_segment_must_match_the_whole_path() {
+        let ep = Endpoint {
+            urls: vec![Url {
+                path: "/{index}/_search".into(),
+                methods: vec!["GET".into()],
+            }],
+            ..Endpoint::default()
+        };
+        assert_eq!(target_index(&ep, "logs/_search"), "logs");
+        assert_eq!(target_index(&ep, "/logs/_search/"), "logs");
+        // More segments than the template, or a literal that differs, is not this endpoint.
+        assert_eq!(target_index(&ep, "logs/_search/extra"), "");
+        assert_eq!(target_index(&ep, "logs/_count"), "");
+        assert_eq!(target_index(&ep, "logs"), "");
+    }
+
+    #[test]
+    fn an_index_name_slot_needs_an_ndjson_endpoint_and_an_index_key() {
+        let ep = |path: &str| Endpoint {
+            urls: vec![Url {
+                path: path.into(),
+                methods: vec!["POST".into()],
+            }],
+            ..Endpoint::default()
+        };
+        let key = |k: &str| vec![Seg::Key("index".into()), Seg::Key(k.into())];
+        assert!(index_name_slot(&ep("/_bulk"), &key("_index")));
+        assert!(index_name_slot(&ep("/_msearch"), &key("index")));
+        assert!(!index_name_slot(&ep("/_bulk"), &key("other")));
+        assert!(!index_name_slot(&ep("/_search"), &key("_index")));
+        assert!(!index_name_slot(&ep("/_bulk"), &[]));
+    }
+
+    /// The body is the endpoint's own properties unless it has none and the spec gives a type.
+    #[test]
+    fn the_body_root_is_the_property_set_or_the_declared_type() {
+        let ty = TypeRef::Other;
+        let with_props = Endpoint {
+            body: vec![prop("a", TypeRef::Other)],
+            body_ty: Some(ty.clone()),
+            ..Endpoint::default()
+        };
+        let (root, _) = body_root(&with_props, "{").unwrap();
+        assert!(matches!(root, Root::Props(p) if p.len() == 1));
+        let no_props = Endpoint {
+            body_ty: Some(ty),
+            ..Endpoint::default()
+        };
+        let (root, _) = body_root(&no_props, "{").unwrap();
+        assert!(matches!(root, Root::Types(t) if t.len() == 1));
+    }
+
+    /// Bulk-style bodies alternate action and source lines, except that a `delete` has no source.
+    #[test]
+    fn a_delete_action_takes_no_source_line_only_where_the_endpoint_has_three_line_types() {
+        let line_endpoint = |n: usize| Endpoint {
+            lines: (0..n).map(|i| named(&format!("L{i}"))).collect(),
+            ..Endpoint::default()
+        };
+        let which = |ep: &Endpoint, body: &str| match body_root(ep, body) {
+            Ok((Root::Types(t), _)) => format!("{:?}", t[0]),
+            Ok(_) => "props".into(),
+            Err(e) => format!("{e:?}"),
+        };
+        // Three line types (bulk): the line after `delete` is an action again.
+        let bulk = line_endpoint(3);
+        assert_eq!(which(&bulk, "{\"delete\":{}}\n{"), which(&bulk, "{"));
+        // After `update` it is the second type; after `index` the source is free-form.
+        assert_ne!(which(&bulk, "{\"update\":{}}\n{"), which(&bulk, "{"));
+        assert_eq!(which(&bulk, "{\"index\":{}}\n{"), "FreeForm");
+        // Two line types (msearch): `delete` is not special, so its next line is the second type.
+        let pairs = line_endpoint(2);
+        assert_ne!(which(&pairs, "{\"delete\":{}}\n{"), which(&pairs, "{"));
+    }
+
+    /// Typed path segments must match literal template segments, and only the next one is offered.
+    #[test]
+    fn request_path_completion_follows_literal_segments() {
+        let ep = |path: &str| Endpoint {
+            urls: vec![Url {
+                path: path.into(),
+                methods: vec!["GET".into()],
+            }],
+            ..Endpoint::default()
+        };
+        let idx = Index {
+            endpoints: vec![ep("/_a/_b"), ep("/_c/_d")],
+            ..Index::default()
+        };
+        let labels = |text: &str| -> Vec<String> {
+            candidates_with(&idx, text, text.len(), None, &crate::NoFields)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| c.label)
+                .collect()
+        };
+        assert_eq!(labels("GET _a/"), ["_b"]);
+        assert_eq!(labels("GET _c/"), ["_d"]);
+        assert_eq!(labels("GET _a/_b/"), Vec::<String>::new());
+        assert_eq!(labels("GET _"), ["_a", "_c"]);
+    }
+
     use crate::Url;
 
     fn named(n: &str) -> TypeRef {

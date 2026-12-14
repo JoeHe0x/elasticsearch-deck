@@ -193,6 +193,19 @@ pub enum TypeRef {
 mod tests {
     use super::*;
 
+    /// `deprecated` is written only when it is true, so the committed index stays small.
+    #[test]
+    fn a_property_serializes_deprecated_only_when_set() {
+        let mut p = Prop::new("a", TypeRef::Other);
+        assert!(!serde_json::to_string(&p).unwrap().contains("deprecated"));
+        p.deprecated = true;
+        assert!(
+            serde_json::to_string(&p)
+                .unwrap()
+                .contains("\"deprecated\":true")
+        );
+    }
+
     /// Indexes written before enum members carried `since` stored bare strings; both shapes must
     /// read, or the bundled and cached indexes would stop loading.
     #[test]

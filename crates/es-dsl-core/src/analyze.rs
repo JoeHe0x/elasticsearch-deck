@@ -915,6 +915,274 @@ mod tests {
         }
     }
 
+    /// The kind of every classified key, with the text it covers.
+    fn kinds(idx: &Index, text: &str) -> Vec<(String, Token)> {
+        key_tokens(idx, text, None)
+            .into_iter()
+            .map(|(range, kind)| (text[range].to_string(), kind))
+            .collect()
+    }
+
+    #[test]
+    fn keys_are_classified_as_keywords_or_chosen_names_at_their_own_offsets() {
+        let text = "POST i/_search\n{\"size\":1,\"query\":{\"match\":{\"title\":\"x\"}}}";
+        assert_eq!(
+            kinds(&index(), text),
+            [
+                ("\"size\"".to_string(), Token::Property),
+                ("\"query\"".to_string(), Token::Property),
+                ("\"match\"".to_string(), Token::Property),
+                ("\"title\"".to_string(), Token::Field),
+            ]
+        );
+        // A key the schema does not know is left unclassified.
+        assert_eq!(kinds(&index(), "POST i/_search\n{\"nope\":1}"), []);
+    }
+
+    #[test]
+    fn keys_below_an_array_slot_or_a_union_are_checked_against_the_element_type() {
+        // `must` holds an array of queries, and the schema also accepts a single object there.
+        for text in [
+            "POST i/_search\n{\"query\":{\"bool\":{\"must\":[{\"mtch\":{}}]}}}",
+            "POST i/_search\n{\"query\":{\"bool\":{\"must\":{\"mtch\":{}}}}}",
+        ] {
+            assert_eq!(
+                found(text, None),
+                vec![pair("Unknown property `mtch`", "\"mtch\"")],
+                "{text}"
+            );
+        }
+        let mut idx = index();
+        idx.endpoints[0].body.push(Prop::new(
+            "either",
+            TypeRef::Union(vec![named("Bool"), named("Query")]),
+        ));
+        let text = "POST i/_search\n{\"either\":{\"must\":[],\"match\":{}}}";
+        assert_eq!(
+            kinds(&idx, text),
+            [
+                ("\"either\"".to_string(), Token::Property),
+                ("\"must\"".to_string(), Token::Property),
+                ("\"match\"".to_string(), Token::Property),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_type_that_accepts_any_key_marks_them_as_chosen_names_and_stays_quiet() {
+        let mut idx = index();
+        idx.endpoints[0].body.push(Prop::new("free", named("Free")));
+        let text = "POST i/_search\n{\"free\":{\"anything\":1}}";
+        assert_eq!(
+            kinds(&idx, text),
+            [
+                ("\"free\"".to_string(), Token::Property),
+                ("\"anything\"".to_string(), Token::Field),
+            ]
+        );
+        assert_eq!(diagnostics(&idx, text, None), vec![]);
+    }
+
+    /// A key is looked up in the type it sits under, not in the request's top level.
+    #[test]
+    fn a_top_level_keyword_is_unknown_one_level_down() {
+        assert_eq!(
+            found("POST i/_search\n{\"query\":{\"size\":1}}", None),
+            vec![pair("Unknown property `size`", "\"size\"")]
+        );
+    }
+
+    /// The page of a key comes from the type that declared it, not from an earlier type in a union
+    /// that never mentioned the key.
+    #[test]
+    fn the_type_page_comes_from_the_type_that_declares_the_key() {
+        let mut idx = index();
+        idx.type_urls
+            .insert("Query".into(), "https://docs/{branch}/query.html".into());
+        idx.type_urls
+            .insert("Bool".into(), "https://docs/{branch}/bool.html".into());
+        idx.endpoints[0].body.push(Prop::new(
+            "either",
+            TypeRef::Union(vec![named("Query"), named("Bool")]),
+        ));
+        let text = "POST i/_search\n{\"either\":{\"must\":[]}}";
+        let at = text.find("must").unwrap() + 1;
+        let h = hover(&idx, text, at, None).unwrap();
+        assert_eq!(h.url.as_deref(), Some("https://docs/current/bool.html"));
+    }
+
+    /// Masking a comment keeps every later offset valid, including after multibyte characters.
+    #[test]
+    fn a_multibyte_comment_does_not_shift_later_ranges() {
+        assert_eq!(
+            found("POST i/_search\n# 中文 é\n{\"qeury\":1}", None),
+            vec![pair("Unknown property `qeury`", "\"qeury\"")]
+        );
+    }
+
+    #[test]
+    fn empty_query_segments_do_not_shift_the_underline_of_the_next_parameter() {
+        assert_eq!(
+            found("POST a/_search?&bad=1&&x", None),
+            vec![
+                pair("Unknown parameter `bad`", "bad"),
+                pair("Unknown parameter `x`", "x")
+            ]
+        );
+    }
+
+    /// Hover picks the request the cursor is in, and the request line's range is the line itself.
+    #[test]
+    fn hover_works_in_a_later_request_and_covers_its_request_line() {
+        let text = "POST i/_search\n{\"size\":1}\nPOST i/_search\n{\"query\":{}}";
+        let at = text.rfind("query").unwrap() + 1;
+        let h = hover(&index(), text, at, None).unwrap();
+        assert_eq!(&text[h.range], "\"query\"");
+        for line_start in [0, text.rfind("POST").unwrap()] {
+            let h = hover(&index(), text, line_start + 1, None).unwrap();
+            assert_eq!(&text[h.range], "POST i/_search", "line at {line_start}");
+        }
+    }
+
+    #[test]
+    fn hover_cards_state_the_version_a_request_or_property_arrived_in() {
+        let mut idx = index();
+        idx.endpoints[0].since = Some([8, 5, 0]);
+        let text = "POST i/_search\n{\"fresh\":true}";
+        let line = hover(&idx, text, 2, None).unwrap();
+        assert!(
+            line.markdown.contains("\n\nSince 8.5.0"),
+            "{}",
+            line.markdown
+        );
+        let at = text.find("fresh").unwrap() + 1;
+        let prop = hover(&idx, text, at, None).unwrap();
+        assert!(
+            prop.markdown.contains("\n\nSince 8.5.0"),
+            "{}",
+            prop.markdown
+        );
+    }
+
+    fn mapping_of(names: &'static [(&'static str, &'static str)]) -> impl crate::Fields {
+        struct Fixed(&'static [(&'static str, &'static str)]);
+        impl crate::Fields for Fixed {
+            fn fields(&self, _: &str) -> std::sync::Arc<[crate::Field]> {
+                self.0
+                    .iter()
+                    .map(|(name, ty)| crate::Field {
+                        name: (*name).into(),
+                        ty: (*ty).into(),
+                        nested: false,
+                    })
+                    .collect()
+            }
+        }
+        Fixed(names)
+    }
+
+    /// A hint sits right after the value, wherever whitespace puts it.
+    #[test]
+    fn enum_hints_land_after_the_value_whatever_surrounds_it() {
+        let cases = [
+            ("{\"query\":{\"order\":\"asc\"}}", "\"asc\""),
+            ("{\"query\":{\"order\" :   \"asc\"}}", "\"asc\""),
+            ("{\"query\":{\"order\":\n  \"asc\" }}", "\"asc\""),
+            // A value still being typed, unquoted, ends at the next delimiter.
+            ("{\"query\":{\"order\": asc,\"field\":\"n\"}}", "asc"),
+            ("{\"query\":{\"order\": asc }}", "asc"),
+            ("{\"query\":{\"order\":+asc}}", "+asc"),
+            // An escaped quote does not end the string.
+            ("{\"query\":{\"order\":\"a\\\"b\"}}", "\"a\\\"b\""),
+        ];
+        for (body, value) in cases {
+            let text = format!("POST i/_search\n{body}");
+            let hints = inlay_hints(&index(), &text, None, &crate::NoFields);
+            let got: Vec<&str> = hints
+                .iter()
+                .map(|h| &text[..h.at])
+                .map(|t| &t[t.len() - value.len()..])
+                .collect();
+            assert_eq!(got, [value], "{body}");
+        }
+        // A container has no end worth marking.
+        let text = "POST i/_search\n{\"query\":{\"order\":{}}}";
+        assert_eq!(inlay_hints(&index(), text, None, &crate::NoFields), vec![]);
+    }
+
+    /// The longest label that still fits is shown; one character more is not.
+    #[test]
+    fn enum_hints_stop_at_the_length_limit() {
+        let member = |name: String| crate::EnumMember { name, since: None };
+        let mut idx = index();
+        // " (" + a + " | " + b + ")" is 6 characters around the two names.
+        idx.enums.insert(
+            "Fits".into(),
+            vec![member("a".repeat(21)), member("b".repeat(21))],
+        );
+        idx.enums.insert(
+            "TooLong".into(),
+            vec![member("a".repeat(22)), member("b".repeat(21))],
+        );
+        idx.endpoints[0].body.push(Prop::new("fits", named("Fits")));
+        idx.endpoints[0]
+            .body
+            .push(Prop::new("long", named("TooLong")));
+        let text = "POST i/_search\n{\"fits\":\"x\",\"long\":\"x\"}";
+        let hints = inlay_hints(&idx, text, None, &crate::NoFields);
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].label.len(), MAX_VALUES_HINT);
+        assert_eq!(&text[..hints[0].at], "POST i/_search\n{\"fits\":\"x\"");
+    }
+
+    /// A field name with an escape is skipped rather than annotated with half a name, even when the
+    /// mapping happens to hold that half.
+    #[test]
+    fn a_field_name_with_an_escape_is_not_annotated() {
+        let text = "POST i/_search\n{\"query\":{\"field\":\"a\\\"b\"}}";
+        let mapping = mapping_of(&[("a\\", "text")]);
+        assert_eq!(inlay_hints(&index(), text, None, &mapping), vec![]);
+        // Without the escape the same slot is annotated.
+        let plain = "POST i/_search\n{\"query\":{\"field\":\"a\"}}";
+        let mapping = mapping_of(&[("a", "text")]);
+        let hints = inlay_hints(&index(), plain, None, &mapping);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(
+            &plain[..hints[0].at],
+            "POST i/_search\n{\"query\":{\"field\":\"a\""
+        );
+    }
+
+    /// In an NDJSON line the root is a type, not a property set; a nested key is looked up under the
+    /// value it sits in, not under the line's own type.
+    #[test]
+    fn a_nested_key_in_an_ndjson_line_is_not_checked_against_the_line_type() {
+        // `index` is declared by `Action`, but its value is an unstructured object.
+        assert_eq!(
+            found("POST _bulk\n{\"index\":{\"_id\":\"1\"}}\n{\"a\":1}\n", None),
+            vec![]
+        );
+        // The line's own keys are still checked.
+        assert_eq!(
+            found("POST _bulk\n{\"indx\":{}}\n{\"a\":1}\n", None),
+            vec![pair("Unknown property `indx`", "\"indx\"")]
+        );
+    }
+
+    /// A body that ends in the middle of a value, with the line break after it, underlines the last
+    /// character that was written rather than pointing past the end of the text.
+    #[test]
+    fn an_unfinished_body_underlines_its_last_character() {
+        for text in [
+            "POST i/_search\n{\"size\":\n",
+            "POST i/_search\n{\"size\":\n\n",
+        ] {
+            let got = found(text, None);
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert_eq!(got[0].1, ":", "{text:?}");
+        }
+    }
+
     #[test]
     fn never_panics_on_any_prefix() {
         let doc = "POST i/_search?pretty&x\n# c\n{\"query\":{\"bool\":{\"must\":[{\"match\":{\"f\":\"é\\\"b\"}}]}},\"size\":1}\nPOST _bulk\n{\"index\":{}}\n{\"中\":1}\n";
