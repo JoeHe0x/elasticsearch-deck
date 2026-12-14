@@ -1,0 +1,739 @@
+_version: 2
+app:
+  monitoring:
+    window:
+      last_1_minute:
+        en: "Last 1 minute"
+        zh-CN: "最近 1 分钟"
+      last_5_minutes:
+        en: "Last 5 minutes"
+        zh-CN: "最近 5 分钟"
+      last_15_minutes:
+        en: "Last 15 minutes"
+        zh-CN: "最近 15 分钟"
+      last_30_minutes:
+        en: "Last 30 minutes"
+        zh-CN: "最近 30 分钟"
+      last_1_hour:
+        en: "Last 1 hour"
+        zh-CN: "最近 1 小时"
+      last_prefix:
+        en: "Last %{span}"
+        zh-CN: "最近 %{span}"
+      chart_window:
+        en: "Chart window"
+        zh-CN: "图表时间范围"
+      chart_window_label:
+        en: "Chart window: %{label}"
+        zh-CN: "图表时间范围：%{label}"
+      span_1_minute:
+        en: "last 1 minute"
+        zh-CN: "最近 1 分钟"
+      span_15_minutes:
+        en: "last 15 minutes"
+        zh-CN: "最近 15 分钟"
+      span_30_minutes:
+        en: "last 30 minutes"
+        zh-CN: "最近 30 分钟"
+      span_1_hour:
+        en: "last hour"
+        zh-CN: "最近 1 小时"
+      now:
+        en: "now"
+        zh-CN: "现在"
+    chart:
+      cpu:
+        en: "CPU"
+        zh-CN: "CPU"
+      jvm_heap:
+        en: "JVM heap"
+        zh-CN: "JVM 堆内存"
+      disk:
+        en: "Disk"
+        zh-CN: "磁盘"
+      indexing:
+        en: "Indexing"
+        zh-CN: "索引操作"
+      search:
+        en: "Search"
+        zh-CN: "搜索"
+      indexing_latency:
+        en: "Indexing latency"
+        zh-CN: "索引延迟"
+      search_latency:
+        en: "Search latency"
+        zh-CN: "搜索延迟"
+      indexing_rate:
+        en: "Indexing rate"
+        zh-CN: "索引速率"
+      search_rate:
+        en: "Search rate"
+        zh-CN: "搜索速率"
+      aggregation_max_node:
+        en: "max node"
+        zh-CN: "节点最大值"
+      aggregation_sum:
+        en: "sum"
+        zh-CN: "总和"
+      aggregation_avg:
+        en: "avg"
+        zh-CN: "平均值"
+      heading:
+        en: "%{title} (%{aggregation})"
+        zh-CN: "%{title}（%{aggregation}）"
+      throughput:
+        en: "Throughput"
+        zh-CN: "吞吐量"
+      latency:
+        en: "Latency"
+        zh-CN: "延迟"
+      trends:
+        en: "Trends"
+        zh-CN: "趋势"
+      performance:
+        en: "Performance"
+        zh-CN: "性能"
+      label:
+        en: "%{heading}, %{span}, latest %{latest}"
+        zh-CN: "%{heading}，%{span}，最新 %{latest}"
+      rate_latency:
+        en: "%{rate} · avg %{latency}"
+        zh-CN: "%{rate} · 平均 %{latency}"
+      avg:
+        en: "avg %{value}"
+        zh-CN: "平均 %{value}"
+      avg_none:
+        en: "avg —"
+        zh-CN: "平均 —"
+      meter_label:
+        en: "%{label} %{value} percent"
+        zh-CN: "%{label} %{value}%"
+      no_data:
+        en: "No data in this window."
+        zh-CN: "此时间范围内没有数据。"
+      no_history:
+        en: "No history in this window."
+        zh-CN: "此时间范围内没有历史数据。"
+    columns:
+      node:
+        en: "Node"
+        zh-CN: "节点"
+      roles:
+        en: "Roles"
+        zh-CN: "角色"
+      cpu:
+        en: "CPU"
+        zh-CN: "CPU"
+      load:
+        en: "Load"
+        zh-CN: "负载"
+      heap:
+        en: "Heap"
+        zh-CN: "堆内存"
+      disk:
+        en: "Disk"
+        zh-CN: "磁盘"
+      gc:
+        en: "GC"
+        zh-CN: "GC"
+      rejected_rate:
+        en: "Rejected/s"
+        zh-CN: "拒绝/秒"
+      indexing_rate:
+        en: "Indexing/s"
+        zh-CN: "索引/秒"
+      search_rate:
+        en: "Search/s"
+        zh-CN: "搜索/秒"
+      index:
+        en: "Index"
+        zh-CN: "索引"
+      health:
+        en: "Health"
+        zh-CN: "运行状况"
+      docs:
+        en: "Docs"
+        zh-CN: "文档数"
+      storage:
+        en: "Storage"
+        zh-CN: "存储"
+      primary_shards:
+        en: "Primary shards"
+        zh-CN: "主分片"
+      replica_shards:
+        en: "Replica shards"
+        zh-CN: "副本分片"
+      shard:
+        en: "Shard"
+        zh-CN: "分片"
+      copy:
+        en: "Copy"
+        zh-CN: "分片副本"
+      state:
+        en: "State"
+        zh-CN: "状态"
+    status:
+      paused:
+        en: "Paused"
+        zh-CN: "已暂停"
+      sampling:
+        en: "Sampling…"
+        zh-CN: "采样中…"
+      no_data_yet:
+        en: "No data yet"
+        zh-CN: "暂无数据"
+      paused_updated:
+        en: "Paused · updated %{age}"
+        zh-CN: "已暂停 · 更新于 %{age}"
+      stale_updated:
+        en: "Stale · updated %{age}"
+        zh-CN: "数据已过期 · 更新于 %{age}"
+      is_stale:
+        en: "is stale"
+        zh-CN: "已过期"
+      is_unavailable:
+        en: "is unavailable"
+        zh-CN: "不可用"
+    empty:
+      paused:
+        en: "Sampling is paused."
+        zh-CN: "采样已暂停。"
+      waiting_nodes:
+        en: "Waiting for node stats."
+        zh-CN: "正在等待节点统计信息。"
+      no_nodes:
+        en: "The cluster reported no nodes."
+        zh-CN: "集群未报告任何节点。"
+      waiting_indices:
+        en: "Waiting for index stats."
+        zh-CN: "正在等待索引统计信息。"
+      no_indices:
+        en: "The cluster reported no indices."
+        zh-CN: "集群未报告任何索引。"
+      no_match:
+        en: "No index matches \"%{query}\"."
+        zh-CN: "没有与“%{query}”匹配的索引。"
+      open_index:
+        en: "Open an index to see its shards."
+        zh-CN: "打开一个索引以查看其分片。"
+      shards_loading:
+        en: "Loading shards…"
+        zh-CN: "正在加载分片…"
+      shards_unavailable:
+        en: "Shard data is unavailable."
+        zh-CN: "分片数据不可用。"
+      shards_none:
+        en: "No shards reported for this index."
+        zh-CN: "此索引未报告任何分片。"
+      first_sample:
+        en: "Waiting for the first sample."
+        zh-CN: "正在等待首次采样。"
+      two_samples:
+        en: "Waiting for two samples."
+        zh-CN: "正在等待两次采样。"
+      more_samples:
+        en: "Waiting for more samples."
+        zh-CN: "正在等待更多采样。"
+    filter:
+      placeholder:
+        en: "Filter indices"
+        zh-CN: "筛选索引"
+    actions:
+      retry:
+        en: "Retry"
+        zh-CN: "重试"
+      refresh_now:
+        en: "Refresh now"
+        zh-CN: "立即刷新"
+      resume:
+        en: "Resume"
+        zh-CN: "继续"
+      pause:
+        en: "Pause"
+        zh-CN: "暂停"
+      resume_sampling:
+        en: "Resume sampling"
+        zh-CN: "继续采样"
+      pause_sampling:
+        en: "Pause sampling"
+        zh-CN: "暂停采样"
+      overview:
+        en: "Overview"
+        zh-CN: "概览"
+      back_to_dashboard:
+        en: "Back to the Dashboard"
+        zh-CN: "返回仪表板"
+      details:
+        en: "Details"
+        zh-CN: "详情"
+      reload_shards:
+        en: "Reload shards"
+        zh-CN: "重新加载分片"
+      retry_index_stats:
+        en: "Retry index stats"
+        zh-CN: "重试索引统计"
+      open_selected_node:
+        en: "Open the selected node"
+        zh-CN: "打开选中的节点"
+      open_selected_index:
+        en: "Open the selected index"
+        zh-CN: "打开选中的索引"
+      clear:
+        en: "Clear"
+        zh-CN: "清除"
+      remove_history:
+        en: "Remove this connection's local history"
+        zh-CN: "移除此连接的本地历史记录"
+    header:
+      sampling:
+        en: "Sampling"
+        zh-CN: "采样"
+      sampling_interval:
+        en: "Sampling interval"
+        zh-CN: "采样间隔"
+      sampling_interval_seconds:
+        en: "Sampling interval: %{seconds} seconds"
+        zh-CN: "采样间隔：%{seconds} 秒"
+      seconds_count:
+        en: "%{count} seconds"
+        zh-CN: "%{count} 秒"
+    health:
+      cluster_health:
+        en: "Cluster health"
+        zh-CN: "集群运行状况"
+      node_stats:
+        en: "Node stats"
+        zh-CN: "节点统计"
+      index_stats:
+        en: "Index stats"
+        zh-CN: "索引统计"
+      index_health:
+        en: "Index health"
+        zh-CN: "索引运行状况"
+      shard_data:
+        en: "Shard data"
+        zh-CN: "分片数据"
+      nodes:
+        en: "Nodes"
+        zh-CN: "节点数"
+      shards:
+        en: "Shards"
+        zh-CN: "分片数"
+      active:
+        en: "Active"
+        zh-CN: "活动率"
+      docs:
+        en: "Docs"
+        zh-CN: "文档数"
+      pending_tasks:
+        en: "Pending tasks"
+        zh-CN: "待处理任务"
+      rejected:
+        en: "Rejected"
+        zh-CN: "已拒绝"
+      nodes_with_data:
+        en: "%{nodes} (%{data} data)"
+        zh-CN: "%{nodes}（其中 %{data} 个数据节点）"
+      shards_active:
+        en: "%{count} active"
+        zh-CN: "%{count} 个活动分片"
+      rejected_in:
+        en: "+%{count} in %{span}"
+        zh-CN: "最近 %{span} +%{count}"
+      summary_status:
+        en: "Cluster health: %{status}"
+        zh-CN: "集群运行状况：%{status}"
+      summary_nodes:
+        en: "%{count} nodes"
+        zh-CN: "%{count} 个节点"
+      summary_active_shards:
+        en: "%{count} active shards"
+        zh-CN: "%{count} 个活动分片"
+      summary_percent_active:
+        en: "%{percent} active"
+        zh-CN: "活动率 %{percent}"
+      summary_unassigned:
+        en: "%{count} unassigned"
+        zh-CN: "%{count} 个未分配"
+      summary_documents:
+        en: "%{count} documents"
+        zh-CN: "%{count} 个文档"
+      summary_stored:
+        en: "%{count} stored"
+        zh-CN: "已存储 %{count}"
+      summary_rejected:
+        en: "%{count} tasks rejected in the last %{span}"
+        zh-CN: "最近 %{span} 内拒绝了 %{count} 个任务"
+    detail:
+      metric_label:
+        en: "%{label}: %{figure}%{suffix}. %{reading}"
+        zh-CN: "%{label}：%{figure}%{suffix}。%{reading}"
+      documents:
+        en: "Documents"
+        zh-CN: "文档数"
+      segments:
+        en: "Segments"
+        zh-CN: "段数"
+      merges:
+        en: "Merges"
+        zh-CN: "合并次数"
+      merges_count:
+        en: "%{count} merges"
+        zh-CN: "%{count} 次合并"
+      segment_one:
+        en: "segment"
+        zh-CN: "段"
+      segment_other:
+        en: "segments"
+        zh-CN: "段"
+      storage:
+        en: "Storage"
+        zh-CN: "存储"
+    node:
+      copy_id:
+        en: "Copy node id"
+        zh-CN: "复制节点 ID"
+      copy_id_label:
+        en: "Copy node id %{id}"
+        zh-CN: "复制节点 ID %{id}"
+      gone:
+        en: "This node is no longer in the node stats response."
+        zh-CN: "此节点已不在节点统计响应中。"
+      gc_share:
+        en: "GC share"
+        zh-CN: "GC 占比"
+      load:
+        en: "load %{one} / %{five} / %{fifteen}"
+        zh-CN: "负载 %{one} / %{five} / %{fifteen}"
+      disk_reading:
+        en: "%{used} / %{total} · %{free} free"
+        zh-CN: "%{used} / %{total} · 可用 %{free}"
+      gc_reading:
+        en: "young %{young} · old %{old}"
+        zh-CN: "新生代 %{young} · 老年代 %{old}"
+      on_this_node:
+        en: "on this node"
+        zh-CN: "本节点"
+      refresh:
+        en: "Refresh"
+        zh-CN: "刷新"
+      flush:
+        en: "Flush"
+        zh-CN: "冲刷"
+      read:
+        en: "Read"
+        zh-CN: "读取"
+      write:
+        en: "Write"
+        zh-CN: "写入"
+      io_total:
+        en: "%{rate} · %{total} total"
+        zh-CN: "%{rate} · 共 %{total}"
+    thread_pools:
+      title:
+        en: "Thread pools"
+        zh-CN: "线程池"
+      pool:
+        en: "Pool"
+        zh-CN: "线程池"
+      active:
+        en: "Active"
+        zh-CN: "活动"
+      queue:
+        en: "Queue"
+        zh-CN: "队列"
+      rejected:
+        en: "Rejected"
+        zh-CN: "已拒绝"
+      completed:
+        en: "Completed"
+        zh-CN: "已完成"
+      new:
+        en: "New"
+        zh-CN: "新增"
+      no_stats:
+        en: "No thread pool stats."
+        zh-CN: "无线程池统计信息。"
+      rejected_note:
+        en: "%{name}: %{count} rejected in the last %{covers}"
+        zh-CN: "%{name}：最近 %{covers} 内拒绝 %{count} 次"
+      none_rejected_note:
+        en: "%{name}: none rejected in the last %{covers}"
+        zh-CN: "%{name}：最近 %{covers} 内无拒绝记录"
+      no_earlier:
+        en: "%{name}: no earlier sample to compare"
+        zh-CN: "%{name}：没有更早的采样可供比较"
+      new_span:
+        en: "New: rejected in the last %{covers}"
+        zh-CN: "新增：最近 %{covers} 内拒绝数"
+    index:
+      stats_pending:
+        en: "The index stats have not arrived yet."
+        zh-CN: "索引统计信息尚未返回。"
+      shard_count_unknown:
+        en: "Shard count unknown"
+        zh-CN: "分片数未知"
+      subtitle_primary_replica:
+        en: "%{primary} %{primary_word} · %{replica} %{replica_word}"
+        zh-CN: "%{primary} 个%{primary_word} · %{replica} 个%{replica_word}"
+      subtitle_primary:
+        en: "%{primary} %{primary_word}"
+        zh-CN: "%{primary} 个%{primary_word}"
+      primary_shard_one:
+        en: "primary shard"
+        zh-CN: "主分片"
+      primary_shard_other:
+        en: "primary shards"
+        zh-CN: "主分片"
+      kind_primary:
+        en: "Primary"
+        zh-CN: "主分片"
+      kind_replica:
+        en: "Replica"
+        zh-CN: "副本"
+      replica_one:
+        en: "replica"
+        zh-CN: "副本"
+      replica_other:
+        en: "replicas"
+        zh-CN: "副本"
+      on_active_shards:
+        en: "on %{active} active %{word}"
+        zh-CN: "%{active} 个活动%{word}上"
+      shard_one:
+        en: "shard"
+        zh-CN: "分片"
+      shard_other:
+        en: "shards"
+        zh-CN: "分片"
+      active_shards:
+        en: "Active shards"
+        zh-CN: "活动分片"
+      shard_reading:
+        en: "%{total} total · %{unassigned} unassigned"
+        zh-CN: "共 %{total} 个 · %{unassigned} 个未分配"
+      shard_reading_initializing:
+        en: " · %{count} initializing"
+        zh-CN: " · %{count} 个正在初始化"
+      shard_reading_relocating:
+        en: " · %{count} relocating"
+        zh-CN: " · %{count} 个正在迁移"
+    shards:
+      title:
+        en: "Shard details"
+        zh-CN: "分片详情"
+      table_label:
+        en: "Shards for %{name}"
+        zh-CN: "%{name} 的分片"
+      not_loaded:
+        en: "Not loaded yet"
+        zh-CN: "尚未加载"
+    history:
+      title:
+        en: "History"
+        zh-CN: "历史记录"
+      samples:
+        en: "Samples"
+        zh-CN: "采样数"
+      in_range:
+        en: "in the %{range}"
+        zh-CN: "范围：%{range}"
+      coverage:
+        en: "Coverage"
+        zh-CN: "覆盖时长"
+      oldest_to_newest:
+        en: "oldest to newest"
+        zh-CN: "从最早到最新"
+      last_sample:
+        en: "Last sample"
+        zh-CN: "最近一次采样"
+      on_this_computer:
+        en: "on this computer"
+        zh-CN: "本机"
+      health:
+        en: "Health"
+        zh-CN: "运行状况"
+      saving_locally:
+        en: "saving locally"
+        zh-CN: "本地保存中"
+      saving_is_off:
+        en: "saving is off"
+        zh-CN: "保存已关闭"
+      stored_here:
+        en: "Stored on this computer"
+        zh-CN: "已存储在本机"
+      skipped:
+        en: "%{count} unreadable lines skipped"
+        zh-CN: "有 %{count} 行无法读取，已跳过"
+      read_error:
+        en: "Could not read local history: %{error}"
+        zh-CN: "无法读取本地历史记录：%{error}"
+      write_error:
+        en: "Could not write local history: %{error}"
+        zh-CN: "无法写入本地历史记录：%{error}"
+      saving_off_description:
+        en: "Saving is off. Samples from this session are not added to the local history."
+        zh-CN: "保存已关闭。本次会话的采样不会加入本地历史记录。"
+      reading:
+        en: "Reading local history…"
+        zh-CN: "正在读取本地历史记录…"
+      no_range:
+        en: "No samples in this range."
+        zh-CN: "此范围内没有采样。"
+      red_yellow:
+        en: "%{red} red · %{yellow} yellow"
+        zh-CN: "红色 %{red} 个 · 黄色 %{yellow} 个"
+      yellow_only:
+        en: "%{yellow} yellow"
+        zh-CN: "黄色 %{yellow} 个"
+      no_samples:
+        en: "No samples"
+        zh-CN: "无采样"
+      all_green:
+        en: "All green"
+        zh-CN: "全部为绿色"
+      keep:
+        en: "Keep %{retention}d"
+        zh-CN: "保留 %{retention} 天"
+      retention:
+        en: "History retention"
+        zh-CN: "历史记录保留期"
+      keep_days:
+        en: "Keep history for %{retention} days"
+        zh-CN: "历史记录保留 %{retention} 天"
+      one_day:
+        en: "1 day"
+        zh-CN: "1 天"
+      days:
+        en: "%{days} days"
+        zh-CN: "%{days} 天"
+      saving:
+        en: "Saving"
+        zh-CN: "保存中"
+      "off":
+        en: "Off"
+        zh-CN: "关闭"
+      stop_saving:
+        en: "Stop saving samples on this computer"
+        zh-CN: "停止在本机保存采样"
+      start_saving:
+        en: "Start saving samples on this computer"
+        zh-CN: "开始在本机保存采样"
+      saving_on:
+        en: "History saving is on"
+        zh-CN: "历史记录保存已开启"
+      saving_off_label:
+        en: "History saving is off"
+        zh-CN: "历史记录保存已关闭"
+      clear_local:
+        en: "Clear local history"
+        zh-CN: "清除本地历史记录"
+      clear_title:
+        en: "Clear local history?"
+        zh-CN: "清除本地历史记录？"
+      clear_description:
+        en: "The samples stored on this computer for this connection are removed. Other connections are kept."
+        zh-CN: "将删除此连接存储在本机上的采样，其他连接的数据会保留。"
+      clear_confirm:
+        en: "Clear history"
+        zh-CN: "清除历史记录"
+      local_samples:
+        en: "Local samples"
+        zh-CN: "本地采样"
+      numeric_note:
+        en: "Numeric samples only; no requests, URLs or credentials."
+        zh-CN: "仅保存数值采样；不包含请求、URL 或凭据。"
+    tables:
+      nodes:
+        en: "Nodes"
+        zh-CN: "节点"
+      node_one:
+        en: "1 node"
+        zh-CN: "1 个节点"
+      node_count:
+        en: "%{count} nodes"
+        zh-CN: "%{count} 个节点"
+      indices:
+        en: "Indices"
+        zh-CN: "索引"
+      index_one:
+        en: "index"
+        zh-CN: "索引"
+      index_other:
+        en: "indices"
+        zh-CN: "索引"
+      summary_shown:
+        en: "%{shown} of %{total} %{word}"
+        zh-CN: "显示 %{shown} 个，共 %{total} 个%{word}"
+      summary_total:
+        en: "%{total} %{word}"
+        zh-CN: "共 %{total} 个%{word}"
+    age:
+      just_now:
+        en: "just now"
+        zh-CN: "刚刚"
+      seconds_ago:
+        en: "%{seconds}s ago"
+        zh-CN: "%{seconds} 秒前"
+      minutes_ago:
+        en: "%{minutes}m ago"
+        zh-CN: "%{minutes} 分钟前"
+      hours_ago:
+        en: "%{hours}h ago"
+        zh-CN: "%{hours} 小时前"
+      updated:
+        en: "Updated %{age}"
+        zh-CN: "更新于 %{age}"
+    vital:
+      load:
+        en: "load %{load}"
+        zh-CN: "负载 %{load}"
+      load_none:
+        en: "load —"
+        zh-CN: "负载 —"
+      free:
+        en: "%{size} free"
+        zh-CN: "可用 %{size}"
+    errors:
+      not_connected:
+        en: "not connected"
+        zh-CN: "未连接"
+      cluster_privilege:
+        en: "the cluster monitor privilege"
+        zh-CN: "集群的 monitor 权限"
+      index_privilege:
+        en: "the index monitor privilege"
+        zh-CN: "索引的 monitor 权限"
+      http_401:
+        en: "HTTP 401; sign in again or check the credentials"
+        zh-CN: "HTTP 401；请重新进行身份验证或检查凭据"
+      http_403:
+        en: "HTTP 403; this connection needs %{privilege}"
+        zh-CN: "HTTP 403；此连接需要%{privilege}"
+      health_not_json:
+        en: "the response was not cluster health JSON"
+        zh-CN: "响应不是集群运行状况的 JSON"
+      nodes_not_json:
+        en: "the node stats response was not JSON"
+        zh-CN: "节点统计响应不是 JSON"
+      nodes_no_nodes:
+        en: "the node stats response had no nodes"
+        zh-CN: "节点统计响应中没有节点"
+      stats_not_json:
+        en: "the index stats response was not JSON"
+        zh-CN: "索引统计响应不是 JSON"
+      stats_no_indices:
+        en: "the index stats response had no indices"
+        zh-CN: "索引统计响应中没有索引"
+      index_health_not_json:
+        en: "the index health response was not JSON"
+        zh-CN: "索引运行状况响应不是 JSON"
+      index_health_no_indices:
+        en: "the index health response had no indices"
+        zh-CN: "索引运行状况响应中没有索引"
+      last_success:
+        en: "; last success %{age}"
+        zh-CN: "；上次成功 %{age}"
+      issue:
+        en: "%{label} %{state}: %{reason}"
+        zh-CN: "%{label}%{state}：%{reason}"

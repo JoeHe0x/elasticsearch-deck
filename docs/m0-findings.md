@@ -603,3 +603,50 @@ hide or reshape `_nodes/stats`; a real large cluster and the UI at that size.
 - Not verified: a live cluster with restricted `_cat/indices` columns or `_data_stream`; the
   rendered health dot and badge layout in a narrow sidebar; data stream row ordering against a
   large stream list.
+
+## Internationalization (2026-12-14)
+
+- **The kit does not translate the application, but it exposes the machinery.** `gpui-kit` 0.13.0
+  re-exports `gpui-component` 0.13.0, which uses `rust-i18n` 4.2.4 and ships
+  `gpui-component-0.13.0/locales/ui.yml` with en, it, ja, pt-BR, ru, zh-CN, zh-HK and zh-TW for
+  component strings (calendar, pagination, attachment actions, and so on). `set_locale` is
+  re-exported from the component and changes the one global locale both crates' `t!` calls read.
+- **Integration follows the kit's documented path.** `es-deck` declares `rust-i18n = "4.2"`, calls
+  `rust_i18n::i18n!("locales", fallback = "en")` in its crate root, and registers
+  `rust_i18n::extend!(gpui_component)` before `gpui_kit::init`, so a `gpui_component.*` key in
+  `crates/es-deck/locales/ui.yml` can override a built-in string. Application strings live under
+  the `app.*` namespace.
+- **Switching is manual past `set_locale`.** GPUI does not track the locale. `Console::set_language`
+  applies it, rewrites both the native and the window menu bars, and calls `cx.refresh_windows()`.
+  Labels already built into an open dialog (including Settings) keep the old language until the
+  dialog is reopened.
+- **Scope now is the whole interface.** Every user-visible string in `es-deck` is translated
+  (en, zh-CN): menus, rail, tree, console, data browser, monitoring pages, history, settings,
+  command palette, connection dialog, tables and notices. Keys are split by surface across
+  `crates/es-deck/locales/ui.yml` and the per-module `monitoring.yml`, `console.yml` and
+  `misc.yml`; rust-i18n merges the directory. Deliberately untranslated: Elasticsearch
+  protocol and state values (cluster health, shard states, node roles, thread-pool names),
+  language autonyms, user data (index, field and document values), HTTP methods and paths, JSON,
+  shortcut glyphs, and the product name. State values stay in the spelling the cluster reports —
+  `green`/`yellow`/`red` in the tree, `Green`/`Yellow`/`Red` and `Started`/`Unassigned` in the
+  monitoring tables — because they are data from Elasticsearch, not interface copy; the labels
+  around them are localized. The choice is stored in `language.json` next to `appearance.json` and
+  applied before the first window is built.
+- **Terminology follows the Elastic Chinese sources.** The zh-CN values use the nouns of the
+  official Chinese Elasticsearch reference and Kibana's zh-CN bundle: index, shard, primary
+  shard, replica shard, data stream, index template, ingest pipeline, thread pool, cluster
+  health, JVM, GC, read-only and API key are translated with the wording those sources use.
+  Where the two sources disagree, the reference documentation wins (it says "摄取管道" where
+  Kibana says "采集管道", and "集群健康" where Kibana says "运行状况"). The reference
+  documentation also settles the shard and GC nouns: "活动分片" (not "活跃分片"), "新生代" and
+  "老年代" (not "年轻代"), "重定位" (not "迁移"), "冲刷" for flush (not "刷写"), and "段" for a
+  Lucene segment. Shim labels such as `monitor` privilege names and `index.max_result_window`
+  stay verbatim so they still match what users type in the console.
+- **Out of the kit's scope:** date, number, currency and plural formatting, and RTL layout
+  mirroring. The component locale files only select strings.
+- Tests: 629 keys with matching en and zh-CN values and no placeholder differences (`%{name}`
+  sets match per key), language persistence, tests that pin the protocol words the cluster reports,
+  and the 303 `es-deck` tests. Deliberate locale fragments (leading spaces, ` · ` separators and
+  the trailing `，共 %{total} 条`) are kept as separate keys rather than assembled at call sites.
+  Not verified: a rendered run of the Chinese interface; the macOS native menu after a switch
+  (only compilation and headless tests ran here).

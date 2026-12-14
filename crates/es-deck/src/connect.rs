@@ -26,6 +26,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Window, div, rems,
 };
+use rust_i18n::t;
 
 /// A cluster that answered `GET /`; the owner starts completion against it.
 pub struct Connected {
@@ -66,12 +67,22 @@ impl Failure {
 /// the last toast instead of stacking another.
 struct ConnectFailure;
 
-const AUTH: [(AuthKind, &str); 4] = [
-    (AuthKind::None, "None"),
-    (AuthKind::Basic, "Basic"),
-    (AuthKind::ApiKey, "API key"),
-    (AuthKind::Bearer, "Bearer token"),
+const AUTH: [AuthKind; 4] = [
+    AuthKind::None,
+    AuthKind::Basic,
+    AuthKind::ApiKey,
+    AuthKind::Bearer,
 ];
+
+/// The visible name of an authentication kind, as the radio group shows it.
+fn auth_label(kind: AuthKind) -> String {
+    match kind {
+        AuthKind::None => t!("app.connect.auth_none").to_string(),
+        AuthKind::Basic => t!("app.connect.auth_basic").to_string(),
+        AuthKind::ApiKey => t!("app.connect.auth_api_key").to_string(),
+        AuthKind::Bearer => t!("app.connect.auth_bearer").to_string(),
+    }
+}
 
 pub struct ConnectPanel {
     path: PathBuf,
@@ -117,7 +128,7 @@ impl ConnectPanel {
             url: input("https://localhost:9200", window, cx),
             user: input("elastic", window, cx),
             secret,
-            ca_file: input("Optional PEM file", window, cx),
+            ca_file: input(&t!("app.connect.optional_pem"), window, cx),
             timeout: input("30", window, cx),
             insecure: false,
             auth: AuthKind::None,
@@ -182,7 +193,7 @@ impl ConnectPanel {
             self.fill(&blank(), window, cx);
             return;
         }
-        let name = format!("{} copy", self.name(cx));
+        let name = t!("app.connect.copy_name", name = self.name(cx));
         self.name.update(cx, |s, cx| s.set_value(name, window, cx));
         self.secret.update(cx, |s, cx| s.set_value("", window, cx));
         (self.load_warning, self.editing, self.secret_warning) = (None, None, None);
@@ -247,7 +258,7 @@ impl ConnectPanel {
     fn report_failure(
         &mut self,
         window: &mut Window,
-        title: &'static str,
+        title: &str,
         message: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
@@ -268,7 +279,7 @@ impl ConnectPanel {
     /// or at startup), the owner opens it in response to [`NeedsSecret`].
     fn failed(
         &mut self,
-        title: &'static str,
+        title: &str,
         failure: Failure,
         in_dialog: bool,
         window: &mut Window,
@@ -283,7 +294,7 @@ impl ConnectPanel {
         let Failure::Keychain(e) = failure else {
             return;
         };
-        let message: SharedString = format!("{e}. Enter the secret here and connect again.").into();
+        let message: SharedString = t!("app.connect.keychain_retry", error = e.to_string()).into();
         self.secret_warning = Some(message.clone());
         self.announcement = Some(format!("{title}. {message}").into());
         if in_dialog {
@@ -324,11 +335,16 @@ impl ConnectPanel {
                 match outcome {
                     Ok(v) => {
                         this.notice = Some(
-                            format!("Connection works. Elasticsearch {}.{}.{}", v[0], v[1], v[2])
-                                .into(),
+                            t!(
+                                "app.connect.connection_works",
+                                version = format!("{}.{}.{}", v[0], v[1], v[2])
+                            )
+                            .into(),
                         )
                     }
-                    Err(e) => this.failed("Could not connect", e, true, window, cx),
+                    Err(e) => {
+                        this.failed(&t!("app.connect.could_not_connect"), e, true, window, cx)
+                    }
                 }
                 cx.notify();
             })
@@ -347,7 +363,12 @@ impl ConnectPanel {
             self.secret_warning,
         ) = (None, None, None, None);
         if conn.name.is_empty() {
-            self.report_failure(window, "Could not save", "A name is required.", cx);
+            self.report_failure(
+                window,
+                &t!("app.connect.could_not_save"),
+                t!("app.connect.name_required"),
+                cx,
+            );
             return;
         }
         let path = self.path.clone();
@@ -364,9 +385,9 @@ impl ConnectPanel {
                     Ok(saved) => {
                         this.saved = saved;
                         this.editing = Some(name);
-                        this.notice = Some("Saved.".into());
+                        this.notice = Some(t!("app.connect.saved").into());
                     }
-                    Err(e) => this.failed("Could not save", e, true, window, cx),
+                    Err(e) => this.failed(&t!("app.connect.could_not_save"), e, true, window, cx),
                 }
                 cx.notify();
             })
@@ -442,7 +463,9 @@ impl ConnectPanel {
                             }
                         }
                     }
-                    Err(e) => this.failed("Could not connect", e, !quiet, window, cx),
+                    Err(e) => {
+                        this.failed(&t!("app.connect.could_not_connect"), e, !quiet, window, cx)
+                    }
                 }
                 cx.notify();
             })
@@ -458,9 +481,9 @@ impl ConnectPanel {
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
             let (this, name) = (this.clone(), name.clone());
             alert
-                .title(format!("Delete connection \"{name}\"?"))
-                .description("Its saved password, API key or token is removed from the keychain.")
-                .ok_text("Delete connection")
+                .title(t!("app.connect.delete_title", name = name))
+                .description(t!("app.connect.delete_description"))
+                .ok_text(t!("app.connect.delete_ok"))
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     this.update(cx, |this, cx| this.delete(name.clone(), window, cx));
@@ -482,9 +505,17 @@ impl ConnectPanel {
                         this.saved = saved;
                         let next = this.saved.first().cloned().unwrap_or_else(blank);
                         this.fill(&next, window, cx);
-                        window.push_notification(format!("Deleted connection {name}."), cx);
+                        window.push_notification(
+                            t!("app.connect.deleted", name = name).to_string(),
+                            cx,
+                        );
                     }
-                    Err(e) => this.report_failure(window, "Could not delete", e.to_string(), cx),
+                    Err(e) => this.report_failure(
+                        window,
+                        &t!("app.connect.could_not_delete"),
+                        e.to_string(),
+                        cx,
+                    ),
                 }
                 cx.notify();
             })
@@ -494,7 +525,11 @@ impl ConnectPanel {
     }
 
     /// One labelled form row.
-    fn field(label: &str, input: impl IntoElement, cx: &Context<Self>) -> AnyElement {
+    fn field(
+        label: impl Into<SharedString>,
+        input: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -503,7 +538,7 @@ impl ConnectPanel {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(label.to_string()),
+                    .child(label.into()),
             )
             .child(input)
             .into_any_element()
@@ -527,7 +562,7 @@ impl ConnectPanel {
                     .justify_between()
                     .text_xs()
                     .text_color(muted)
-                    .child("Saved connections")
+                    .child(t!("app.connect.saved_connections"))
                     .children((!self.saved.is_empty()).then(|| self.saved.len().to_string())),
             )
             .child(
@@ -535,7 +570,7 @@ impl ConnectPanel {
                     .outline()
                     .w_full()
                     .icon(IconName::Plus)
-                    .label("New connection")
+                    .label(t!("app.connect.new_connection"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let blank = blank();
                         this.fill(&blank, window, cx);
@@ -561,13 +596,13 @@ impl ConnectPanel {
                                 div()
                                     .text_sm()
                                     .text_color(muted)
-                                    .child("No saved connections"),
+                                    .child(t!("app.connect.no_saved")),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("Connections you save appear here."),
+                                    .child(t!("app.connect.no_saved_hint")),
                             )
                     }))
                     .children(self.saved.iter().map(|c| {
@@ -595,20 +630,20 @@ impl ConnectPanel {
 
     fn render_form(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
-        let auth_ix = AUTH.iter().position(|(k, _)| *k == self.auth);
+        let auth_ix = AUTH.iter().position(|k| *k == self.auth);
         let on_auth = {
             let this = this.clone();
             move |ix: &usize, _: &mut Window, cx: &mut gpui_kit::App| {
                 this.update(cx, |t, cx| {
-                    t.auth = AUTH[*ix].0;
+                    t.auth = AUTH[*ix];
                     cx.notify();
                 })
             }
         };
         let secret_label = match self.auth {
-            AuthKind::Basic => "Password",
-            AuthKind::ApiKey => "API key",
-            _ => "Token",
+            AuthKind::Basic => t!("app.connect.password").to_string(),
+            AuthKind::ApiKey => t!("app.connect.api_key").to_string(),
+            _ => t!("app.connect.token").to_string(),
         };
         div()
             .flex()
@@ -617,34 +652,37 @@ impl ConnectPanel {
             .flex_1()
             .min_w_0()
             .child(Self::field(
-                "Name",
-                Input::new(&self.name).aria_label("Name"),
+                t!("app.connect.name"),
+                Input::new(&self.name).aria_label(t!("app.connect.name")),
                 cx,
             ))
             .child(Self::field(
-                "URL",
-                Input::new(&self.url).aria_label("URL"),
+                t!("app.connect.url"),
+                Input::new(&self.url).aria_label(t!("app.connect.url")),
                 cx,
             ))
             .child(Self::field(
-                "Authentication",
+                t!("app.connect.authentication"),
                 RadioGroup::horizontal("auth")
                     .children(
                         AUTH.iter()
                             .enumerate()
-                            .map(|(i, (_, l))| Radio::new(("auth", i)).label(*l)),
+                            .map(|(i, kind)| Radio::new(("auth", i)).label(auth_label(*kind))),
                     )
                     .selected_index(auth_ix)
                     .on_click(on_auth),
                 cx,
             ))
-            .children(
-                (self.auth == AuthKind::Basic)
-                    .then(|| Self::field("User", Input::new(&self.user).aria_label("User"), cx)),
-            )
+            .children((self.auth == AuthKind::Basic).then(|| {
+                Self::field(
+                    t!("app.connect.user"),
+                    Input::new(&self.user).aria_label(t!("app.connect.user")),
+                    cx,
+                )
+            }))
             .children((self.auth != AuthKind::None).then(|| {
                 Self::field(
-                    secret_label,
+                    secret_label.clone(),
                     Input::new(&self.secret)
                         .aria_label(secret_label)
                         .mask_toggle(),
@@ -652,18 +690,18 @@ impl ConnectPanel {
                 )
             }))
             .child(Self::field(
-                "CA certificate",
-                Input::new(&self.ca_file).aria_label("CA certificate"),
+                t!("app.connect.ca_certificate"),
+                Input::new(&self.ca_file).aria_label(t!("app.connect.ca_certificate")),
                 cx,
             ))
             .child(Self::field(
-                "Timeout (seconds)",
-                Input::new(&self.timeout).aria_label("Timeout in seconds"),
+                t!("app.connect.timeout"),
+                Input::new(&self.timeout).aria_label(t!("app.connect.timeout_aria")),
                 cx,
             ))
             .child(
                 Checkbox::new("insecure")
-                    .label("Skip certificate verification")
+                    .label(t!("app.connect.skip_verify").to_string())
                     .checked(self.insecure)
                     .on_click(move |checked: &bool, _, cx| {
                         this.update(cx, |t, cx| {
@@ -680,10 +718,12 @@ impl ConnectPanel {
                     .gap_2()
                     .text_sm()
                     .text_color(warning)
-                    .child(Icon::new(IconName::TriangleAlert).small().text_color(warning))
                     .child(
-                        "The server's identity is not checked. Use this only on a network you trust.",
+                        Icon::new(IconName::TriangleAlert)
+                            .small()
+                            .text_color(warning),
                     )
+                    .child(t!("app.connect.insecure_warning"))
             }))
     }
 
@@ -723,8 +763,8 @@ impl ConnectPanel {
                         .outline()
                         .danger()
                         .icon(IconName::Trash)
-                        .label("Delete…")
-                        .tooltip("Remove this connection and its saved secret")
+                        .label(t!("app.connect.delete"))
+                        .tooltip(t!("app.connect.delete_tooltip"))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.confirm_delete(window, cx)),
                         )
@@ -734,7 +774,7 @@ impl ConnectPanel {
                     Button::new("test")
                         .outline()
                         .icon(IconName::Play)
-                        .label("Test connection")
+                        .label(t!("app.connect.test"))
                         .disabled(self.busy)
                         .on_click(cx.listener(|this, _, window, cx| this.test(window, cx))),
                 )
@@ -742,7 +782,7 @@ impl ConnectPanel {
                     Button::new("save")
                         .outline()
                         .icon(IconName::Save)
-                        .label("Save")
+                        .label(t!("app.action.save"))
                         .disabled(self.busy)
                         .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                 )
@@ -750,11 +790,11 @@ impl ConnectPanel {
                     Button::new("connect")
                         .primary()
                         .icon(IconName::Plug)
-                        .label("Connect")
+                        .label(t!("app.connect.connect"))
                         .loading(self.busy)
                         // Only worth a tooltip when it says something the label does not.
                         .when(hint, |button| {
-                            button.tooltip("An empty secret keeps the one in the keychain")
+                            button.tooltip(t!("app.connect.empty_secret"))
                         })
                         .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
                 ),
@@ -820,10 +860,9 @@ fn persist(
     let mut saved = connection::load(path).map_err(Failure::from_client)?;
     let old = old.filter(|o| *o != conn.name);
     if old.is_some() && saved.iter().any(|c| c.name == conn.name) {
-        return Err(Failure::Message(format!(
-            "A connection named \"{}\" already exists.",
-            conn.name
-        )));
+        return Err(Failure::Message(
+            t!("app.connect.duplicate", name = conn.name).to_string(),
+        ));
     }
     if conn.auth != AuthKind::None {
         let secret = match (typed.is_empty(), old) {

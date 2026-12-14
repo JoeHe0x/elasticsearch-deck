@@ -15,11 +15,13 @@ mod fonts;
 mod history_list;
 mod hits_table;
 mod hover_card;
+mod language;
 mod library;
 mod lsp_client;
 mod menu_bar;
 mod menu_look;
 mod monitoring;
+mod motion;
 mod navigation;
 mod paint;
 mod palette;
@@ -34,14 +36,20 @@ mod tray;
 
 use anyhow::{Context as _, Result};
 use es_dsl_core::{Index, parse_version};
+use gpui_kit::component as gpui_component;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::tooltip::TooltipDefaults;
 use gpui_kit::{AppContext as _, Bounds, TextRenderingMode, WindowBounds, WindowOptions, px, size};
+
+rust_i18n::i18n!("locales", fallback = "en");
 
 fn main() -> Result<()> {
     let config = dirs::config_dir()
         .context("no user config directory")?
         .join("elasticsearch-deck");
+    // Applied before the window exists so the first frame, including the menus built below,
+    // already uses the remembered language.
+    language::Language::load(&config.join("language.json")).apply();
     // The index for the connected version is downloaded on connect; this one is used until then and
     // when that fails. An argument replaces it, for debugging.
     let index: Index = match std::env::args().nth(1) {
@@ -63,6 +71,9 @@ fn main() -> Result<()> {
     gpui_kit::application()
         .with_assets(assets::AppAssets)
         .run(move |cx| {
+            // Lets a `gpui_component.*` key in this crate's locale file override the component's
+            // built-in string. Registered before `init`, as the kit documents.
+            rust_i18n::extend!(gpui_component);
             gpui_kit::init(cx);
             // Tooltips that replace each other (a row of buttons, the tree) jump between anchors
             // when the pointer moves; sliding between them draws attention to the motion rather

@@ -16,6 +16,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
     px,
 };
+use rust_i18n::t;
 
 /// The table as the Console result and the Data Browser both show it.
 pub fn view(table: &Entity<TableState<HitsTable>>) -> impl IntoElement {
@@ -48,7 +49,8 @@ pub fn columns_menu(
         menu
     } else {
         menu.item(
-            PopupMenuItem::new("Show all").on_click(move |_, window, cx| show_all(window, cx)),
+            PopupMenuItem::new(t!("app.hits.show_all"))
+                .on_click(move |_, window, cx| show_all(window, cx)),
         )
         .separator()
     };
@@ -312,14 +314,14 @@ impl TableDelegate for HitsTable {
         {
             let shown = value_text(&value);
             let (copy_row, copy_col) = (right_row, col_ix);
-            menu = menu
-                .item(PopupMenuItem::new("Copy cell").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(shown.clone()))
-                }))
+            menu =
+                menu.item(PopupMenuItem::new(t!("app.hits.copy_cell")).on_click(
+                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(shown.clone())),
+                ))
                 .separator();
             if let Some(open) = self.on_open_cell.clone() {
                 menu = menu.item(
-                    PopupMenuItem::new(format!("Preview or edit \"{field}\""))
+                    PopupMenuItem::new(t!("app.hits.preview_or_edit", field = field))
                         .on_click(move |_, window, cx| open(copy_row, copy_col, window, cx)),
                 );
             }
@@ -328,7 +330,7 @@ impl TableDelegate for HitsTable {
             return menu;
         };
         menu.item(
-            PopupMenuItem::new("Copy row as JSON").on_click(move |_, _, cx| {
+            PopupMenuItem::new(t!("app.hits.copy_row")).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(doc.clone()))
             }),
         )

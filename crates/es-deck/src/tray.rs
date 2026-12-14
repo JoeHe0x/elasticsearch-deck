@@ -2,6 +2,7 @@
 //! instead of leaving a minimized copy in the taskbar.
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use rust_i18n::t;
 use std::os::windows::ffi::OsStrExt as _;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -171,9 +172,11 @@ fn menu(tray: HWND) {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let _ = AppendMenuW(menu, MF_STRING, SHOW, w!("Show"));
+        let show_label: Vec<u16> = t!("app.tray.show").encode_utf16().chain(Some(0)).collect();
+        let quit_label: Vec<u16> = t!("app.tray.quit").encode_utf16().chain(Some(0)).collect();
+        let _ = AppendMenuW(menu, MF_STRING, SHOW, PCWSTR(show_label.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"));
+        let _ = AppendMenuW(menu, MF_STRING, QUIT, PCWSTR(quit_label.as_ptr()));
         let mut point = POINT::default();
         let _ = GetCursorPos(&mut point);
         let _ = SetForegroundWindow(tray);

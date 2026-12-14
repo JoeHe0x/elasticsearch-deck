@@ -26,6 +26,7 @@ use es_client::monitoring_history::{HistoryPoint, connection_key, from_unix_mill
 use es_client::{Client, Request, Response};
 use futures::StreamExt as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::PresencePhase;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::dialog::AlertDialog;
@@ -46,6 +47,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window, div,
     linear_color_stop, linear_gradient, px, rems,
 };
+use rust_i18n::t;
 
 use crate::dashboard_history::{self, Range as HistoryRange};
 use crate::surface::Surfaces;
@@ -80,16 +82,10 @@ const SLOW_EVERY: u32 = 6;
 
 /// The chart windows offered by the page. The sample ring covers the widest of them, so every
 /// window fills once the page has sampled that long.
-const WINDOWS: [(u64, &str); 5] = [
-    (60, "Last 1 minute"),
-    (300, "Last 5 minutes"),
-    (900, "Last 15 minutes"),
-    (1_800, "Last 30 minutes"),
-    (3_600, "Last 1 hour"),
-];
+const WINDOWS: [u64; 5] = [60, 300, 900, 1_800, 3_600];
 
 /// The widest window above; the sample ring must always cover it.
-const WIDEST_WINDOW: Duration = Duration::from_secs(WINDOWS[WINDOWS.len() - 1].0);
+const WIDEST_WINDOW: Duration = Duration::from_secs(WINDOWS[WINDOWS.len() - 1]);
 
 /// How far past the widest window the ring keeps its oldest point, so the first rate in the
 /// window still has a predecessor at the slowest pace.
@@ -215,23 +211,27 @@ impl ChartKind {
     /// The larger charts below the band, which keep axes.
     const LATENCY: [Self; 2] = [Self::IndexingLatency, Self::SearchLatency];
 
-    fn title(self) -> &'static str {
+    fn title(self) -> String {
         match self {
-            Self::Cpu => "CPU",
-            Self::Heap => "JVM heap",
-            Self::Disk => "Disk",
-            Self::Indexing => "Indexing",
-            Self::Search => "Search",
-            Self::IndexingLatency => "Indexing latency",
-            Self::SearchLatency => "Search latency",
+            Self::Cpu => t!("app.monitoring.chart.cpu").to_string(),
+            Self::Heap => t!("app.monitoring.chart.jvm_heap").to_string(),
+            Self::Disk => t!("app.monitoring.chart.disk").to_string(),
+            Self::Indexing => t!("app.monitoring.chart.indexing").to_string(),
+            Self::Search => t!("app.monitoring.chart.search").to_string(),
+            Self::IndexingLatency => t!("app.monitoring.chart.indexing_latency").to_string(),
+            Self::SearchLatency => t!("app.monitoring.chart.search_latency").to_string(),
         }
     }
 
-    fn aggregation(self) -> &'static str {
+    fn aggregation(self) -> String {
         match self {
-            Self::Cpu | Self::Heap | Self::Disk => "max node",
-            Self::Indexing | Self::Search => "sum",
-            Self::IndexingLatency | Self::SearchLatency => "avg",
+            Self::Cpu | Self::Heap | Self::Disk => {
+                t!("app.monitoring.chart.aggregation_max_node").to_string()
+            }
+            Self::Indexing | Self::Search => t!("app.monitoring.chart.aggregation_sum").to_string(),
+            Self::IndexingLatency | Self::SearchLatency => {
+                t!("app.monitoring.chart.aggregation_avg").to_string()
+            }
         }
     }
 
@@ -270,7 +270,12 @@ impl ChartKind {
     }
 
     fn heading(self) -> String {
-        format!("{} ({})", self.title(), self.aggregation())
+        t!(
+            "app.monitoring.chart.heading",
+            title = self.title(),
+            aggregation = self.aggregation()
+        )
+        .to_string()
     }
 
     fn points(self, series: &ChartSeries) -> &[ChartPoint] {
@@ -359,18 +364,18 @@ impl NodeColumn {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title(self) -> String {
         match self {
-            Self::Name => "Node",
-            Self::Roles => "Roles",
-            Self::Cpu => "CPU",
-            Self::Load => "Load",
-            Self::Heap => "Heap",
-            Self::Disk => "Disk",
-            Self::Gc => "GC",
-            Self::Rejected => "Rejected/s",
-            Self::Indexing => "Indexing/s",
-            Self::Search => "Search/s",
+            Self::Name => t!("app.monitoring.columns.node").to_string(),
+            Self::Roles => t!("app.monitoring.columns.roles").to_string(),
+            Self::Cpu => t!("app.monitoring.columns.cpu").to_string(),
+            Self::Load => t!("app.monitoring.columns.load").to_string(),
+            Self::Heap => t!("app.monitoring.columns.heap").to_string(),
+            Self::Disk => t!("app.monitoring.columns.disk").to_string(),
+            Self::Gc => t!("app.monitoring.columns.gc").to_string(),
+            Self::Rejected => t!("app.monitoring.columns.rejected_rate").to_string(),
+            Self::Indexing => t!("app.monitoring.columns.indexing_rate").to_string(),
+            Self::Search => t!("app.monitoring.columns.search_rate").to_string(),
         }
     }
 
@@ -601,16 +606,16 @@ impl IndexColumn {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title(self) -> String {
         match self {
-            Self::Name => "Index",
-            Self::Health => "Health",
-            Self::Docs => "Docs",
-            Self::Storage => "Storage",
-            Self::Search => "Search/s",
-            Self::Indexing => "Indexing/s",
-            Self::Primaries => "Primary shards",
-            Self::Replicas => "Replica shards",
+            Self::Name => t!("app.monitoring.columns.index").to_string(),
+            Self::Health => t!("app.monitoring.columns.health").to_string(),
+            Self::Docs => t!("app.monitoring.columns.docs").to_string(),
+            Self::Storage => t!("app.monitoring.columns.storage").to_string(),
+            Self::Search => t!("app.monitoring.columns.search_rate").to_string(),
+            Self::Indexing => t!("app.monitoring.columns.indexing_rate").to_string(),
+            Self::Primaries => t!("app.monitoring.columns.primary_shards").to_string(),
+            Self::Replicas => t!("app.monitoring.columns.replica_shards").to_string(),
         }
     }
 
@@ -838,14 +843,14 @@ impl ShardColumn {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title(self) -> String {
         match self {
-            Self::Shard => "Shard",
-            Self::Kind => "Copy",
-            Self::State => "State",
-            Self::Node => "Node",
-            Self::Docs => "Docs",
-            Self::Store => "Storage",
+            Self::Shard => t!("app.monitoring.columns.shard").to_string(),
+            Self::Kind => t!("app.monitoring.columns.copy").to_string(),
+            Self::State => t!("app.monitoring.columns.state").to_string(),
+            Self::Node => t!("app.monitoring.columns.node").to_string(),
+            Self::Docs => t!("app.monitoring.columns.docs").to_string(),
+            Self::Store => t!("app.monitoring.columns.storage").to_string(),
         }
     }
 
@@ -868,9 +873,9 @@ impl ShardColumn {
             Self::Shard => row.shard.to_string().into(),
             Self::Kind => {
                 if row.primary {
-                    "Primary".into()
+                    t!("app.monitoring.index.kind_primary").to_string().into()
                 } else {
-                    "Replica".into()
+                    t!("app.monitoring.index.kind_replica").to_string().into()
                 }
             }
             Self::State => shard_state_text(row.state).into(),
@@ -976,6 +981,7 @@ impl TableDelegate for ShardTable {
     }
 }
 
+/// Shard states are Elasticsearch protocol values; they stay in English in every locale.
 fn shard_state_text(state: ShardState) -> &'static str {
     match state {
         ShardState::Started => "Started",
@@ -986,13 +992,16 @@ fn shard_state_text(state: ShardState) -> &'static str {
     }
 }
 
-fn health_text(status: HealthStatus) -> &'static str {
+/// The localized name of a cluster health status. The wire values stay English in requests and
+/// responses; only what the page displays is translated.
+fn health_text(status: HealthStatus) -> String {
     match status {
-        HealthStatus::Green => "Green",
-        HealthStatus::Yellow => "Yellow",
-        HealthStatus::Red => "Red",
-        HealthStatus::Unknown => "Unknown",
+        HealthStatus::Green => t!("app.health.green"),
+        HealthStatus::Yellow => t!("app.health.yellow"),
+        HealthStatus::Red => t!("app.health.red"),
+        HealthStatus::Unknown => t!("app.health.unknown"),
     }
+    .to_string()
 }
 
 fn shard_text(shards: Option<u32>) -> SharedString {
@@ -1020,7 +1029,7 @@ fn count_text(count: Option<u64>) -> SharedString {
 /// the card also draws a metric's history.
 struct DetailMetric {
     id: String,
-    label: &'static str,
+    label: SharedString,
     figure: String,
     suffix: &'static str,
     reading: SharedString,
@@ -1031,7 +1040,7 @@ struct DetailMetric {
 /// One larger chart on a detail page.
 struct DetailChart<'a> {
     id: String,
-    title: &'static str,
+    title: SharedString,
     points: &'a [ChartPoint],
     unit: Unit,
     color: Hsla,
@@ -1052,26 +1061,43 @@ struct TrendsPanel {
 /// The active-shard cell's one line. States that are usually zero are shown only when they are
 /// not, so a healthy index reads "1 total · 0 unassigned" instead of a row of zeros.
 fn shard_reading(total: u32, initializing: u32, relocating: u32, unassigned: u32) -> SharedString {
-    let mut reading = format!("{total} total · {unassigned} unassigned");
+    let mut reading = t!(
+        "app.monitoring.index.shard_reading",
+        total = total,
+        unassigned = unassigned
+    )
+    .to_string();
     if initializing > 0 {
-        reading.push_str(&format!(" · {initializing} initializing"));
+        reading.push_str(
+            t!(
+                "app.monitoring.index.shard_reading_initializing",
+                count = initializing
+            )
+            .as_ref(),
+        );
     }
     if relocating > 0 {
-        reading.push_str(&format!(" · {relocating} relocating"));
+        reading.push_str(
+            t!(
+                "app.monitoring.index.shard_reading_relocating",
+                count = relocating
+            )
+            .as_ref(),
+        );
     }
     reading.into()
 }
 
 fn stat_card(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     figure: SharedString,
     reading: &str,
     color: Hsla,
 ) -> DetailMetric {
     DetailMetric {
         id: id.to_string(),
-        label,
+        label: label.into(),
         figure: figure.to_string(),
         suffix: "",
         reading: reading.to_string().into(),
@@ -1102,7 +1128,7 @@ fn pressure_color(value: f64, theme: &gpui_kit::component::Theme, base: Hsla) ->
 
 fn percent_meter(
     id: &'static str,
-    label: &'static str,
+    label: &str,
     value: f64,
     base: Hsla,
     theme: &gpui_kit::component::Theme,
@@ -1111,12 +1137,25 @@ fn percent_meter(
         .xsmall()
         .value(value as f32)
         .color(pressure_color(value, theme, base))
-        .accessibility_label(format!("{label} {value:.0} percent"))
+        .accessibility_label(
+            t!(
+                "app.monitoring.chart.meter_label",
+                label = label,
+                value = format!("{value:.0}")
+            )
+            .to_string(),
+        )
         .into_any_element()
 }
 
 fn rate_latency_reading(rate: Option<f64>, latency: Option<f64>) -> SharedString {
-    format!("{} · avg {}", rate_text(rate), millis_text(latency)).into()
+    t!(
+        "app.monitoring.chart.rate_latency",
+        rate = rate_text(rate),
+        latency = millis_text(latency)
+    )
+    .to_string()
+    .into()
 }
 
 fn ops_figure(value: Option<f64>) -> (String, &'static str) {
@@ -1164,7 +1203,7 @@ fn health_chip(status: HealthStatus, theme: &gpui_kit::component::Theme) -> gpui
 /// One chip in a detail page's metadata row. Roles and ids are short labels, so they sit on
 /// their own quiet surfaces instead of trailing the title as one comma-separated string.
 fn meta_chip(
-    label: &str,
+    label: impl Into<SharedString>,
     surfaces: Surfaces,
     theme: &gpui_kit::component::Theme,
 ) -> gpui_kit::AnyElement {
@@ -1176,7 +1215,7 @@ fn meta_chip(
         .text_xs()
         .text_color(theme.muted_foreground)
         .whitespace_nowrap()
-        .child(SharedString::from(label.to_owned()))
+        .child(label.into())
         .into_any_element()
 }
 
@@ -1194,7 +1233,7 @@ fn node_meta(
         .id("monitoring-node-id")
         .test_support()
         .role(Role::Button)
-        .aria_label(format!("Copy node id {id}"))
+        .aria_label(t!("app.monitoring.node.copy_id_label", id = id).to_string())
         .px_1p5()
         .py_0p5()
         .rounded(theme.radius)
@@ -1204,7 +1243,9 @@ fn node_meta(
         .text_color(theme.muted_foreground)
         .cursor_pointer()
         .hover(|hover| hover.bg(surfaces.elevated))
-        .tooltip(|window, cx| Tooltip::new("Copy node id").build(window, cx))
+        .tooltip(|window, cx| {
+            Tooltip::new(t!("app.monitoring.node.copy_id").to_string()).build(window, cx)
+        })
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))
         .child(SharedString::from(id.to_owned()))
         .into_any_element();
@@ -1245,10 +1286,6 @@ fn mix_bar(
         );
     }
     bar.into_any_element()
-}
-
-fn plural<'a>(count: u64, singular: &'a str, plural: &'a str) -> &'a str {
-    if count == 1 { singular } else { plural }
 }
 
 /// A table viewport that fits its rows until the cap, where it scrolls instead of stretching the
@@ -1384,7 +1421,7 @@ fn thread_pool_row(
                 .w(rems(4.))
                 .text_right()
                 .whitespace_nowrap()
-                .child("New")
+                .child(t!("app.monitoring.thread_pools.new").to_string())
                 .into_any_element(),
             PoolNew::Cell {
                 pool,
@@ -1757,7 +1794,10 @@ impl Monitoring {
         let compact = is_compact(window.viewport_size().width);
         let node_table = cx.new(|cx| {
             TableState::new(
-                NodeTable::new(compact, "Waiting for node stats.".into()),
+                NodeTable::new(
+                    compact,
+                    t!("app.monitoring.empty.waiting_nodes").to_string().into(),
+                ),
                 window,
                 cx,
             )
@@ -1767,7 +1807,10 @@ impl Monitoring {
             .col_movable(false)
             .col_resizable(false)
         });
-        let index_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter indices"));
+        let index_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("app.monitoring.filter.placeholder").to_string())
+        });
         cx.subscribe_in(
             &index_filter,
             window,
@@ -1781,7 +1824,12 @@ impl Monitoring {
         .detach();
         let index_table = cx.new(|cx| {
             TableState::new(
-                IndexTable::new(compact, "Waiting for index stats.".into()),
+                IndexTable::new(
+                    compact,
+                    t!("app.monitoring.empty.waiting_indices")
+                        .to_string()
+                        .into(),
+                ),
                 window,
                 cx,
             )
@@ -1793,7 +1841,7 @@ impl Monitoring {
         });
         let shard_table = cx.new(|cx| {
             TableState::new(
-                ShardTable::new("Open an index to see its shards.".into()),
+                ShardTable::new(t!("app.monitoring.empty.open_index").to_string().into()),
                 window,
                 cx,
             )
@@ -2272,7 +2320,9 @@ impl Monitoring {
         self.shards_in_flight = true;
         let Some(http) = self.http.clone() else {
             self.shards_in_flight = false;
-            self.shards.error = Some(FetchFailure::Transient("not connected".into()));
+            self.shards.error = Some(FetchFailure::Transient(
+                t!("app.monitoring.errors.not_connected").to_string().into(),
+            ));
             self.sync_shard_rows(cx);
             cx.notify();
             return;
@@ -2282,8 +2332,10 @@ impl Monitoring {
                 http.send(shard_health_request(&index)),
                 http.send(shard_stats_request(&index)),
             );
-            let health = classify(health, "the cluster monitor privilege");
-            let stats = classify(stats, "the index monitor privilege");
+            let cluster_privilege = t!("app.monitoring.errors.cluster_privilege").to_string();
+            let index_privilege = t!("app.monitoring.errors.index_privilege").to_string();
+            let health = classify(health, &cluster_privilege);
+            let stats = classify(stats, &index_privilege);
             let (health, stats) = cx
                 .background_spawn(async move {
                     (
@@ -2344,11 +2396,11 @@ impl Monitoring {
     /// uses. The empty text distinguishes a pending load from an index with no shards.
     fn sync_shard_rows(&mut self, cx: &mut Context<Self>) {
         let empty = if self.shards_in_flight {
-            "Loading shards…"
+            t!("app.monitoring.empty.shards_loading").to_string()
         } else if self.shards.error.is_some() && self.shards.data.is_none() {
-            "Shard data is unavailable."
+            t!("app.monitoring.empty.shards_unavailable").to_string()
         } else {
-            "No shards reported for this index."
+            t!("app.monitoring.empty.shards_none").to_string()
         };
         let names: HashMap<String, String> = self
             .nodes
@@ -2583,12 +2635,9 @@ impl Monitoring {
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
             let this = this.clone();
             alert
-                .title("Clear local history?")
-                .description(
-                    "The samples stored on this computer for this connection are removed. \
-                     Other connections are kept.",
-                )
-                .ok_text("Clear history")
+                .title(t!("app.monitoring.history.clear_title").to_string())
+                .description(t!("app.monitoring.history.clear_description").to_string())
+                .ok_text(t!("app.monitoring.history.clear_confirm").to_string())
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
                     this.update(cx, |this, cx| this.clear_history(cx));
@@ -2699,29 +2748,38 @@ impl Monitoring {
     fn header_status(&self, now: SystemTime) -> SharedString {
         let Some(at) = self.last_update() else {
             if self.paused {
-                return "Paused".into();
+                return t!("app.monitoring.status.paused").to_string().into();
             }
             if self.in_flight {
-                return "Sampling…".into();
+                return t!("app.monitoring.status.sampling").to_string().into();
             }
-            return "No data yet".into();
+            return t!("app.monitoring.status.no_data_yet").to_string().into();
         };
         let age = age_text(at, now);
         if self.paused {
-            format!("Paused · updated {age}").into()
+            t!("app.monitoring.status.paused_updated", age = age)
+                .to_string()
+                .into()
         } else if self.is_stale(now) {
-            format!("Stale · updated {age}").into()
+            t!("app.monitoring.status.stale_updated", age = age)
+                .to_string()
+                .into()
         } else {
-            format!("Updated {age}").into()
+            t!("app.monitoring.age.updated", age = age)
+                .to_string()
+                .into()
         }
     }
 
     fn issues(&self) -> Vec<SharedString> {
         let mut issues = Vec::new();
-        if let Some(issue) = issue("Cluster health", &self.health) {
+        if let Some(issue) = issue(
+            t!("app.monitoring.health.cluster_health").as_ref(),
+            &self.health,
+        ) {
             issues.push(issue);
         }
-        if let Some(issue) = issue("Node stats", &self.nodes) {
+        if let Some(issue) = issue(t!("app.monitoring.health.node_stats").as_ref(), &self.nodes) {
             issues.push(issue);
         }
         issues
@@ -2737,12 +2795,12 @@ impl Monitoring {
     /// What the node table says while it has no rows.
     fn node_empty_message(&self) -> SharedString {
         if self.paused {
-            "Sampling is paused.".into()
+            t!("app.monitoring.empty.paused").to_string().into()
         } else if self.nodes.data.is_some() {
             // The endpoint answered; it just had no node to report.
-            "The cluster reported no nodes.".into()
+            t!("app.monitoring.empty.no_nodes").to_string().into()
         } else {
-            "Waiting for node stats.".into()
+            t!("app.monitoring.empty.waiting_nodes").to_string().into()
         }
     }
 
@@ -2751,13 +2809,17 @@ impl Monitoring {
     /// answered.
     fn index_empty_message(&self, query: &str) -> SharedString {
         if !query.is_empty() && !self.index_rows.is_empty() {
-            format!("No index matches \"{query}\".").into()
+            t!("app.monitoring.empty.no_match", query = query)
+                .to_string()
+                .into()
         } else if self.paused {
-            "Sampling is paused.".into()
+            t!("app.monitoring.empty.paused").to_string().into()
         } else if self.stats.data.is_some() || self.index_health.data.is_some() {
-            "The cluster reported no indices.".into()
+            t!("app.monitoring.empty.no_indices").to_string().into()
         } else {
-            "Waiting for index stats.".into()
+            t!("app.monitoring.empty.waiting_indices")
+                .to_string()
+                .into()
         }
     }
 
@@ -2775,10 +2837,18 @@ impl Monitoring {
     /// not stop health or node stats from updating.
     fn index_issues(&self, now: SystemTime) -> Vec<SharedString> {
         let mut issues = Vec::new();
-        if let Some(issue) = endpoint_issue("Index stats", &self.stats, now) {
+        if let Some(issue) = endpoint_issue(
+            t!("app.monitoring.health.index_stats").as_ref(),
+            &self.stats,
+            now,
+        ) {
             issues.push(issue);
         }
-        if let Some(issue) = endpoint_issue("Index health", &self.index_health, now) {
+        if let Some(issue) = endpoint_issue(
+            t!("app.monitoring.health.index_health").as_ref(),
+            &self.index_health,
+            now,
+        ) {
             issues.push(issue);
         }
         issues
@@ -2803,43 +2873,61 @@ impl Monitoring {
             .icon(IconName::Clock)
             .label(interval_label.clone())
             .dropdown_caret(true)
-            .tooltip("Sampling interval")
-            .accessibility_label(format!("Sampling interval: {} seconds", current.as_secs()))
+            .tooltip(t!("app.monitoring.header.sampling_interval").to_string())
+            .accessibility_label(
+                t!(
+                    "app.monitoring.header.sampling_interval_seconds",
+                    seconds = current.as_secs()
+                )
+                .to_string(),
+            )
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
                 let menu = INTERVALS.iter().fold(menu, |menu, seconds| {
                     let entity = entity.clone();
                     let seconds = *seconds;
                     menu.item(
-                        PopupMenuItem::new(format!("{seconds} seconds"))
-                            .checked(Duration::from_secs(seconds) == current)
-                            .on_click(move |_, _, cx| {
-                                entity.update(cx, |this, cx| {
-                                    this.set_interval(Duration::from_secs(seconds), cx)
-                                })
-                            }),
+                        PopupMenuItem::new(
+                            t!("app.monitoring.header.seconds_count", count = seconds).to_string(),
+                        )
+                        .checked(Duration::from_secs(seconds) == current)
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.set_interval(Duration::from_secs(seconds), cx)
+                            })
+                        }),
                     )
                 });
                 menu.check_side(Side::Right)
             });
         let (pause_icon, pause_label) = if self.paused {
-            (IconName::Play, "Resume sampling")
+            (
+                IconName::Play,
+                t!("app.monitoring.actions.resume_sampling").to_string(),
+            )
         } else {
-            (IconName::Pause, "Pause sampling")
+            (
+                IconName::Pause,
+                t!("app.monitoring.actions.pause_sampling").to_string(),
+            )
         };
         let pause = Button::new("monitoring-pause")
             .ghost()
             .small()
             .icon(pause_icon)
-            .label(if self.paused { "Resume" } else { "Pause" })
-            .tooltip(pause_label)
+            .label(if self.paused {
+                t!("app.monitoring.actions.resume").to_string()
+            } else {
+                t!("app.monitoring.actions.pause").to_string()
+            })
+            .tooltip(pause_label.clone())
             .accessibility_label(pause_label)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_paused(cx)));
         let refresh = Button::new("monitoring-refresh")
             .ghost()
             .small()
             .icon(IconName::RefreshCw)
-            .tooltip("Refresh now")
-            .accessibility_label("Refresh now")
+            .tooltip(t!("app.monitoring.actions.refresh_now").to_string())
+            .accessibility_label(t!("app.monitoring.actions.refresh_now").to_string())
             .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx)));
         div()
             .id("monitoring-header")
@@ -2856,9 +2944,9 @@ impl Monitoring {
                     .ghost()
                     .small()
                     .icon(IconName::ChevronLeft)
-                    .label("Overview")
-                    .tooltip("Back to the Dashboard")
-                    .accessibility_label("Back to the Dashboard")
+                    .label(t!("app.monitoring.actions.overview").to_string())
+                    .tooltip(t!("app.monitoring.actions.back_to_dashboard").to_string())
+                    .accessibility_label(t!("app.monitoring.actions.back_to_dashboard").to_string())
                     .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx)))
                     .into_any_element(),
                 // A label for the controls beside it, not a page title: the page is named in the
@@ -2867,7 +2955,7 @@ impl Monitoring {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
-                    .child("Sampling")
+                    .child(t!("app.monitoring.header.sampling").to_string())
                     .into_any_element(),
             })
             .child(div().flex_1())
@@ -2883,10 +2971,10 @@ impl Monitoring {
         let data = self.health.data.as_ref();
         let totals = self.stats.data.as_ref();
         let (status, color) = match data.map(|h| h.status).unwrap_or(HealthStatus::Unknown) {
-            HealthStatus::Green => ("Green", theme.success),
-            HealthStatus::Yellow => ("Yellow", theme.warning),
-            HealthStatus::Red => ("Red", theme.danger),
-            HealthStatus::Unknown => ("Unknown", muted),
+            HealthStatus::Green => (health_text(HealthStatus::Green), theme.success),
+            HealthStatus::Yellow => (health_text(HealthStatus::Yellow), theme.warning),
+            HealthStatus::Red => (health_text(HealthStatus::Red), theme.danger),
+            HealthStatus::Unknown => (health_text(HealthStatus::Unknown), muted),
         };
         let mut metrics: Vec<gpui_kit::AnyElement> = Vec::new();
         // The cluster's new rejections and the span they cover, only when there are any.
@@ -2899,22 +2987,32 @@ impl Monitoring {
         if let Some(health) = data {
             if let Some(nodes) = health.nodes {
                 let value = match health.data_nodes {
-                    Some(data_nodes) => format!("{nodes} ({data_nodes} data)"),
+                    Some(data_nodes) => t!(
+                        "app.monitoring.health.nodes_with_data",
+                        nodes = nodes,
+                        data = data_nodes
+                    )
+                    .to_string(),
                     None => nodes.to_string(),
                 };
-                metrics.push(metric("Nodes", value, theme.foreground, muted));
+                metrics.push(metric(
+                    t!("app.monitoring.health.nodes").to_string(),
+                    value,
+                    theme.foreground,
+                    muted,
+                ));
             }
             if let Some(shards) = health.active_shards {
                 metrics.push(metric(
-                    "Shards",
-                    format!("{shards} active"),
+                    t!("app.monitoring.health.shards").to_string(),
+                    t!("app.monitoring.health.shards_active", count = shards).to_string(),
                     theme.foreground,
                     muted,
                 ));
             }
             if let Some(percent) = health.active_shards_percent {
                 metrics.push(metric(
-                    "Active",
+                    t!("app.monitoring.health.active").to_string(),
                     format!("{percent:.0}%"),
                     theme.foreground,
                     muted,
@@ -2940,7 +3038,7 @@ impl Monitoring {
             }
             if let Some(docs) = totals.and_then(|stats| stats.total_docs) {
                 metrics.push(metric(
-                    "Docs",
+                    t!("app.monitoring.health.docs").to_string(),
                     count_text(Some(docs)).to_string(),
                     theme.foreground,
                     muted,
@@ -2948,7 +3046,7 @@ impl Monitoring {
             }
             if let Some(bytes) = totals.and_then(|stats| stats.total_store_bytes) {
                 metrics.push(metric(
-                    "Storage",
+                    t!("app.monitoring.columns.storage").to_string(),
                     crate::targets::format_size(bytes),
                     theme.foreground,
                     muted,
@@ -2956,7 +3054,7 @@ impl Monitoring {
             }
             if let Some(pending) = health.pending_tasks.filter(|pending| *pending > 0) {
                 metrics.push(metric(
-                    "Pending tasks",
+                    t!("app.monitoring.health.pending_tasks").to_string(),
                     pending.to_string(),
                     theme.warning,
                     muted,
@@ -2966,8 +3064,13 @@ impl Monitoring {
             // interval had none. It stays on screen for as long as that interval is the newest.
             if let Some(rejected) = rejected_now {
                 metrics.push(metric(
-                    "Rejected",
-                    format!("+{} in {}", rejected.0, span_figure(rejected.1)),
+                    t!("app.monitoring.health.rejected").to_string(),
+                    t!(
+                        "app.monitoring.health.rejected_in",
+                        count = rejected.0,
+                        span = span_figure(rejected.1)
+                    )
+                    .to_string(),
                     theme.warning,
                     muted,
                 ));
@@ -2975,40 +3078,76 @@ impl Monitoring {
         }
         let summary = match data {
             Some(health) => {
-                let mut parts = vec![format!("Cluster health: {status}")];
+                let mut parts =
+                    vec![t!("app.monitoring.health.summary_status", status = status).to_string()];
                 if let Some(nodes) = health.nodes {
-                    parts.push(format!("{nodes} nodes"));
+                    parts
+                        .push(t!("app.monitoring.health.summary_nodes", count = nodes).to_string());
                 }
                 if let Some(shards) = health.active_shards {
-                    parts.push(format!("{shards} active shards"));
+                    parts.push(
+                        t!(
+                            "app.monitoring.health.summary_active_shards",
+                            count = shards
+                        )
+                        .to_string(),
+                    );
                 }
                 if let Some(percent) = health.active_shards_percent {
-                    parts.push(format!("{percent:.0}% active"));
+                    parts.push(
+                        t!(
+                            "app.monitoring.health.summary_percent_active",
+                            percent = format!("{percent:.0}%")
+                        )
+                        .to_string(),
+                    );
                 }
                 if let Some(unassigned) = health.unassigned_shards {
-                    parts.push(format!("{unassigned} unassigned"));
+                    parts.push(
+                        t!(
+                            "app.monitoring.health.summary_unassigned",
+                            count = unassigned
+                        )
+                        .to_string(),
+                    );
                 }
                 if let Some(docs) = totals.and_then(|stats| stats.total_docs) {
-                    parts.push(format!("{} documents", count_text(Some(docs))));
+                    parts.push(
+                        t!(
+                            "app.monitoring.health.summary_documents",
+                            count = count_text(Some(docs))
+                        )
+                        .to_string(),
+                    );
                 }
                 if let Some(bytes) = totals.and_then(|stats| stats.total_store_bytes) {
-                    parts.push(format!("{} stored", crate::targets::format_size(bytes)));
+                    parts.push(
+                        t!(
+                            "app.monitoring.health.summary_stored",
+                            count = crate::targets::format_size(bytes)
+                        )
+                        .to_string(),
+                    );
                 }
                 if let Some((count, span)) = rejected_now {
-                    parts.push(format!(
-                        "{count} tasks rejected in the last {}",
-                        span_figure(span)
-                    ));
+                    parts.push(
+                        t!(
+                            "app.monitoring.health.summary_rejected",
+                            count = count,
+                            span = span_figure(span)
+                        )
+                        .to_string(),
+                    );
                 }
-                parts.join("; ")
+                parts.join(&t!("app.common.clause_separator"))
             }
-            None => format!("Cluster health: {status}"),
+            None => t!("app.monitoring.health.summary_status", status = status).to_string(),
         };
-        let empty_message = data.is_none().then_some({
+        let empty_message = data.is_none().then(|| {
             if self.paused {
-                "Sampling is paused."
+                t!("app.monitoring.empty.paused").to_string()
             } else {
-                "Waiting for the first sample."
+                t!("app.monitoring.empty.first_sample").to_string()
             }
         });
         let issues = self.issues();
@@ -3032,7 +3171,7 @@ impl Monitoring {
                     .child(
                         div()
                             .id("monitoring-health-status")
-                            .aria_label(status)
+                            .aria_label(status.clone())
                             .test_support()
                             .px_2()
                             .py_1()
@@ -3086,7 +3225,7 @@ impl Monitoring {
                                 Button::new("monitoring-retry")
                                     .ghost()
                                     .xsmall()
-                                    .label("Retry")
+                                    .label(t!("app.monitoring.actions.retry").to_string())
                                     .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                             )
                         }),
@@ -3115,7 +3254,7 @@ impl Monitoring {
                 let points = kind.points(series);
                 DetailChart {
                     id: format!("monitoring-trend-{}", kind.slug()),
-                    title: kind.title(),
+                    title: kind.title().into(),
                     points,
                     unit: kind.unit(),
                     color: chart_color(kind, theme),
@@ -3267,7 +3406,16 @@ impl Monitoring {
         } = metric;
         div()
             .id(id.clone())
-            .aria_label(format!("{label}: {figure}{suffix}. {reading}"))
+            .aria_label(
+                t!(
+                    "app.monitoring.detail.metric_label",
+                    label = label,
+                    figure = figure,
+                    suffix = suffix,
+                    reading = reading
+                )
+                .to_string(),
+            )
             .test_support()
             .flex()
             .flex_col()
@@ -3363,7 +3511,7 @@ impl Monitoring {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Trends"),
+                            .child(t!("app.monitoring.chart.trends").to_string()),
                     )
                     .child(div().flex_1())
                     .when_some(switch, |row, switch| row.child(switch)),
@@ -3401,7 +3549,7 @@ impl Monitoring {
     /// The switch between rate and latency history. Both read the same samples.
     fn render_chart_mode_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.chart_mode;
-        let button = |id: &'static str, label: &'static str, value: ChartMode| {
+        let button = |id: &'static str, label: SharedString, value: ChartMode| {
             Button::new(id)
                 .xsmall()
                 .label(label)
@@ -3415,12 +3563,12 @@ impl Monitoring {
             .gap_1()
             .child(button(
                 "monitoring-chart-mode-throughput",
-                "Throughput",
+                t!("app.monitoring.chart.throughput").to_string().into(),
                 ChartMode::Throughput,
             ))
             .child(button(
                 "monitoring-chart-mode-latency",
-                "Latency",
+                t!("app.monitoring.chart.latency").to_string().into(),
                 ChartMode::Latency,
             ))
     }
@@ -3477,7 +3625,7 @@ impl Monitoring {
             let plot = AreaChart::new(data)
                 .id(format!("{id}-line"))
                 .accessibility_label(format!("{title}: {latest}"))
-                .name(title)
+                .name(title.clone())
                 .interactive(true)
                 .x(move |point| ago_label(point.at, now))
                 .y(|point| point.value)
@@ -3592,11 +3740,11 @@ impl Monitoring {
 
     fn detail_empty_message(&self, has_history: bool) -> SharedString {
         if self.paused {
-            "Sampling is paused.".into()
+            t!("app.monitoring.empty.paused").to_string().into()
         } else if has_history {
-            "Waiting for more samples.".into()
+            t!("app.monitoring.empty.more_samples").to_string().into()
         } else {
-            "No history in this window.".into()
+            t!("app.monitoring.chart.no_history").to_string().into()
         }
     }
 
@@ -3628,7 +3776,7 @@ impl Monitoring {
                         .p_3()
                         .text_sm()
                         .text_color(muted)
-                        .child("This node is no longer in the node stats response."),
+                        .child(t!("app.monitoring.node.gone").to_string()),
                 );
         };
         let rates = self.node_rates.get(id);
@@ -3652,21 +3800,22 @@ impl Monitoring {
             self.render_detail_metric(
                 DetailMetric {
                     id: "monitoring-node-cpu".into(),
-                    label: "CPU",
+                    label: t!("app.monitoring.chart.cpu").to_string().into(),
                     figure: cpu_figure,
                     suffix: cpu_suffix,
-                    reading: format!(
-                        "load {} / {} / {}",
-                        load_text(node.load_average),
-                        load_text(node.load_average_5m),
-                        load_text(node.load_average_15m)
+                    reading: t!(
+                        "app.monitoring.node.load",
+                        one = load_text(node.load_average),
+                        five = load_text(node.load_average_5m),
+                        fifteen = load_text(node.load_average_15m)
                     )
+                    .to_string()
                     .into(),
                     color: theme.chart_1,
                     meter: cpu.map(|value| {
                         percent_meter(
                             "monitoring-node-cpu-meter",
-                            "CPU",
+                            t!("app.monitoring.chart.cpu").as_ref(),
                             value,
                             theme.chart_1,
                             theme,
@@ -3679,7 +3828,7 @@ impl Monitoring {
             self.render_detail_metric(
                 DetailMetric {
                     id: "monitoring-node-heap".into(),
-                    label: "Heap",
+                    label: t!("app.monitoring.columns.heap").to_string().into(),
                     figure: heap_figure,
                     suffix: heap_suffix,
                     reading: format!(
@@ -3692,7 +3841,7 @@ impl Monitoring {
                     meter: heap.map(|value| {
                         percent_meter(
                             "monitoring-node-heap-meter",
-                            "Heap",
+                            t!("app.monitoring.columns.heap").as_ref(),
                             value,
                             theme.chart_2,
                             theme,
@@ -3705,21 +3854,22 @@ impl Monitoring {
             self.render_detail_metric(
                 DetailMetric {
                     id: "monitoring-node-disk".into(),
-                    label: "Disk",
+                    label: t!("app.monitoring.columns.disk").to_string().into(),
                     figure: disk_figure,
                     suffix: disk_suffix,
-                    reading: format!(
-                        "{} / {} · {} free",
-                        bytes_text(disk_used),
-                        bytes_text(node.disk_total_bytes),
-                        bytes_text(node.disk_available_bytes)
+                    reading: t!(
+                        "app.monitoring.node.disk_reading",
+                        used = bytes_text(disk_used),
+                        total = bytes_text(node.disk_total_bytes),
+                        free = bytes_text(node.disk_available_bytes)
                     )
+                    .to_string()
                     .into(),
                     color: theme.chart_3,
                     meter: disk.map(|value| {
                         percent_meter(
                             "monitoring-node-disk-meter",
-                            "Disk",
+                            t!("app.monitoring.columns.disk").as_ref(),
                             value,
                             theme.chart_3,
                             theme,
@@ -3732,20 +3882,22 @@ impl Monitoring {
             self.render_detail_metric(
                 DetailMetric {
                     id: "monitoring-node-gc".into(),
-                    label: "GC share",
+                    label: t!("app.monitoring.node.gc_share").to_string().into(),
                     figure: gc_figure,
                     suffix: gc_suffix,
-                    reading: format!(
-                        "young {} · old {}",
-                        percent_text(rates.and_then(|rates| finite(rates.gc_young_percent))),
-                        percent_text(rates.and_then(|rates| finite(rates.gc_old_percent)))
+                    reading: t!(
+                        "app.monitoring.node.gc_reading",
+                        young =
+                            percent_text(rates.and_then(|rates| finite(rates.gc_young_percent))),
+                        old = percent_text(rates.and_then(|rates| finite(rates.gc_old_percent)))
                     )
+                    .to_string()
                     .into(),
                     color: theme.chart_5,
                     meter: gc.map(|value| {
                         percent_meter(
                             "monitoring-node-gc-meter",
-                            "GC",
+                            t!("app.monitoring.columns.gc").as_ref(),
                             value,
                             theme.chart_5,
                             theme,
@@ -3760,7 +3912,7 @@ impl Monitoring {
             ChartMode::Throughput => vec![
                 DetailChart {
                     id: "monitoring-node-chart-indexing".into(),
-                    title: "Indexing rate",
+                    title: t!("app.monitoring.chart.indexing_rate").to_string().into(),
                     points: &series.indexing,
                     unit: Unit::PerSecond,
                     color: chart_color(ChartKind::Indexing, theme),
@@ -3772,7 +3924,7 @@ impl Monitoring {
                 },
                 DetailChart {
                     id: "monitoring-node-chart-search".into(),
-                    title: "Search rate",
+                    title: t!("app.monitoring.chart.search_rate").to_string().into(),
                     points: &series.search,
                     unit: Unit::PerSecond,
                     color: chart_color(ChartKind::Search, theme),
@@ -3786,7 +3938,9 @@ impl Monitoring {
             ChartMode::Latency => vec![
                 DetailChart {
                     id: "monitoring-node-chart-indexing-latency".into(),
-                    title: "Indexing latency",
+                    title: t!("app.monitoring.chart.indexing_latency")
+                        .to_string()
+                        .into(),
                     points: &series.indexing_latency,
                     unit: Unit::Milliseconds,
                     color: chart_color(ChartKind::IndexingLatency, theme),
@@ -3795,7 +3949,7 @@ impl Monitoring {
                 },
                 DetailChart {
                     id: "monitoring-node-chart-search-latency".into(),
-                    title: "Search latency",
+                    title: t!("app.monitoring.chart.search_latency").to_string().into(),
                     points: &series.search_latency,
                     unit: Unit::Milliseconds,
                     color: chart_color(ChartKind::SearchLatency, theme),
@@ -3817,9 +3971,9 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-node-total-docs",
-                    "Documents",
+                    t!("app.monitoring.detail.documents").to_string(),
                     count_text(node.docs_count),
-                    "on this node",
+                    t!("app.monitoring.node.on_this_node").as_ref(),
                     theme.chart_1,
                 ),
                 now,
@@ -3828,12 +3982,16 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-node-total-storage",
-                    "Storage",
+                    t!("app.monitoring.detail.storage").to_string(),
                     bytes_text(node.store_bytes),
                     &format!(
                         "{} {}",
                         count_text(node.segments_count),
-                        plural(node.segments_count.unwrap_or(0), "segment", "segments")
+                        if node.segments_count == Some(1) {
+                            t!("app.monitoring.detail.segment_one").to_string()
+                        } else {
+                            t!("app.monitoring.detail.segment_other").to_string()
+                        }
                     ),
                     theme.chart_2,
                 ),
@@ -3843,9 +4001,13 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-node-total-segments",
-                    "Segments",
+                    t!("app.monitoring.detail.segments").to_string(),
                     count_text(node.segments_count),
-                    &format!("{} merges", count_text(node.merges_total)),
+                    t!(
+                        "app.monitoring.detail.merges_count",
+                        count = count_text(node.merges_total)
+                    )
+                    .as_ref(),
                     theme.chart_3,
                 ),
                 now,
@@ -3854,7 +4016,7 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-node-total-merges",
-                    "Merges",
+                    t!("app.monitoring.detail.merges").to_string(),
                     count_text(node.merges_total),
                     &duration_text(node.merges_time_millis),
                     theme.chart_4,
@@ -3865,7 +4027,7 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-node-total-refresh",
-                    "Refresh",
+                    t!("app.monitoring.node.refresh").to_string(),
                     count_text(node.refresh_total),
                     &duration_text(node.refresh_time_millis),
                     theme.chart_5,
@@ -3876,7 +4038,7 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-node-total-flush",
-                    "Flush",
+                    t!("app.monitoring.node.flush").to_string(),
                     count_text(node.flush_total),
                     &duration_text(node.flush_time_millis),
                     theme.chart_1,
@@ -3893,16 +4055,17 @@ impl Monitoring {
             self.render_detail_metric(
                 DetailMetric {
                     id: "monitoring-node-io-read".into(),
-                    label: "Read",
+                    label: t!("app.monitoring.node.read").to_string().into(),
                     figure: ops_figure(rates.and_then(|rates| finite(rates.io_read_ops_per_sec))).0,
                     suffix: ops_figure(rates.and_then(|rates| finite(rates.io_read_ops_per_sec))).1,
-                    reading: format!(
-                        "{} · {} total",
-                        kilobytes_rate_text(
+                    reading: t!(
+                        "app.monitoring.node.io_total",
+                        rate = kilobytes_rate_text(
                             rates.and_then(|rates| finite(rates.io_read_kilobytes_per_sec))
                         ),
-                        count_text(node.io_read_operations)
+                        total = count_text(node.io_read_operations)
                     )
+                    .to_string()
                     .into(),
                     color: theme.chart_1,
                     meter: None,
@@ -3913,18 +4076,19 @@ impl Monitoring {
             self.render_detail_metric(
                 DetailMetric {
                     id: "monitoring-node-io-write".into(),
-                    label: "Write",
+                    label: t!("app.monitoring.node.write").to_string().into(),
                     figure: ops_figure(rates.and_then(|rates| finite(rates.io_write_ops_per_sec)))
                         .0,
                     suffix: ops_figure(rates.and_then(|rates| finite(rates.io_write_ops_per_sec)))
                         .1,
-                    reading: format!(
-                        "{} · {} total",
-                        kilobytes_rate_text(
+                    reading: t!(
+                        "app.monitoring.node.io_total",
+                        rate = kilobytes_rate_text(
                             rates.and_then(|rates| finite(rates.io_write_kilobytes_per_sec))
                         ),
-                        count_text(node.io_write_operations)
+                        total = count_text(node.io_write_operations)
                     )
+                    .to_string()
                     .into(),
                     color: theme.chart_3,
                     meter: None,
@@ -4005,12 +4169,16 @@ impl Monitoring {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let header = thread_pool_row(
-            "Pool".into(),
-            "Active".into(),
-            "Queue".into(),
-            "Rejected".into(),
+            t!("app.monitoring.thread_pools.pool").to_string().into(),
+            t!("app.monitoring.thread_pools.active").to_string().into(),
+            t!("app.monitoring.thread_pools.queue").to_string().into(),
+            t!("app.monitoring.thread_pools.rejected")
+                .to_string()
+                .into(),
             PoolNew::Header,
-            "Completed".into(),
+            t!("app.monitoring.thread_pools.completed")
+                .to_string()
+                .into(),
             theme.foreground,
         );
         // Counts for this node's pools, when two samples exist and the node was in both.
@@ -4024,7 +4192,7 @@ impl Monitoring {
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("No thread pool stats.")
+                    .child(t!("app.monitoring.thread_pools.no_stats").to_string())
                     .into_any_element(),
             ]
         } else {
@@ -4035,12 +4203,27 @@ impl Monitoring {
                     let (color, label) = match (new, covers.as_deref()) {
                         (Some(count), Some(covers)) if count > 0 => (
                             theme.warning,
-                            format!("{name}: {count} rejected in the last {covers}"),
+                            t!(
+                                "app.monitoring.thread_pools.rejected_note",
+                                name = name,
+                                count = count,
+                                covers = covers
+                            )
+                            .to_string(),
                         ),
-                        (Some(_), Some(covers)) => {
-                            (muted, format!("{name}: none rejected in the last {covers}"))
-                        }
-                        _ => (muted, format!("{name}: no earlier sample to compare")),
+                        (Some(_), Some(covers)) => (
+                            muted,
+                            t!(
+                                "app.monitoring.thread_pools.none_rejected_note",
+                                name = name,
+                                covers = covers
+                            )
+                            .to_string(),
+                        ),
+                        _ => (
+                            muted,
+                            t!("app.monitoring.thread_pools.no_earlier", name = name).to_string(),
+                        ),
                     };
                     thread_pool_row(
                         name.clone().into(),
@@ -4077,7 +4260,7 @@ impl Monitoring {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Thread pools"),
+                            .child(t!("app.monitoring.thread_pools.title").to_string()),
                     )
                     .when_some(covers, |row, covers| {
                         row.child(
@@ -4086,7 +4269,10 @@ impl Monitoring {
                                 .test_support()
                                 .text_xs()
                                 .text_color(muted)
-                                .child(format!("New: rejected in the last {covers}")),
+                                .child(
+                                    t!("app.monitoring.thread_pools.new_span", covers = covers)
+                                        .to_string(),
+                                ),
                         )
                     }),
             )
@@ -4123,20 +4309,37 @@ impl Monitoring {
                         .p_3()
                         .text_sm()
                         .text_color(muted)
-                        .child("The index stats have not arrived yet."),
+                        .child(t!("app.monitoring.index.stats_pending").to_string()),
                 );
         };
         let subtitle: SharedString = match (row.primary_shards, row.replica_shards) {
-            (Some(primary), Some(replica)) => format!(
-                "{primary} {} · {replica} {}",
-                plural(primary as u64, "primary shard", "primary shards"),
-                plural(replica as u64, "replica", "replicas")
-            ),
-            (Some(primary), None) => format!(
-                "{primary} {}",
-                plural(primary as u64, "primary shard", "primary shards")
-            ),
-            _ => "Shard count unknown".to_string(),
+            (Some(primary), Some(replica)) => t!(
+                "app.monitoring.index.subtitle_primary_replica",
+                primary = primary,
+                primary_word = if primary == 1 {
+                    t!("app.monitoring.index.primary_shard_one").to_string()
+                } else {
+                    t!("app.monitoring.index.primary_shard_other").to_string()
+                },
+                replica = replica,
+                replica_word = if replica == 1 {
+                    t!("app.monitoring.index.replica_one").to_string()
+                } else {
+                    t!("app.monitoring.index.replica_other").to_string()
+                }
+            )
+            .to_string(),
+            (Some(primary), None) => t!(
+                "app.monitoring.index.subtitle_primary",
+                primary = primary,
+                primary_word = if primary == 1 {
+                    t!("app.monitoring.index.primary_shard_one").to_string()
+                } else {
+                    t!("app.monitoring.index.primary_shard_other").to_string()
+                }
+            )
+            .to_string(),
+            _ => t!("app.monitoring.index.shard_count_unknown").to_string(),
         }
         .into();
         let title: SharedString = row.name.clone().into();
@@ -4163,12 +4366,18 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-index-docs",
-                    "Documents",
+                    t!("app.monitoring.detail.documents").to_string(),
                     count_text(row.docs),
-                    &format!(
-                        "on {active} active {}",
-                        plural(active as u64, "shard", "shards")
-                    ),
+                    t!(
+                        "app.monitoring.index.on_active_shards",
+                        active = active,
+                        word = if active == 1 {
+                            t!("app.monitoring.index.shard_one").to_string()
+                        } else {
+                            t!("app.monitoring.index.shard_other").to_string()
+                        }
+                    )
+                    .as_ref(),
                     theme.chart_1,
                 ),
                 now,
@@ -4177,12 +4386,16 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-index-storage",
-                    "Storage",
+                    t!("app.monitoring.detail.storage").to_string(),
                     bytes_text(row.store_bytes),
                     &format!(
                         "{} {}",
                         count_text(row.segments_count),
-                        plural(row.segments_count.unwrap_or(0), "segment", "segments")
+                        if row.segments_count == Some(1) {
+                            t!("app.monitoring.detail.segment_one").to_string()
+                        } else {
+                            t!("app.monitoring.detail.segment_other").to_string()
+                        }
                     ),
                     theme.chart_2,
                 ),
@@ -4192,7 +4405,7 @@ impl Monitoring {
             self.render_detail_metric(
                 DetailMetric {
                     id: "monitoring-index-shard-count".into(),
-                    label: "Active shards",
+                    label: t!("app.monitoring.index.active_shards").to_string().into(),
                     figure: shard_text(row.active_shards).to_string(),
                     suffix: "",
                     reading: shard_reading(total_shards, initializing, relocating, unassigned),
@@ -4214,9 +4427,13 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-index-segments",
-                    "Segments",
+                    t!("app.monitoring.detail.segments").to_string(),
                     count_text(row.segments_count),
-                    &format!("{} merges", count_text(row.merges_total)),
+                    t!(
+                        "app.monitoring.detail.merges_count",
+                        count = count_text(row.merges_total)
+                    )
+                    .as_ref(),
                     theme.chart_3,
                 ),
                 now,
@@ -4227,7 +4444,7 @@ impl Monitoring {
             ChartMode::Throughput => vec![
                 DetailChart {
                     id: "monitoring-index-chart-indexing".into(),
-                    title: "Indexing rate",
+                    title: t!("app.monitoring.chart.indexing_rate").to_string().into(),
                     points: &series.indexing,
                     unit: Unit::PerSecond,
                     color: chart_color(ChartKind::Indexing, theme),
@@ -4239,7 +4456,7 @@ impl Monitoring {
                 },
                 DetailChart {
                     id: "monitoring-index-chart-search".into(),
-                    title: "Search rate",
+                    title: t!("app.monitoring.chart.search_rate").to_string().into(),
                     points: &series.search,
                     unit: Unit::PerSecond,
                     color: chart_color(ChartKind::Search, theme),
@@ -4253,7 +4470,9 @@ impl Monitoring {
             ChartMode::Latency => vec![
                 DetailChart {
                     id: "monitoring-index-chart-indexing-latency".into(),
-                    title: "Indexing latency",
+                    title: t!("app.monitoring.chart.indexing_latency")
+                        .to_string()
+                        .into(),
                     points: &series.indexing_latency,
                     unit: Unit::Milliseconds,
                     color: chart_color(ChartKind::IndexingLatency, theme),
@@ -4262,7 +4481,7 @@ impl Monitoring {
                 },
                 DetailChart {
                     id: "monitoring-index-chart-search-latency".into(),
-                    title: "Search latency",
+                    title: t!("app.monitoring.chart.search_latency").to_string().into(),
                     points: &series.search_latency,
                     unit: Unit::Milliseconds,
                     color: chart_color(ChartKind::SearchLatency, theme),
@@ -4336,7 +4555,10 @@ impl Monitoring {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let now = SystemTime::now();
-        let issue = issue("Shard data", &self.shards);
+        let issue = issue(
+            t!("app.monitoring.health.shard_data").as_ref(),
+            &self.shards,
+        );
         let loading = self.shards_in_flight && self.shards.data.is_none();
         let index = name.to_owned();
         div()
@@ -4357,7 +4579,7 @@ impl Monitoring {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Shard details"),
+                            .child(t!("app.monitoring.shards.title").to_string()),
                     )
                     .child(div().flex_1())
                     .when_some(issue, |row, issue| {
@@ -4376,8 +4598,10 @@ impl Monitoring {
                             .ghost()
                             .xsmall()
                             .icon(IconName::RefreshCw)
-                            .tooltip("Reload shards")
-                            .accessibility_label("Reload shards")
+                            .tooltip(t!("app.monitoring.actions.reload_shards").to_string())
+                            .accessibility_label(
+                                t!("app.monitoring.actions.reload_shards").to_string(),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.load_shards(index.clone(), cx)
                             })),
@@ -4392,7 +4616,7 @@ impl Monitoring {
                         .text_sm()
                         .text_color(muted)
                         .child(Spinner::new().xsmall().color(muted))
-                        .child("Loading shards…"),
+                        .child(t!("app.monitoring.empty.shards_loading").to_string()),
                 )
             })
             .when(!loading, |card| {
@@ -4408,7 +4632,10 @@ impl Monitoring {
                                 .small()
                                 .header_row_height(px(28.))
                                 .stripe(true)
-                                .accessibility_label(format!("Shards for {name}"))
+                                .accessibility_label(
+                                    t!("app.monitoring.shards.table_label", name = name)
+                                        .to_string(),
+                                )
                                 .scrollbar_visible(true, true),
                         ),
                 )
@@ -4418,8 +4645,10 @@ impl Monitoring {
                     .text_xs()
                     .text_color(muted)
                     .child(match self.shards.last_success {
-                        Some(at) => format!("Updated {}", age_text(at, now)),
-                        None => "Not loaded yet".to_string(),
+                        Some(at) => {
+                            t!("app.monitoring.age.updated", age = age_text(at, now)).to_string()
+                        }
+                        None => t!("app.monitoring.shards.not_loaded").to_string(),
                     }),
             )
     }
@@ -4463,13 +4692,27 @@ impl Monitoring {
             .and_then(Result::ok)
             .unwrap_or_default();
         let (attention, attention_color) = if count > 0 && red > 0 {
-            (format!("{red} red · {yellow} yellow"), theme.danger)
+            (
+                t!(
+                    "app.monitoring.history.red_yellow",
+                    red = red,
+                    yellow = yellow
+                )
+                .to_string(),
+                theme.danger,
+            )
         } else if count > 0 && yellow > 0 {
-            (format!("{yellow} yellow"), theme.warning)
+            (
+                t!("app.monitoring.history.yellow_only", yellow = yellow).to_string(),
+                theme.warning,
+            )
         } else if count == 0 {
-            ("No samples".into(), muted)
+            (t!("app.monitoring.history.no_samples").to_string(), muted)
         } else {
-            ("All green".into(), theme.success)
+            (
+                t!("app.monitoring.history.all_green").to_string(),
+                theme.success,
+            )
         };
         let coverage = if count > 0 {
             span_figure(span)
@@ -4484,9 +4727,13 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-history-samples",
-                    "Samples",
+                    t!("app.monitoring.history.samples").to_string(),
                     count_text(Some(count as u64)),
-                    &format!("in the {}", self.history.range.label().to_lowercase()),
+                    t!(
+                        "app.monitoring.history.in_range",
+                        range = self.history.range.label().to_lowercase()
+                    )
+                    .as_ref(),
                     theme.chart_1,
                 ),
                 now,
@@ -4495,9 +4742,9 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-history-coverage",
-                    "Coverage",
+                    t!("app.monitoring.history.coverage").to_string(),
                     coverage.into(),
-                    "oldest to newest",
+                    t!("app.monitoring.history.oldest_to_newest").as_ref(),
                     theme.chart_2,
                 ),
                 now,
@@ -4506,9 +4753,9 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-history-latest",
-                    "Last sample",
+                    t!("app.monitoring.history.last_sample").to_string(),
                     latest,
-                    "on this computer",
+                    t!("app.monitoring.history.on_this_computer").as_ref(),
                     theme.chart_3,
                 ),
                 now,
@@ -4517,12 +4764,12 @@ impl Monitoring {
             self.render_detail_metric(
                 stat_card(
                     "monitoring-history-attention",
-                    "Health",
+                    t!("app.monitoring.history.health").to_string(),
                     attention.into(),
-                    if self.history.config.enabled {
-                        "saving locally"
+                    &if self.history.config.enabled {
+                        t!("app.monitoring.history.saving_locally").to_string()
                     } else {
-                        "saving is off"
+                        t!("app.monitoring.history.saving_is_off").to_string()
                     },
                     attention_color,
                 ),
@@ -4544,7 +4791,7 @@ impl Monitoring {
                 let points = kind.points(&series);
                 DetailChart {
                     id: format!("monitoring-history-chart-{}", kind.slug()),
-                    title: kind.title(),
+                    title: kind.title().into(),
                     points,
                     unit: kind.unit(),
                     color: chart_color(kind, theme),
@@ -4569,9 +4816,9 @@ impl Monitoring {
             meta_chip(self.history.range.label(), surfaces, theme),
             meta_chip(
                 if self.history.config.enabled {
-                    "Stored on this computer"
+                    t!("app.monitoring.history.stored_here").to_string()
                 } else {
-                    "Saving is off"
+                    t!("app.monitoring.history.saving_is_off").to_string()
                 },
                 surfaces,
                 theme,
@@ -4579,21 +4826,34 @@ impl Monitoring {
         ];
         if self.history.skipped > 0 {
             meta.push(meta_chip(
-                &format!("{} unreadable lines skipped", self.history.skipped),
+                t!(
+                    "app.monitoring.history.skipped",
+                    count = self.history.skipped
+                )
+                .to_string(),
                 surfaces,
                 theme,
             ));
         }
         let mut issues: Vec<SharedString> = Vec::new();
         if let Some(error) = &self.history.error {
-            issues.push(format!("Could not read local history: {error}").into());
+            issues.push(
+                t!("app.monitoring.history.read_error", error = error)
+                    .to_string()
+                    .into(),
+            );
         }
         if let Some(error) = self.history.writer_error() {
-            issues.push(format!("Could not write local history: {error}").into());
+            issues.push(
+                t!("app.monitoring.history.write_error", error = error)
+                    .to_string()
+                    .into(),
+            );
         }
         if !self.history.config.enabled {
             issues.push(
-                "Saving is off. Samples from this session are not added to the local history."
+                t!("app.monitoring.history.saving_off_description")
+                    .to_string()
                     .into(),
             );
         }
@@ -4615,7 +4875,7 @@ impl Monitoring {
                             .flex_none()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("History"),
+                            .child(t!("app.monitoring.history.title").to_string()),
                     )
                     .child(div().flex_1())
                     .child(
@@ -4687,11 +4947,11 @@ impl Monitoring {
 
     fn history_chart_empty(&self, count: usize) -> SharedString {
         if self.history.loading {
-            "Reading local history…".into()
+            t!("app.monitoring.history.reading").to_string().into()
         } else if count == 0 {
-            "No samples in this range.".into()
+            t!("app.monitoring.history.no_range").to_string().into()
         } else {
-            "Waiting for more samples.".into()
+            t!("app.monitoring.empty.more_samples").to_string().into()
         }
     }
 
@@ -4718,10 +4978,12 @@ impl Monitoring {
             .ghost()
             .xsmall()
             .icon(IconName::Clock)
-            .label(format!("Keep {retention}d"))
+            .label(t!("app.monitoring.history.keep", retention = retention).to_string())
             .dropdown_caret(true)
-            .tooltip("History retention")
-            .accessibility_label(format!("Keep history for {retention} days"))
+            .tooltip(t!("app.monitoring.history.retention").to_string())
+            .accessibility_label(
+                t!("app.monitoring.history.keep_days", retention = retention).to_string(),
+            )
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
                 let menu = dashboard_history::RETENTIONS
                     .iter()
@@ -4730,9 +4992,9 @@ impl Monitoring {
                         let days = *days;
                         menu.item(
                             PopupMenuItem::new(if days == 1 {
-                                "1 day".to_string()
+                                t!("app.monitoring.history.one_day").to_string()
                             } else {
-                                format!("{days} days")
+                                t!("app.monitoring.history.days", days = days).to_string()
                             })
                             .checked(days == retention)
                             .on_click(move |_, _, cx| {
@@ -4746,16 +5008,20 @@ impl Monitoring {
         let saving = Button::new("monitoring-history-saving")
             .xsmall()
             .icon(IconName::ToggleLeft)
-            .label(if enabled { "Saving" } else { "Off" })
-            .tooltip(if enabled {
-                "Stop saving samples on this computer"
+            .label(if enabled {
+                t!("app.monitoring.history.saving").to_string()
             } else {
-                "Start saving samples on this computer"
+                t!("app.monitoring.history.off").to_string()
+            })
+            .tooltip(if enabled {
+                t!("app.monitoring.history.stop_saving").to_string()
+            } else {
+                t!("app.monitoring.history.start_saving").to_string()
             })
             .accessibility_label(if enabled {
-                "History saving is on"
+                t!("app.monitoring.history.saving_on").to_string()
             } else {
-                "History saving is off"
+                t!("app.monitoring.history.saving_off_label").to_string()
             })
             .when(enabled, |button| button.secondary())
             .when(!enabled, |button| button.ghost())
@@ -4764,9 +5030,9 @@ impl Monitoring {
             .ghost()
             .xsmall()
             .icon(IconName::Trash)
-            .label("Clear")
-            .tooltip("Remove this connection's local history")
-            .accessibility_label("Clear local history")
+            .label(t!("app.monitoring.actions.clear").to_string())
+            .tooltip(t!("app.monitoring.actions.remove_history").to_string())
+            .accessibility_label(t!("app.monitoring.history.clear_local").to_string())
             .disabled(self.history.points.is_empty())
             .on_click(cx.listener(|this, _, window, cx| this.confirm_clear_history(window, cx)));
         div()
@@ -4784,13 +5050,13 @@ impl Monitoring {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Local samples"),
+                    .child(t!("app.monitoring.history.local_samples").to_string()),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(muted)
-                    .child("Numeric samples only; no requests, URLs or credentials."),
+                    .child(t!("app.monitoring.history.numeric_note").to_string()),
             )
             .child(div().flex_1())
             .children(range_buttons)
@@ -4806,9 +5072,9 @@ impl Monitoring {
         let rows = self.node_table.read(cx).delegate().rows.len();
         let summary = count.map(|count| {
             if count == 1 {
-                "1 node".to_string()
+                t!("app.monitoring.tables.node_one").to_string()
             } else {
-                format!("{count} nodes")
+                t!("app.monitoring.tables.node_count", count = count).to_string()
             }
         });
         div()
@@ -4830,7 +5096,7 @@ impl Monitoring {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Nodes"),
+                            .child(t!("app.monitoring.tables.nodes").to_string()),
                     )
                     .child(div().flex_1())
                     .child({
@@ -4838,9 +5104,11 @@ impl Monitoring {
                         Button::new("monitoring-node-details")
                             .ghost()
                             .xsmall()
-                            .label("Details")
-                            .tooltip("Open the selected node")
-                            .accessibility_label("Open the selected node")
+                            .label(t!("app.monitoring.actions.details").to_string())
+                            .tooltip(t!("app.monitoring.actions.open_selected_node").to_string())
+                            .accessibility_label(
+                                t!("app.monitoring.actions.open_selected_node").to_string(),
+                            )
                             .disabled(selected.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(id) = selected.clone() {
@@ -4872,7 +5140,7 @@ impl Monitoring {
                             .small()
                             .header_row_height(px(28.))
                             .stripe(true)
-                            .accessibility_label("Nodes")
+                            .accessibility_label(t!("app.monitoring.tables.nodes").to_string())
                             .scrollbar_visible(true, true),
                     ),
             )
@@ -4891,7 +5159,7 @@ impl Monitoring {
         let issues = self.index_issues(now);
         let status = if issues.is_empty() {
             self.indices_at()
-                .map(|at| format!("Updated {}", age_text(at, now)))
+                .map(|at| t!("app.monitoring.age.updated", age = age_text(at, now)).to_string())
         } else {
             Some(issues.join(" · "))
         };
@@ -4915,7 +5183,7 @@ impl Monitoring {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Indices"),
+                            .child(t!("app.monitoring.tables.indices").to_string()),
                     )
                     .child(div().flex_1())
                     .child({
@@ -4923,9 +5191,11 @@ impl Monitoring {
                         Button::new("monitoring-index-details")
                             .ghost()
                             .xsmall()
-                            .label("Details")
-                            .tooltip("Open the selected index")
-                            .accessibility_label("Open the selected index")
+                            .label(t!("app.monitoring.actions.details").to_string())
+                            .tooltip(t!("app.monitoring.actions.open_selected_index").to_string())
+                            .accessibility_label(
+                                t!("app.monitoring.actions.open_selected_index").to_string(),
+                            )
                             .disabled(selected.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(name) = selected.clone() {
@@ -4948,7 +5218,7 @@ impl Monitoring {
                                 .small()
                                 .prefix(Icon::new(IconName::Search).text_color(muted))
                                 .cleanable(true)
-                                .aria_label("Filter indices"),
+                                .aria_label(t!("app.monitoring.filter.placeholder").to_string()),
                         ),
                     ),
             )
@@ -4964,7 +5234,7 @@ impl Monitoring {
                             .small()
                             .header_row_height(px(28.))
                             .stripe(true)
-                            .accessibility_label("Indices")
+                            .accessibility_label(t!("app.monitoring.tables.indices").to_string())
                             .scrollbar_visible(true, true),
                     ),
             )
@@ -4990,8 +5260,10 @@ impl Monitoring {
                                 Button::new("monitoring-indices-retry")
                                     .ghost()
                                     .xsmall()
-                                    .label("Retry")
-                                    .accessibility_label("Retry index stats")
+                                    .label(t!("app.monitoring.actions.retry").to_string())
+                                    .accessibility_label(
+                                        t!("app.monitoring.actions.retry_index_stats").to_string(),
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                             )
                         }),
@@ -5007,17 +5279,24 @@ impl Monitoring {
             .ghost()
             .small()
             .icon(IconName::ChartLine)
-            .label(format!("Last {}", window_short(current)))
+            .label(
+                t!(
+                    "app.monitoring.window.last_prefix",
+                    span = window_short(current)
+                )
+                .to_string(),
+            )
             .dropdown_caret(true)
-            .tooltip("Chart window")
-            .accessibility_label(format!("Chart window: {label}"))
+            .tooltip(t!("app.monitoring.window.chart_window").to_string())
+            .accessibility_label(
+                t!("app.monitoring.window.chart_window_label", label = label).to_string(),
+            )
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                let menu = WINDOWS.iter().fold(menu, |menu, (seconds, label)| {
+                let menu = WINDOWS.iter().fold(menu, |menu, seconds| {
                     let entity = entity.clone();
                     let seconds = *seconds;
-                    let label = *label;
                     menu.item(
-                        PopupMenuItem::new(label)
+                        PopupMenuItem::new(window_text(seconds))
                             .checked(Duration::from_secs(seconds) == current)
                             .on_click(move |_, _, cx| {
                                 entity.update(cx, |this, cx| {
@@ -5038,7 +5317,7 @@ impl Monitoring {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Performance"),
+                    .child(t!("app.monitoring.chart.performance").to_string()),
             )
             .child(div().flex_1())
             .child(window)
@@ -5174,8 +5453,10 @@ impl Monitoring {
         match kind {
             ChartKind::Cpu => worst_node(nodes, |node| node.cpu_percent)
                 .and_then(|node| node.load_average)
-                .map(|load| format!("load {load:.2}"))
-                .unwrap_or_else(|| "load —".to_string())
+                .map(|load| {
+                    t!("app.monitoring.vital.load", load = format!("{load:.2}")).to_string()
+                })
+                .unwrap_or_else(|| t!("app.monitoring.vital.load_none").to_string())
                 .into(),
             ChartKind::Heap => worst_node(nodes, NodeSample::heap_used_percent)
                 .and_then(|node| Some((node.heap_used_bytes?, node.heap_max_bytes?)))
@@ -5190,7 +5471,13 @@ impl Monitoring {
                 .into(),
             ChartKind::Disk => worst_node(nodes, NodeSample::disk_used_percent)
                 .and_then(|node| node.disk_available_bytes)
-                .map(|free| format!("{} free", crate::targets::format_size(free)))
+                .map(|free| {
+                    t!(
+                        "app.monitoring.vital.free",
+                        size = crate::targets::format_size(free)
+                    )
+                    .to_string()
+                })
                 .unwrap_or_else(|| "—".to_string())
                 .into(),
             ChartKind::Indexing => latency_reading(&series.indexing_latency),
@@ -5285,20 +5572,20 @@ impl Monitoring {
 
     fn empty_chart_message(&self, kind: ChartKind, points: &[ChartPoint]) -> SharedString {
         if self.paused {
-            return "Sampling is paused.".into();
+            return t!("app.monitoring.empty.paused").to_string().into();
         }
         if points.is_empty() {
             if self.samples.is_empty() {
-                "Waiting for the first sample."
+                t!("app.monitoring.empty.first_sample").to_string()
             } else if kind.unit() != Unit::Percent && self.samples.len() == 1 {
                 // A rate or an interval latency needs the sample before this one; a single
                 // counter value has neither.
-                "Waiting for two samples."
+                t!("app.monitoring.empty.two_samples").to_string()
             } else {
-                "No data in this window."
+                t!("app.monitoring.chart.no_data").to_string()
             }
         } else {
-            "Waiting for more samples."
+            t!("app.monitoring.empty.more_samples").to_string()
         }
         .into()
     }
@@ -5356,7 +5643,13 @@ impl Render for AgeStatus {
 }
 
 impl Render for Monitoring {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Sampled before the theme borrows: the sample needs the app mutably.
+        let sample = crate::motion::page_body("monitoring-body", self.detail.is_some(), window, cx);
+        let offset = {
+            let motion = cx.theme().motion_tokens();
+            motion.distance_medium.to_pixels(window.rem_size())
+        };
         let theme = cx.theme();
         let surfaces = Surfaces::new(theme);
         let body = match &self.detail {
@@ -5378,6 +5671,15 @@ impl Render for Monitoring {
                 .render_index_detail(name, surfaces, cx)
                 .into_any_element(),
         };
+        // A detail page rises into place; going back, the overview rises from the opposite side.
+        // Only the body moves, so the header does not shift and the layout never changes. Each
+        // curve ends exactly where the resting sample sits, so neither direction pops at the end.
+        let (opacity, lift) = match sample.phase {
+            PresencePhase::Entering => (sample.progress, offset * (1.0 - sample.progress)),
+            PresencePhase::Exiting => (1.0 - sample.progress, -offset * sample.progress),
+            // Present on a detail page and Absent on the overview are both at rest.
+            _ => (1.0, px(0.0)),
+        };
         div()
             .size_full()
             .id("monitoring-page")
@@ -5386,7 +5688,17 @@ impl Render for Monitoring {
             .flex_col()
             .gap_2()
             .child(self.render_header(cx))
-            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .top(lift)
+                    .opacity(opacity)
+                    .child(body),
+            )
     }
 }
 
@@ -5394,11 +5706,20 @@ impl Render for Monitoring {
 fn issue<T>(label: &str, endpoint: &Endpoint<T>) -> Option<SharedString> {
     let error = endpoint.error.as_ref()?;
     let state = if endpoint.data.is_some() {
-        "is stale"
+        t!("app.monitoring.status.is_stale")
     } else {
-        "is unavailable"
+        t!("app.monitoring.status.is_unavailable")
     };
-    Some(format!("{label} {state}: {}", error.reason()).into())
+    Some(
+        t!(
+            "app.monitoring.errors.issue",
+            label = label,
+            state = state,
+            reason = error.reason()
+        )
+        .to_string()
+        .into(),
+    )
 }
 
 /// The failure text for one slow endpoint, including when it last succeeded so the index table
@@ -5406,34 +5727,69 @@ fn issue<T>(label: &str, endpoint: &Endpoint<T>) -> Option<SharedString> {
 fn endpoint_issue<T>(label: &str, endpoint: &Endpoint<T>, now: SystemTime) -> Option<SharedString> {
     let error = endpoint.error.as_ref()?;
     let state = if endpoint.data.is_some() {
-        "is stale"
+        t!("app.monitoring.status.is_stale")
     } else {
-        "is unavailable"
+        t!("app.monitoring.status.is_unavailable")
     };
     let last = endpoint
         .last_success
-        .map(|at| format!("; last success {}", age_text(at, now)))
+        .map(|at| {
+            t!(
+                "app.monitoring.errors.last_success",
+                age = age_text(at, now)
+            )
+            .to_string()
+        })
         .unwrap_or_default();
-    Some(format!("{label} {state}: {}{last}", error.reason()).into())
+    Some(
+        t!(
+            "app.monitoring.errors.issue",
+            label = label,
+            state = state,
+            reason = format!("{}{last}", error.reason())
+        )
+        .to_string()
+        .into(),
+    )
 }
 
 /// The row count above the index table. While filtering it also states the total, so a narrowed
 /// table does not look like a smaller cluster.
 fn index_summary(total: usize, shown: usize, filtering: bool) -> String {
-    let word = if total == 1 { "index" } else { "indices" };
-    if filtering {
-        format!("{shown} of {total} {word}")
+    let word = if total == 1 {
+        t!("app.monitoring.tables.index_one").to_string()
     } else {
-        format!("{total} {word}")
+        t!("app.monitoring.tables.index_other").to_string()
+    };
+    if filtering {
+        t!(
+            "app.monitoring.tables.summary_shown",
+            shown = shown,
+            total = total,
+            word = word
+        )
+        .to_string()
+    } else {
+        t!(
+            "app.monitoring.tables.summary_total",
+            total = total,
+            word = word
+        )
+        .to_string()
     }
 }
 
-fn metric(label: &'static str, value: String, color: Hsla, muted: Hsla) -> gpui_kit::AnyElement {
+fn metric(
+    label: impl Into<SharedString>,
+    value: String,
+    color: Hsla,
+    muted: Hsla,
+) -> gpui_kit::AnyElement {
     div()
         .flex()
         .items_center()
         .gap_1()
-        .child(div().text_xs().text_color(muted).child(label))
+        .child(div().text_xs().text_color(muted).child(label.into()))
         .child(
             div()
                 .text_sm()
@@ -5448,13 +5804,13 @@ fn metric(label: &'static str, value: String, color: Hsla, muted: Hsla) -> gpui_
 fn age_text(at: SystemTime, now: SystemTime) -> String {
     let seconds = now.duration_since(at).unwrap_or_default().as_secs();
     if seconds == 0 {
-        "just now".to_string()
+        t!("app.monitoring.age.just_now").to_string()
     } else if seconds < 60 {
-        format!("{seconds}s ago")
+        t!("app.monitoring.age.seconds_ago", seconds = seconds).to_string()
     } else if seconds < 3_600 {
-        format!("{}m ago", seconds / 60)
+        t!("app.monitoring.age.minutes_ago", minutes = seconds / 60).to_string()
     } else {
-        format!("{}h ago", seconds / 3_600)
+        t!("app.monitoring.age.hours_ago", hours = seconds / 3_600).to_string()
     }
 }
 
@@ -5897,22 +6253,31 @@ fn is_compact(viewport_width: Pixels) -> bool {
     viewport_width < COMPACT_WIDTH
 }
 
-fn window_label(window: Duration) -> &'static str {
-    WINDOWS
-        .iter()
-        .find(|(seconds, _)| Duration::from_secs(*seconds) == window)
-        .map(|(_, label)| *label)
-        .unwrap_or("Last 1 hour")
+fn window_label(window: Duration) -> String {
+    window_text(window.as_secs())
+}
+
+/// The dropdown label for a chart window.
+fn window_text(seconds: u64) -> String {
+    match seconds {
+        60 => t!("app.monitoring.window.last_1_minute").to_string(),
+        300 => t!("app.monitoring.window.last_5_minutes").to_string(),
+        900 => t!("app.monitoring.window.last_15_minutes").to_string(),
+        1_800 => t!("app.monitoring.window.last_30_minutes").to_string(),
+        _ => t!("app.monitoring.window.last_1_hour").to_string(),
+    }
 }
 
 /// What a screen reader hears for a chart. It names the metric, its aggregation, the visible span
 /// and the newest value, none of which the drawn line conveys without sight.
 fn chart_label(kind: ChartKind, window: Duration, latest: &str) -> String {
-    format!(
-        "{}, {}, latest {latest}",
-        kind.heading(),
-        window_span(window)
+    t!(
+        "app.monitoring.chart.label",
+        heading = kind.heading(),
+        span = window_span(window),
+        latest = latest
     )
+    .to_string()
 }
 
 fn window_short(window: Duration) -> &'static str {
@@ -5926,13 +6291,12 @@ fn window_short(window: Duration) -> &'static str {
 }
 
 /// The span as it reads inside a sentence, such as the chart's accessibility label.
-fn window_span(window: Duration) -> &'static str {
+fn window_span(window: Duration) -> String {
     match window.as_secs() {
-        60 => "last 1 minute",
-        900 => "last 15 minutes",
-        1_800 => "last 30 minutes",
-        3_600 => "last hour",
-        _ => "last hour",
+        60 => t!("app.monitoring.window.span_1_minute").to_string(),
+        900 => t!("app.monitoring.window.span_15_minutes").to_string(),
+        1_800 => t!("app.monitoring.window.span_30_minutes").to_string(),
+        _ => t!("app.monitoring.window.span_1_hour").to_string(),
     }
 }
 
@@ -5941,7 +6305,7 @@ fn window_span(window: Duration) -> &'static str {
 fn ago_label(at: SystemTime, now: SystemTime) -> SharedString {
     let seconds = now.duration_since(at).unwrap_or_default().as_secs();
     if seconds == 0 {
-        "now".into()
+        t!("app.monitoring.window.now").to_string().into()
     } else if seconds < 60 {
         format!("-{seconds}s").into()
     } else if seconds < 3_600 {
@@ -5987,8 +6351,13 @@ fn worst_node(
 
 fn latency_reading(points: &[ChartPoint]) -> SharedString {
     match points.last() {
-        Some(point) => format!("avg {}", Unit::Milliseconds.value_text(point.value)).into(),
-        None => "avg —".into(),
+        Some(point) => t!(
+            "app.monitoring.chart.avg",
+            value = Unit::Milliseconds.value_text(point.value)
+        )
+        .to_string()
+        .into(),
+        None => t!("app.monitoring.chart.avg_none").to_string().into(),
     }
 }
 
@@ -5996,18 +6365,20 @@ fn latency_reading(points: &[ChartPoint]) -> SharedString {
 /// update, and a failed `_stats` still leaves per-index health on screen.
 async fn fetch(http: Arc<Client>, wants: Wants, cx: &mut AsyncApp) -> Fetched {
     let slow_attempted = wants.stats || wants.index_health;
+    let cluster_privilege = t!("app.monitoring.errors.cluster_privilege").to_string();
+    let index_privilege = t!("app.monitoring.errors.index_privilege").to_string();
     let (health, nodes, stats, index_health) = futures::join!(
         fetch_endpoint(
             http.clone(),
             wants.health,
             health_request(),
-            "the cluster monitor privilege"
+            &cluster_privilege
         ),
         fetch_endpoint(
             http.clone(),
             wants.nodes,
             nodes_request(),
-            "the cluster monitor privilege"
+            &cluster_privilege
         ),
         fetch_endpoint(
             http.clone(),
@@ -6015,13 +6386,13 @@ async fn fetch(http: Arc<Client>, wants: Wants, cx: &mut AsyncApp) -> Fetched {
             stats_request(),
             // `_stats` is an index-level endpoint and needs monitor on the indices, not only on
             // the cluster.
-            "the index monitor privilege"
+            &index_privilege
         ),
         fetch_endpoint(
             http.clone(),
             wants.index_health,
             index_health_request(),
-            "the cluster monitor privilege"
+            &cluster_privilege
         ),
     );
     // Parsing runs off the UI thread. The bodies are moved, not borrowed, so the await can cross
@@ -6031,7 +6402,11 @@ async fn fetch(http: Arc<Client>, wants: Wants, cx: &mut AsyncApp) -> Fetched {
             let health = health.map(|result| {
                 result.and_then(|body| {
                     parse_health(&body).ok_or_else(|| {
-                        FetchFailure::Transient("the response was not cluster health JSON".into())
+                        FetchFailure::Transient(
+                            t!("app.monitoring.errors.health_not_json")
+                                .to_string()
+                                .into(),
+                        )
                     })
                 })
             });
@@ -6056,7 +6431,7 @@ async fn fetch_endpoint(
     http: Arc<Client>,
     wanted: bool,
     request: Request,
-    privilege: &'static str,
+    privilege: &str,
 ) -> Option<Result<String, FetchFailure>> {
     if !wanted {
         return None;
@@ -6068,16 +6443,18 @@ async fn fetch_endpoint(
 /// transport errors in `es-client`, so the status has to be read here.
 fn classify(
     result: Result<Response, es_client::Error>,
-    privilege: &'static str,
+    privilege: &str,
 ) -> Result<String, FetchFailure> {
     match result {
         Ok(response) if (200..300).contains(&response.status) => Ok(response.body),
         Ok(response) if response.status == 401 => Err(FetchFailure::Forbidden(
-            "HTTP 401; sign in again or check the credentials".into(),
+            t!("app.monitoring.errors.http_401").to_string().into(),
         )),
         // Which privilege is missing depends on the endpoint, so the caller names it.
         Ok(response) if response.status == 403 => Err(FetchFailure::Forbidden(
-            format!("HTTP 403; this connection needs {privilege}").into(),
+            t!("app.monitoring.errors.http_403", privilege = privilege)
+                .to_string()
+                .into(),
         )),
         Ok(response) => Err(FetchFailure::Transient(
             format!("HTTP {}", response.status).into(),
@@ -6089,11 +6466,18 @@ fn classify(
 /// A node stats response always carries a `nodes` object. The parser maps a malformed body to an
 /// empty list, which would otherwise read as a healthy cluster with no nodes.
 fn parse_nodes_body(body: &str) -> Result<Vec<NodeSample>, FetchFailure> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|_| FetchFailure::Transient("the node stats response was not JSON".into()))?;
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+        FetchFailure::Transient(
+            t!("app.monitoring.errors.nodes_not_json")
+                .to_string()
+                .into(),
+        )
+    })?;
     if !value.get("nodes").is_some_and(serde_json::Value::is_object) {
         return Err(FetchFailure::Transient(
-            "the node stats response had no nodes".into(),
+            t!("app.monitoring.errors.nodes_no_nodes")
+                .to_string()
+                .into(),
         ));
     }
     Ok(parse_nodes_stats(body))
@@ -6102,14 +6486,21 @@ fn parse_nodes_body(body: &str) -> Result<Vec<NodeSample>, FetchFailure> {
 /// An index stats response always carries an `indices` object, empty on a cluster with no index.
 /// Requiring it keeps a malformed body from reading as a cluster with no indices.
 fn parse_stats_body(body: &str) -> Result<StatsSample, FetchFailure> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|_| FetchFailure::Transient("the index stats response was not JSON".into()))?;
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+        FetchFailure::Transient(
+            t!("app.monitoring.errors.stats_not_json")
+                .to_string()
+                .into(),
+        )
+    })?;
     if !value
         .get("indices")
         .is_some_and(serde_json::Value::is_object)
     {
         return Err(FetchFailure::Transient(
-            "the index stats response had no indices".into(),
+            t!("app.monitoring.errors.stats_no_indices")
+                .to_string()
+                .into(),
         ));
     }
     Ok(parse_stats(body))
@@ -6118,14 +6509,21 @@ fn parse_stats_body(body: &str) -> Result<StatsSample, FetchFailure> {
 /// Per-index health is filtered to `indices`, so that key is the whole body. The same shape check
 /// as the other slow endpoint keeps a bad response from looking like an empty cluster.
 fn parse_index_health_body(body: &str) -> Result<HashMap<String, IndexHealth>, FetchFailure> {
-    let value: serde_json::Value = serde_json::from_str(body)
-        .map_err(|_| FetchFailure::Transient("the index health response was not JSON".into()))?;
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| {
+        FetchFailure::Transient(
+            t!("app.monitoring.errors.index_health_not_json")
+                .to_string()
+                .into(),
+        )
+    })?;
     if !value
         .get("indices")
         .is_some_and(serde_json::Value::is_object)
     {
         return Err(FetchFailure::Transient(
-            "the index health response had no indices".into(),
+            t!("app.monitoring.errors.index_health_no_indices")
+                .to_string()
+                .into(),
         ));
     }
     Ok(parse_index_health(body))
@@ -8115,6 +8513,16 @@ mod tests {
         assert_eq!(shard_state_text(ShardState::Relocating), "Relocating");
         assert_eq!(shard_state_text(ShardState::Unassigned), "Unassigned");
         assert_eq!(shard_state_text(ShardState::Unknown), "Unknown");
+    }
+
+    /// The tables and the status tile show the localized status words; the English locale
+    /// reads the same as the values the cluster reports.
+    #[test]
+    fn cluster_health_uses_the_localized_status_words() {
+        assert_eq!(health_text(HealthStatus::Green), "Green");
+        assert_eq!(health_text(HealthStatus::Yellow), "Yellow");
+        assert_eq!(health_text(HealthStatus::Red), "Red");
+        assert_eq!(health_text(HealthStatus::Unknown), "Unknown");
     }
 
     /// Selecting a row only arms the Details button; a double click opens the detail. Going back

@@ -28,6 +28,7 @@ use gpui_kit::{
     Pixels, SharedString, Styled as _, Task, TestSupportExt as _, Window, canvas, deferred, div,
     px, rems,
 };
+use rust_i18n::t;
 
 use crate::active_frame::{self, Row, to_row};
 use crate::docs_page;
@@ -421,10 +422,19 @@ fn footer(open: &Open, card: &Entity<HoverCard>, cx: &App) -> Option<AnyElement>
             card.update(cx, |card, cx| card.expand(cx));
         }
     };
-    let (note, button): (Option<SharedString>, Option<&'static str>) = match &open.page {
-        Page::Summary => (None, Some("Read full documentation")),
-        Page::Loading => (Some("Loading documentation…".into()), None),
-        Page::Failed(why) => (Some(why.clone()), Some("Try again")),
+    let (note, button): (Option<SharedString>, Option<SharedString>) = match &open.page {
+        Page::Summary => (
+            None,
+            Some(t!("app.hover.read_full_documentation").to_string().into()),
+        ),
+        Page::Loading => (
+            Some(t!("app.hover.loading_documentation").to_string().into()),
+            None,
+        ),
+        Page::Failed(why) => (
+            Some(why.clone()),
+            Some(t!("app.hover.try_again").to_string().into()),
+        ),
         Page::Loaded(_) => return None,
     };
     Some(
@@ -457,7 +467,7 @@ fn footer(open: &Open, card: &Entity<HoverCard>, cx: &App) -> Option<AnyElement>
             .children(open.link.as_deref().map(|link| {
                 Link::new("hover-card-reference")
                     .href(link)
-                    .child("Open documentation")
+                    .child(t!("app.hover.open_documentation").to_string())
             }))
             .into_any_element(),
     )

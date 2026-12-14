@@ -13,6 +13,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::command::{CommandGroup, CommandItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _};
 use gpui_kit::{ParentElement as _, Styled as _, div};
+use rust_i18n::t;
 
 use crate::console;
 
@@ -75,7 +76,7 @@ impl Row {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
-    pub title: &'static str,
+    pub title: String,
     pub rows: Vec<Row>,
 }
 
@@ -101,18 +102,26 @@ pub fn groups(inputs: &Inputs) -> Vec<Group> {
     let live = inputs.connected;
     let commands = vec![
         (
-            Row::new("Send request", IconName::Play, Pick::Command(Cmd::Send)),
+            Row::new(
+                t!("app.palette.send"),
+                IconName::Play,
+                Pick::Command(Cmd::Send),
+            ),
             Some(console::SEND_KEY),
             !live,
         ),
         (
-            Row::new("Cancel request", IconName::X, Pick::Command(Cmd::Cancel)),
+            Row::new(
+                t!("app.palette.cancel"),
+                IconName::X,
+                Pick::Command(Cmd::Cancel),
+            ),
             None,
             !live,
         ),
         (
             Row::new(
-                "Format body",
+                t!("app.palette.format"),
                 IconName::TextAlignStart,
                 Pick::Command(Cmd::Format),
             ),
@@ -121,7 +130,7 @@ pub fn groups(inputs: &Inputs) -> Vec<Group> {
         ),
         (
             Row::new(
-                "New console",
+                t!("app.menu.new_console"),
                 IconName::Plus,
                 Pick::Command(Cmd::NewConsole),
             ),
@@ -129,14 +138,18 @@ pub fn groups(inputs: &Inputs) -> Vec<Group> {
             !live,
         ),
         (
-            Row::new("Close tab", IconName::Close, Pick::Command(Cmd::CloseTab)),
+            Row::new(
+                t!("app.menu.close_tab"),
+                IconName::Close,
+                Pick::Command(Cmd::CloseTab),
+            ),
             Some(console::CLOSE_TAB_KEY),
             // The last tab stays, so with one there is nothing to close.
             !live || inputs.tabs.len() < 2,
         ),
         (
             Row::new(
-                "Reopen closed tab",
+                t!("app.menu.reopen_closed_tab"),
                 IconName::Undo2,
                 Pick::Command(Cmd::ReopenTab),
             ),
@@ -144,13 +157,17 @@ pub fn groups(inputs: &Inputs) -> Vec<Group> {
             !live || !inputs.can_reopen,
         ),
         (
-            Row::new("History…", IconName::Clock, Pick::Command(Cmd::History)),
+            Row::new(
+                t!("app.palette.history"),
+                IconName::Clock,
+                Pick::Command(Cmd::History),
+            ),
             None,
             !live,
         ),
         (
             Row::new(
-                "Toggle tree",
+                t!("app.menu.toggle_tree"),
                 IconName::PanelLeft,
                 Pick::Command(Cmd::ToggleTree),
             ),
@@ -161,13 +178,13 @@ pub fn groups(inputs: &Inputs) -> Vec<Group> {
             // Named for what it will do, like the toolbar button's tooltip.
             if inputs.readonly {
                 Row::new(
-                    "Turn readonly off",
+                    t!("app.palette.readonly_off"),
                     IconName::LockOpen,
                     Pick::Command(Cmd::ToggleReadonly),
                 )
             } else {
                 Row::new(
-                    "Turn readonly on",
+                    t!("app.palette.readonly_on"),
                     IconName::Lock,
                     Pick::Command(Cmd::ToggleReadonly),
                 )
@@ -177,7 +194,7 @@ pub fn groups(inputs: &Inputs) -> Vec<Group> {
         ),
         (
             Row::new(
-                "Settings…",
+                t!("app.menu.settings"),
                 IconName::Settings,
                 Pick::Command(Cmd::Settings),
             ),
@@ -186,7 +203,7 @@ pub fn groups(inputs: &Inputs) -> Vec<Group> {
         ),
         (
             Row::new(
-                "Keyboard shortcuts",
+                t!("app.palette.shortcuts"),
                 IconName::Keyboard,
                 Pick::Command(Cmd::Shortcuts),
             ),
@@ -243,19 +260,19 @@ pub fn groups(inputs: &Inputs) -> Vec<Group> {
 
     [
         Group {
-            title: "Commands",
+            title: t!("app.palette.commands").to_string(),
             rows: commands,
         },
         Group {
-            title: "Tabs",
+            title: t!("app.palette.tabs").to_string(),
             rows: tabs,
         },
         Group {
-            title: "Indices and aliases",
+            title: t!("app.palette.indices_aliases").to_string(),
             rows: targets,
         },
         Group {
-            title: "Connections",
+            title: t!("app.palette.connections").to_string(),
             rows: connections,
         },
     ]
@@ -282,7 +299,7 @@ pub fn command_groups(groups: &[Group]) -> Vec<CommandGroup> {
         .iter()
         .map(|group| {
             CommandGroup::new()
-                .label(group.title)
+                .label(group.title.clone())
                 .items(group.rows.iter().map(item))
         })
         .collect()
@@ -339,7 +356,7 @@ mod tests {
     #[test]
     fn a_connected_console_offers_every_group_in_order() {
         let g = groups(&connected());
-        let titles: Vec<_> = g.iter().map(|g| g.title).collect();
+        let titles: Vec<_> = g.iter().map(|g| g.title.clone()).collect();
         assert_eq!(
             titles,
             ["Commands", "Tabs", "Indices and aliases", "Connections"]
@@ -364,7 +381,7 @@ mod tests {
             ..Inputs::default()
         });
         // No tabs and no targets: those groups are left out, not shown empty.
-        let titles: Vec<_> = g.iter().map(|g| g.title).collect();
+        let titles: Vec<_> = g.iter().map(|g| g.title.clone()).collect();
         assert_eq!(titles, ["Commands", "Connections"]);
         let enabled: Vec<_> = g[0]
             .rows

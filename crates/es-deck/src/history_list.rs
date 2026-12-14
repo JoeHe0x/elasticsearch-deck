@@ -19,6 +19,7 @@ use gpui_kit::{
     App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, rems,
 };
+use rust_i18n::t;
 
 use crate::connect::row_id;
 use crate::paint;
@@ -120,8 +121,8 @@ impl ListDelegate for HistoryList {
                 .ghost()
                 .small()
                 .icon(IconName::Trash)
-                .tooltip("Delete this request")
-                .accessibility_label("Delete this request")
+                .tooltip(t!("app.history.delete_request"))
+                .accessibility_label(t!("app.history.delete_request"))
                 .on_click(move |_, _, cx| {
                     // The row underneath takes any click as "open this request".
                     cx.stop_propagation();
@@ -219,13 +220,13 @@ impl ListDelegate for HistoryList {
         let muted = cx.theme().muted_foreground;
         let (title, hint) = if self.all.is_empty() {
             (
-                "No requests yet",
-                "Requests you send from the console appear here.",
+                t!("app.history.none_title").to_string(),
+                t!("app.history.none_detail").to_string(),
             )
         } else {
             (
-                "No matches",
-                "No request matches this filter. Try a method, a path or part of one.",
+                t!("app.status.no_matches").to_string(),
+                t!("app.history.filter_empty").to_string(),
             )
         };
         Empty::new().border_0().header(
@@ -261,7 +262,7 @@ fn now_secs() -> u64 {
 fn age_label(at: u64, now: u64) -> String {
     let s = now.saturating_sub(at);
     match s {
-        0..60 => "now".to_string(),
+        0..60 => t!("app.history.age_now").to_string(),
         60..3_600 => format!("{}m", s / 60),
         3_600..86_400 => format!("{}h", s / 3_600),
         86_400..2_592_000 => format!("{}d", s / 86_400),

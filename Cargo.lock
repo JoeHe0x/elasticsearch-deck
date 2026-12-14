@@ -1882,6 +1882,7 @@ dependencies = [
  "lsp-server",
  "lsp-types",
  "raw-window-handle",
+ "rust-i18n",
  "serde",
  "serde_json",
  "windows 0.62.2",

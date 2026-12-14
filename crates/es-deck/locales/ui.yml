@@ -1,0 +1,703 @@
+_version: 2
+app:
+  common:
+    list_separator:
+      en: ", "
+      zh-CN: "，"
+    clause_separator:
+      en: "; "
+      zh-CN: "；"
+  settings:
+    title:
+      en: Settings
+      zh-CN: 设置
+    general:
+      en: General
+      zh-CN: 通用
+    appearance:
+      en: Appearance
+      zh-CN: 外观
+    appearance_description:
+      en: How the console looks on screen.
+      zh-CN: 控制台在屏幕上的显示效果。
+    theme:
+      en: Theme
+      zh-CN: 主题
+    theme_description:
+      en: Follow system changes with the operating system appearance.
+      zh-CN: 随操作系统的外观设置自动切换。
+    theme_system:
+      en: Follow system
+      zh-CN: 跟随系统
+    theme_light:
+      en: Light
+      zh-CN: 浅色
+    theme_dark:
+      en: Dark
+      zh-CN: 深色
+    language:
+      en: Language
+      zh-CN: 语言
+    language_description:
+      en: The language of the interface.
+      zh-CN: 界面使用的语言。
+  health:
+    green:
+      en: Green
+      zh-CN: 绿色
+    yellow:
+      en: Yellow
+      zh-CN: 黄色
+    red:
+      en: Red
+      zh-CN: 红色
+    unknown:
+      en: Unknown
+      zh-CN: 未知
+  menu:
+    file:
+      en: File
+      zh-CN: 文件
+    new_console:
+      en: New console
+      zh-CN: 新建控制台
+    close_tab:
+      en: Close tab
+      zh-CN: 关闭标签页
+    reopen_closed_tab:
+      en: Reopen closed tab
+      zh-CN: 恢复关闭的标签页
+    settings:
+      en: Settings…
+      zh-CN: 设置…
+    request:
+      en: Request
+      zh-CN: 请求
+    send:
+      en: Send
+      zh-CN: 发送
+    cancel:
+      en: Cancel
+      zh-CN: 取消
+    format_body:
+      en: Format body
+      zh-CN: 格式化请求体
+    suggest_completions:
+      en: Suggest completions
+      zh-CN: 显示补全建议
+    show_documentation:
+      en: Show documentation
+      zh-CN: 显示文档
+    show_full_documentation:
+      en: Show full documentation
+      zh-CN: 显示完整文档
+    readonly:
+      en: Readonly
+      zh-CN: 只读
+    view:
+      en: View
+      zh-CN: 视图
+    command_palette:
+      en: Command palette…
+      zh-CN: 命令面板…
+    toggle_tree:
+      en: Toggle tree
+      zh-CN: 切换对象树
+    fold_all:
+      en: Fold all
+      zh-CN: 全部折叠
+    unfold_all:
+      en: Unfold all
+      zh-CN: 全部展开
+    next_tab:
+      en: Next tab
+      zh-CN: 下一个标签页
+    previous_tab:
+      en: Previous tab
+      zh-CN: 上一个标签页
+    help:
+      en: Help
+      zh-CN: 帮助
+    shortcuts:
+      en: Shortcuts
+      zh-CN: 快捷键
+    about:
+      en: About %{app}
+      zh-CN: 关于 %{app}
+    services:
+      en: Services
+      zh-CN: 服务
+    quit:
+      en: Quit %{app}
+      zh-CN: 退出 %{app}
+  action:
+    copy:
+      en: Copy
+      zh-CN: 复制
+    close:
+      en: Close
+      zh-CN: 关闭
+    delete:
+      en: Delete
+      zh-CN: 删除
+    save:
+      en: Save
+      zh-CN: 保存
+    submit:
+      en: Submit
+      zh-CN: 提交
+  status:
+    loading:
+      en: Loading…
+      zh-CN: 加载中…
+    no_matches:
+      en: No matches
+      zh-CN: 没有匹配项
+  rail:
+    console:
+      en: Console
+      zh-CN: 控制台
+    dashboard:
+      en: Dashboard
+      zh-CN: 仪表板
+    history:
+      en: History
+      zh-CN: 历史
+    pages:
+      en: Pages
+      zh-CN: 页面
+  targets:
+    folders:
+      consoles:
+        en: Consoles
+        zh-CN: 控制台
+      indices:
+        en: Indices
+        zh-CN: 索引
+      aliases:
+        en: Aliases
+        zh-CN: 别名
+      data_streams:
+        en: Data streams
+        zh-CN: 数据流
+      nodes:
+        en: Nodes
+        zh-CN: 节点
+      templates:
+        en: Templates
+        zh-CN: 模板
+      tasks:
+        en: Tasks
+        zh-CN: 任务
+      pipelines:
+        en: Ingest pipelines
+        zh-CN: 采集管道
+    closed:
+      en: CLOSED
+      zh-CN: 已关闭
+    nothing_here:
+      en: Nothing here yet
+      zh-CN: 暂无内容
+    cluster_listed_nothing:
+      en: The cluster listed no objects.
+      zh-CN: 集群未列出任何对象。
+    clear_filter:
+      en: Clear the filter to see everything.
+      zh-CN: 清除筛选以显示全部内容。
+    no_matches_for:
+      en: "No matches for “%{query}”"
+      zh-CN: "没有与“%{query}”匹配的结果"
+    loading_fields:
+      en: Loading fields…
+      zh-CN: 正在加载字段…
+    could_not_load_fields:
+      en: Could not load fields
+      zh-CN: 无法加载字段
+    mapping_failed:
+      en: "Reading the mapping of %{label} failed. Collapse and reopen the row to retry."
+      zh-CN: "读取 %{label} 的映射失败。折叠后重新展开该行以重试。"
+    aliases_tooltip:
+      en: "Aliases\n%{aliases}"
+      zh-CN: "别名\n%{aliases}"
+    aliases_of:
+      en: "Aliases of %{index}: %{aliases}"
+      zh-CN: "%{index} 的别名：%{aliases}"
+    alias_points_to:
+      en: "Show what %{alias} points to"
+      zh-CN: "显示 %{alias} 指向的内容"
+    filter_by_alias:
+      en: Filter by alias
+      zh-CN: 按别名筛选
+    filter_by_alias_named:
+      en: "Filter by alias %{alias}"
+      zh-CN: "按别名 %{alias} 筛选"
+    alias_group_tooltip:
+      en: "Alias %{alias}\n%{members}"
+      zh-CN: "别名 %{alias}\n%{members}"
+    alias_members:
+      en: "Alias %{alias}: %{members}"
+      zh-CN: "别名 %{alias}：%{members}"
+    documents:
+      en: "%{count} documents"
+      zh-CN: "%{count} 个文档"
+    show_fields:
+      en: "Show fields of %{name}"
+      zh-CN: "显示 %{name} 的字段"
+    hide_fields:
+      en: "Hide fields of %{name}"
+      zh-CN: "隐藏 %{name} 的字段"
+    open_data_browser:
+      en: Open in Data Browser
+      zh-CN: 在数据浏览器中打开
+    open_rest_console:
+      en: Open in REST Console
+      zh-CN: 在 REST 控制台中打开
+    copy_alias:
+      en: Copy alias name
+      zh-CN: 复制别名
+    remove_from_index:
+      en: Remove from index…
+      zh-CN: 从索引中移除…
+    remove_alias_ellipsis:
+      en: Remove alias…
+      zh-CN: 移除别名…
+    add_alias:
+      en: Add alias…
+      zh-CN: 添加别名…
+    remove_alias:
+      en: Remove alias
+      zh-CN: 移除别名
+    show_mapping:
+      en: Show mapping
+      zh-CN: 显示映射
+    hide_mapping:
+      en: Hide mapping
+      zh-CN: 隐藏映射
+    show_settings:
+      en: Show settings
+      zh-CN: 显示设置
+    open_index:
+      en: Open index
+      zh-CN: 打开索引
+    close_index:
+      en: Close index…
+      zh-CN: 关闭索引…
+    rename:
+      en: Rename…
+      zh-CN: 重命名…
+    health_green:
+      en: green
+      zh-CN: 绿色
+    health_yellow:
+      en: yellow
+      zh-CN: 黄色
+    health_red:
+      en: red
+      zh-CN: 红色
+    health_unknown:
+      en: unknown
+      zh-CN: 未知
+    health:
+      en: "Health: %{word}"
+      zh-CN: "运行状况：%{word}"
+  palette:
+    commands:
+      en: Commands
+      zh-CN: 命令
+    tabs:
+      en: Tabs
+      zh-CN: 标签页
+    indices_aliases:
+      en: Indices and aliases
+      zh-CN: 索引与别名
+    connections:
+      en: Connections
+      zh-CN: 连接
+    send:
+      en: Send request
+      zh-CN: 发送请求
+    cancel:
+      en: Cancel request
+      zh-CN: 取消请求
+    format:
+      en: Format body
+      zh-CN: 格式化请求体
+    history:
+      en: History…
+      zh-CN: 历史…
+    readonly_on:
+      en: Turn readonly on
+      zh-CN: 开启只读
+    readonly_off:
+      en: Turn readonly off
+      zh-CN: 关闭只读
+    shortcuts:
+      en: Keyboard shortcuts
+      zh-CN: 键盘快捷键
+  history:
+    last_hour:
+      en: Last hour
+      zh-CN: 最近 1 小时
+    last_six_hours:
+      en: Last 6 hours
+      zh-CN: 最近 6 小时
+    last_day:
+      en: Last 24 hours
+      zh-CN: 最近 24 小时
+    last_week:
+      en: Last 7 days
+      zh-CN: 最近 7 天
+    pressure:
+      en: Pressure
+      zh-CN: 资源压力
+    throughput:
+      en: Throughput
+      zh-CN: 吞吐量
+    latency:
+      en: Latency
+      zh-CN: 延迟
+    delete_request:
+      en: Delete this request
+      zh-CN: 删除此请求
+    age_now:
+      en: now
+      zh-CN: 刚刚
+    none_title:
+      en: No requests yet
+      zh-CN: 暂无请求
+    none_detail:
+      en: Requests you send from the console appear here.
+      zh-CN: 从控制台发送的请求会显示在这里。
+    filter_empty:
+      en: No request matches this filter. Try a method, a path or part of one.
+      zh-CN: 没有请求匹配此筛选条件。请尝试输入 HTTP 方法、路径或其中一部分。
+  hits:
+    show_all:
+      en: Show all
+      zh-CN: 全部显示
+    copy_cell:
+      en: Copy cell
+      zh-CN: 复制单元格
+    preview_or_edit:
+      en: "Preview or edit \"%{field}\""
+      zh-CN: "预览或编辑“%{field}”"
+    copy_row:
+      en: Copy row as JSON
+      zh-CN: 将整行复制为 JSON
+  connect:
+    auth_none:
+      en: None
+      zh-CN: 无
+    auth_basic:
+      en: Basic
+      zh-CN: 基本身份验证
+    auth_api_key:
+      en: API key
+      zh-CN: API 密钥
+    auth_bearer:
+      en: Bearer token
+      zh-CN: Bearer 令牌
+    name:
+      en: Name
+      zh-CN: 名称
+    url:
+      en: URL
+      zh-CN: URL
+    authentication:
+      en: Authentication
+      zh-CN: 身份验证
+    user:
+      en: User
+      zh-CN: 用户名
+    password:
+      en: Password
+      zh-CN: 密码
+    api_key:
+      en: API key
+      zh-CN: API 密钥
+    token:
+      en: Token
+      zh-CN: 令牌
+    ca_certificate:
+      en: CA certificate
+      zh-CN: CA 证书
+    optional_pem:
+      en: Optional PEM file
+      zh-CN: 可选 PEM 文件
+    timeout:
+      en: Timeout (seconds)
+      zh-CN: 超时（秒）
+    timeout_aria:
+      en: Timeout in seconds
+      zh-CN: 超时秒数
+    skip_verify:
+      en: Skip certificate verification
+      zh-CN: 跳过证书验证
+    insecure_warning:
+      en: The server's identity is not checked. Use this only on a network you trust.
+      zh-CN: 不会验证服务器身份。请仅在可信网络中使用。
+    saved_connections:
+      en: Saved connections
+      zh-CN: 已保存的连接
+    new_connection:
+      en: New connection
+      zh-CN: 新建连接
+    no_saved:
+      en: No saved connections
+      zh-CN: 暂无已保存的连接
+    no_saved_hint:
+      en: Connections you save appear here.
+      zh-CN: 保存的连接将显示在这里。
+    test:
+      en: Test connection
+      zh-CN: 测试连接
+    connect:
+      en: Connect
+      zh-CN: 连接
+    delete:
+      en: Delete…
+      zh-CN: 删除…
+    delete_tooltip:
+      en: Remove this connection and its saved secret
+      zh-CN: 移除此连接及其保存的密钥
+    empty_secret:
+      en: An empty secret keeps the one in the keychain
+      zh-CN: 留空则沿用钥匙串中的密钥
+    could_not_connect:
+      en: Could not connect
+      zh-CN: 无法连接
+    could_not_save:
+      en: Could not save
+      zh-CN: 无法保存
+    name_required:
+      en: A name is required.
+      zh-CN: 名称不能为空。
+    saved:
+      en: Saved.
+      zh-CN: 已保存。
+    could_not_delete:
+      en: Could not delete
+      zh-CN: 无法删除
+    deleted:
+      en: "Deleted connection %{name}."
+      zh-CN: "已删除连接 %{name}。"
+    duplicate:
+      en: "A connection named \"%{name}\" already exists."
+      zh-CN: "名为“%{name}”的连接已存在。"
+    connection_works:
+      en: "Connection works. Elasticsearch %{version}"
+      zh-CN: "连接正常。Elasticsearch %{version}"
+    delete_title:
+      en: "Delete connection \"%{name}\"?"
+      zh-CN: "删除连接“%{name}”？"
+    delete_description:
+      en: Its saved password, API key or token is removed from the keychain.
+      zh-CN: 其保存的密码、API 密钥或令牌将从钥匙串中移除。
+    delete_ok:
+      en: Delete connection
+      zh-CN: 删除连接
+    copy_name:
+      en: "%{name} copy"
+      zh-CN: "%{name} 的副本"
+    keychain_retry:
+      en: "%{error}. Enter the secret here and connect again."
+      zh-CN: "%{error}。请在此输入密钥后重新连接。"
+  browse:
+    title:
+      en: Data Browser
+      zh-CN: 数据浏览器
+    cancelled:
+      en: The request was cancelled.
+      zh-CN: 请求已取消。
+    unreachable:
+      en: "Could not reach %{base}: %{reason}"
+      zh-CN: "无法连接 %{base}：%{reason}"
+    filter_placeholder:
+      en: "Filter, e.g. Title : S* and Rating > 7.5"
+      zh-CN: "筛选，例如 Title : S* and Rating > 7.5"
+    load_failed_title:
+      en: Could not load documents
+      zh-CN: 无法加载文档
+    readonly_warning:
+      en: Turn off Readonly to change documents.
+      zh-CN: 关闭只读后才能修改文档。
+    readonly_title:
+      en: Read-only mode
+      zh-CN: 只读模式
+    submit_failed_title:
+      en: Could not submit changes
+      zh-CN: 无法提交更改
+    select_row_first:
+      en: "Select a row first: click its number in the # column."
+      zh-CN: "请先选择一行：点击 # 列中的行号。"
+    no_id_delete:
+      en: This row has no _id, so it cannot be deleted.
+      zh-CN: 该行没有 _id，无法删除。
+    no_id_edit:
+      en: This row has no _id, so its cells cannot be edited.
+      zh-CN: 该行没有 _id，无法编辑其单元格。
+    cell_hint_metadata:
+      en: "\"%{field}\" is hit metadata, so it can be copied but not edited."
+      zh-CN: "“%{field}”是命中元数据，只能复制，不能编辑。"
+    cell_hint_readonly:
+      en: Readonly is on. Turn it off to edit documents.
+      zh-CN: 只读已开启。关闭后才能编辑文档。
+    cell_hint_missing:
+      en: "\"%{field}\" is missing from this document. Enter a JSON value to add it, then stage the change."
+      zh-CN: "本文档缺少“%{field}”。输入 JSON 值将其添加，然后暂存更改。"
+    cell_hint_edit:
+      en: "Edit the JSON value; a text cell also accepts plain text. Submit later asks before writing to \"%{target}\"."
+      zh-CN: "编辑 JSON 值；文本单元格也接受纯文本。提交时会先询问，再写入“%{target}”。"
+    cell_title:
+      en: "Cell · %{field}"
+      zh-CN: "单元格 · %{field}"
+    stage_change:
+      en: Stage change
+      zh-CN: 暂存更改
+    stage_change_tooltip:
+      en: Add this cell edit to the staged changes
+      zh-CN: 将此单元格编辑加入暂存更改
+    metadata_notice:
+      en: Hit metadata can be copied but not edited.
+      zh-CN: 命中元数据只能复制，不能编辑。
+    invalid_cell_json:
+      en: "The cell is not valid JSON: %{error}"
+      zh-CN: "单元格不是有效的 JSON：%{error}"
+    stage_failed_title:
+      en: Could not stage the cell
+      zh-CN: 无法暂存单元格
+    draft_invalid_json:
+      en: "The new document is not valid JSON: %{error}"
+      zh-CN: "新文档不是有效的 JSON：%{error}"
+    draft_not_object:
+      en: The new document must be a JSON object.
+      zh-CN: 新文档必须是 JSON 对象。
+    new_doc_not_ready:
+      en: The new document is not ready
+      zh-CN: 新文档尚未就绪
+    nothing_staged:
+      en: There are no staged changes.
+      zh-CN: 没有暂存的更改。
+    add_one:
+      en: "This adds one document to \"%{target}\"."
+      zh-CN: "这将向“%{target}”添加一个文档。"
+    replace_one:
+      en: "This replaces one document in \"%{target}\"."
+      zh-CN: "这将替换“%{target}”中的一个文档。"
+    delete_one:
+      en: "This deletes one document from \"%{target}\"."
+      zh-CN: "这将从“%{target}”中删除一个文档。"
+    summary:
+      en: "This %{parts} in \"%{target}\"."
+      zh-CN: "此操作将在“%{target}”中%{parts}。"
+    part_replaces_one:
+      en: "replaces %{count} document"
+      zh-CN: "替换 %{count} 个文档"
+    part_replaces_many:
+      en: "replaces %{count} documents"
+      zh-CN: "替换 %{count} 个文档"
+    part_adds_one:
+      en: "adds %{count} document"
+      zh-CN: "添加 %{count} 个文档"
+    part_adds_many:
+      en: "adds %{count} documents"
+      zh-CN: "添加 %{count} 个文档"
+    part_deletes_one:
+      en: "deletes %{count} document"
+      zh-CN: "删除 %{count} 个文档"
+    part_deletes_many:
+      en: "deletes %{count} documents"
+      zh-CN: "删除 %{count} 个文档"
+    whole_note:
+      en: " A cell edit replaces the whole document."
+      zh-CN: "编辑单元格会替换整个文档。"
+    irreversible_note:
+      en: " It cannot be undone, and bulk writes are not atomic."
+      zh-CN: "此操作无法撤销，且批量写入不是原子操作。"
+    submit_one:
+      en: "Submit %{count} change?"
+      zh-CN: "提交 %{count} 项更改？"
+    submit_many:
+      en: "Submit %{count} changes?"
+      zh-CN: "提交 %{count} 项更改？"
+    changes_submitted:
+      en: Changes submitted
+      zh-CN: 更改已提交
+    applied_one:
+      en: "%{count} change applied to \"%{target}\"."
+      zh-CN: "已向“%{target}”应用 %{count} 项更改。"
+    applied_many:
+      en: "%{count} changes applied to \"%{target}\"."
+      zh-CN: "已向“%{target}”应用 %{count} 项更改。"
+    check_refreshed:
+      en: Check the refreshed page
+      zh-CN: 请查看刷新后的页面
+    bulk_warning:
+      en: "Bulk reported an error; some changes may have been applied: %{reason}"
+      zh-CN: "批量操作报告了错误；部分更改可能已应用：%{reason}"
+    apply_filter:
+      en: Apply the filter
+      zh-CN: 应用筛选
+    reload_page:
+      en: Reload the page
+      zh-CN: 重新加载页面
+    add_row:
+      en: Add row
+      zh-CN: 添加行
+    write_new_document:
+      en: Write a new document
+      zh-CN: 写入新文档
+    delete_row:
+      en: Delete row
+      zh-CN: 删除行
+    delete_row_tooltip:
+      en: Stage the selected row for deletion
+      zh-CN: 暂存选中行以删除
+    submit_tooltip:
+      en: Review and apply the staged changes
+      zh-CN: 查看并应用暂存的更改
+    columns_tooltip:
+      en: Show or hide columns
+      zh-CN: 显示或隐藏列
+    staged:
+      en: "%{count} staged"
+      zh-CN: "已暂存 %{count} 项"
+    no_matching_docs:
+      en: No matching documents.
+      zh-CN: 没有匹配的文档。
+    new_document:
+      en: New document
+      zh-CN: 新文档
+    document:
+      en: Document
+      zh-CN: 文档
+    staged_for_deletion:
+      en: Staged for deletion
+      zh-CN: 待删除
+    copy_document:
+      en: Copy the document
+      zh-CN: 复制文档
+    draft_hint:
+      en: "Edit the JSON, then press Submit to add it to \"%{target}\"."
+      zh-CN: "编辑 JSON，然后点击提交将其添加到“%{target}”。"
+    summary_of:
+      en: " of %{total}"
+      zh-CN: "，共 %{total} 条"
+    summary_cluster_ms:
+      en: " (cluster %{ms} ms)"
+      zh-CN: "（集群 %{ms} 毫秒）"
+    previous_page:
+      en: Previous page
+      zh-CN: 上一页
+    next_page:
+      en: Next page
+      zh-CN: 下一页
+    paging_capped:
+      en: "Paging stops at index.max_result_window (%{limit})."
+      zh-CN: "分页将在 index.max_result_window（%{limit}）处停止。"
+    page_size:
+      en: "%{size} / page"
+      zh-CN: "%{size} / 页"
+    change_page_size:
+      en: Change the page size
+      zh-CN: 更改每页大小

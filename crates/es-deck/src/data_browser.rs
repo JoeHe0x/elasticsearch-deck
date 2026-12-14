@@ -26,6 +26,7 @@ use gpui_kit::{
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     Task, Window, div, px,
 };
+use rust_i18n::t;
 
 use crate::completion::{FieldCompletion, highlight_subsequence};
 use crate::hits_table::{self, HitsTable};
@@ -59,8 +60,11 @@ enum State {
 }
 
 /// What the side panel shows: the editable new document, or the selected hit.
+#[derive(Clone)]
 enum Panel {
-    New,
+    /// The new document's editor. Carried in the panel so a closing panel keeps the draft it was
+    /// showing after the live one is dropped.
+    New(Entity<EditorState>),
     Document(SharedString),
 }
 
@@ -114,6 +118,9 @@ pub struct DataBrowser {
     cell: Option<CellEdit>,
     /// The row whose whole document the side panel shows.
     detail: Option<usize>,
+    /// The panel that just closed, drawn while its exit transition runs. It holds the content
+    /// the live fields no longer have, so the document fades out instead of vanishing.
+    closing: Option<Panel>,
     /// The side panel's text. A read-only editor rather than a text element, so the document has
     /// line numbers, folding, selection and the same colors as the Console's response.
     doc_view: Entity<EditorState>,
@@ -149,8 +156,8 @@ fn paint_filter(colors: &TextDecorationCollection, text: &str, cx: &mut gpui_kit
 /// transport errors drop, and the cause hidden under reqwest's top-level "error sending request".
 fn transport_failure(base: &str, e: &es_client::Error) -> String {
     match e {
-        es_client::Error::Cancelled => "The request was cancelled.".to_string(),
-        e => format!("Could not reach {base}: {}", e.reason()),
+        es_client::Error::Cancelled => t!("app.browse.cancelled").to_string(),
+        e => t!("app.browse.unreachable", base = base, reason = e.reason()).to_string(),
     }
 }
 
@@ -186,7 +193,7 @@ impl DataBrowser {
                 .soft_wrap(false)
                 .submit_on_enter(true)
                 .undo_group_interval(UNDO_GROUP_INTERVAL)
-                .placeholder("Filter, e.g. Title : S* and Rating > 7.5");
+                .placeholder(t!("app.browse.filter_placeholder").to_string());
             state.lsp_mut().completion_provider =
                 Some(Rc::new(FieldCompletion(Rc::new(move || match &known {
                     Some((meta, target)) => meta.fields(target),
@@ -248,6 +255,7 @@ impl DataBrowser {
             total: None,
             table: None,
             detail: None,
+            closing: None,
             hits: None,
             hidden: HashSet::new(),
             readonly,
@@ -301,7 +309,7 @@ impl DataBrowser {
         self.state = State::Failed(message.clone().into());
         window.push_notification(
             Notification::error(message)
-                .title("Could not load documents")
+                .title(t!("app.browse.load_failed_title").to_string())
                 // One toast per browser: retrying replaces the failure it repeats instead of
                 // stacking another copy.
                 .id1::<LoadFailure>(self.target.clone()),
@@ -340,6 +348,7 @@ impl DataBrowser {
                         let rows = hits.rows.len();
                         let server_ms = hits.took_ms;
                         this.detail = None;
+                        this.closing = None;
                         this.hits = Some(hits);
                         this.rebuild(window, cx);
                         this.state = State::Ready {
@@ -416,6 +425,8 @@ impl DataBrowser {
                         if this.detail == Some(row) {
                             return;
                         }
+                        // A new selection replaces whatever was fading out.
+                        this.closing = None;
                         this.detail = Some(row);
                         let text = table
                             .read(cx)
@@ -511,7 +522,7 @@ impl DataBrowser {
     ) {
         window.push_notification(
             Notification::info(message)
-                .title("Data Browser")
+                .title(t!("app.browse.title").to_string())
                 .id1::<WriteNotice>(self.target.clone()),
             cx,
         );
@@ -519,8 +530,8 @@ impl DataBrowser {
 
     fn readonly_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.push_notification(
-            Notification::warning("Turn off Readonly to change documents.")
-                .title("Read-only mode")
+            Notification::warning(t!("app.browse.readonly_warning").to_string())
+                .title(t!("app.browse.readonly_title").to_string())
                 .id1::<WriteNotice>(self.target.clone()),
             cx,
         );
@@ -529,10 +540,30 @@ impl DataBrowser {
     fn write_error(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
         window.push_notification(
             Notification::error(message)
-                .title("Could not submit changes")
+                .title(t!("app.browse.submit_failed_title").to_string())
                 .id1::<WriteFailure>(self.target.clone()),
             cx,
         );
+    }
+
+    /// Closes the side panel. The content it was showing is kept until its exit transition ends;
+    /// the live fields are cleared here and would otherwise take the panel away at once.
+    fn close_panel(&mut self, cx: &mut Context<Self>) {
+        let closing = if let Some(draft) = self.draft.take() {
+            Some(Panel::New(draft))
+        } else {
+            self.detail.take().and_then(|ix| {
+                let table = self.table.as_ref()?.read(cx);
+                table
+                    .delegate()
+                    .doc(ix)
+                    .map(|d| Panel::Document(SharedString::from(d.to_string())))
+            })
+        };
+        if closing.is_some() {
+            self.closing = closing;
+        }
+        cx.notify();
     }
 
     /// Opens an editable JSON document in the side panel. It is staged in memory; Submit turns it
@@ -545,6 +576,7 @@ impl DataBrowser {
         if self.draft.is_some() {
             // The open draft is already the feedback; a toast here would cover the toolbar.
             self.detail = None;
+            self.closing = None;
             cx.notify();
             return;
         }
@@ -560,6 +592,7 @@ impl DataBrowser {
         draft.update(cx, |state, cx| state.set_value("{\n  \n}", window, cx));
         self.draft = Some(draft);
         self.detail = None;
+        self.closing = None;
         cx.notify();
     }
 
@@ -571,11 +604,7 @@ impl DataBrowser {
             return;
         }
         let Some(row) = self.selected_row(cx) else {
-            self.notice(
-                "Select a row first: click its number in the # column.",
-                window,
-                cx,
-            );
+            self.notice(t!("app.browse.select_row_first").to_string(), window, cx);
             return;
         };
         let Some(doc) = self.hits.as_ref().and_then(|hits| hits.docs.get(row)) else {
@@ -588,7 +617,7 @@ impl DataBrowser {
             hit.get("_index").and_then(|v| v.as_str()),
             hit.get("_id").and_then(|v| v.as_str()),
         ) else {
-            self.notice("This row has no _id, so it cannot be deleted.", window, cx);
+            self.notice(t!("app.browse.no_id_delete").to_string(), window, cx);
             return;
         };
         let key = (index.to_string(), id.to_string());
@@ -631,11 +660,7 @@ impl DataBrowser {
             hit.get("_index").and_then(|v| v.as_str()),
             hit.get("_id").and_then(|v| v.as_str()),
         ) else {
-            self.notice(
-                "This row has no _id, so its cells cannot be edited.",
-                window,
-                cx,
-            );
+            self.notice(t!("app.browse.no_id_edit").to_string(), window, cx);
             return;
         };
         let key = (index.to_string(), id.to_string());
@@ -681,17 +706,13 @@ impl DataBrowser {
         let locked = readonly || metadata;
         let target = self.target.clone();
         let hint = if metadata {
-            format!("\"{field}\" is hit metadata, so it can be copied but not edited.")
+            t!("app.browse.cell_hint_metadata", field = field).to_string()
         } else if readonly {
-            "Readonly is on. Turn it off to edit documents.".to_string()
+            t!("app.browse.cell_hint_readonly").to_string()
         } else if missing {
-            format!(
-                "\"{field}\" is missing from this document. Enter a JSON value to add it, then stage the change."
-            )
+            t!("app.browse.cell_hint_missing", field = field).to_string()
         } else {
-            format!(
-                "Edit the JSON value; a text cell also accepts plain text. Submit later asks before writing to \"{target}\"."
-            )
+            t!("app.browse.cell_hint_edit", target = target).to_string()
         };
         let muted = cx.theme().muted_foreground;
         let this = cx.entity().downgrade();
@@ -708,7 +729,7 @@ impl DataBrowser {
                 close_this.clone(),
             );
             dialog
-                .title(format!("Cell · {field}"))
+                .title(t!("app.browse.cell_title", field = field).to_string())
                 .w(px(640.))
                 .child(
                     div()
@@ -737,7 +758,7 @@ impl DataBrowser {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Copy)
-                                .label("Copy")
+                                .label(t!("app.action.copy").to_string())
                                 .on_click(move |_, _, cx| {
                                     let text = copy_editor.read(cx).value().to_string();
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy_text(
@@ -749,8 +770,8 @@ impl DataBrowser {
                             Button::new("cell-stage")
                                 .primary()
                                 .small()
-                                .label("Stage change")
-                                .tooltip("Add this cell edit to the staged changes")
+                                .label(t!("app.browse.stage_change").to_string())
+                                .tooltip(t!("app.browse.stage_change_tooltip").to_string())
                                 .disabled(locked)
                                 .on_click(move |_, window, cx| {
                                     let staged = stage_this
@@ -766,7 +787,7 @@ impl DataBrowser {
                         .child(
                             Button::new("cell-close")
                                 .small()
-                                .label("Close")
+                                .label(t!("app.action.close").to_string())
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         ),
                 )
@@ -801,7 +822,7 @@ impl DataBrowser {
         let key = cell.key.clone();
         let mut source = cell.source.clone();
         if metadata {
-            self.notice("Hit metadata can be copied but not edited.", window, cx);
+            self.notice(t!("app.browse.metadata_notice").to_string(), window, cx);
             return false;
         }
         if self.readonly {
@@ -814,8 +835,8 @@ impl DataBrowser {
             Err(_) if text_value => serde_json::Value::String(text),
             Err(e) => {
                 window.push_notification(
-                    Notification::error(format!("The cell is not valid JSON: {e}"))
-                        .title("Could not stage the cell")
+                    Notification::error(t!("app.browse.invalid_cell_json", error = e).to_string())
+                        .title(t!("app.browse.stage_failed_title").to_string())
                         .id1::<WriteFailure>(self.target.clone()),
                     cx,
                 );
@@ -840,9 +861,9 @@ impl DataBrowser {
         };
         let text = draft.read(cx).value().to_string();
         let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| format!("The new document is not valid JSON: {e}"))?;
+            .map_err(|e| t!("app.browse.draft_invalid_json", error = e).to_string())?;
         if !value.is_object() {
-            return Err("The new document must be a JSON object.".into());
+            return Err(t!("app.browse.draft_not_object").to_string());
         }
         Ok(Some(value))
     }
@@ -890,7 +911,7 @@ impl DataBrowser {
             Err(reason) => {
                 window.push_notification(
                     Notification::error(reason)
-                        .title("The new document is not ready")
+                        .title(t!("app.browse.new_doc_not_ready").to_string())
                         .id1::<WriteFailure>(self.target.clone()),
                     cx,
                 );
@@ -899,7 +920,7 @@ impl DataBrowser {
             }
         };
         if changes.is_empty() {
-            self.notice("There are no staged changes.", window, cx);
+            self.notice(t!("app.browse.nothing_staged").to_string(), window, cx);
             return;
         }
         let creates = usize::from(self.draft.is_some());
@@ -907,40 +928,58 @@ impl DataBrowser {
         let deletes = self.deleted.len();
         let count = changes.len();
         let target = self.target.clone();
-        let documents = |n: usize| if n == 1 { "document" } else { "documents" };
         let description = match (creates, edits, deletes) {
-            (1, 0, 0) => format!("This adds one document to \"{target}\"."),
-            (0, 1, 0) => format!("This replaces one document in \"{target}\"."),
-            (0, 0, 1) => format!("This deletes one document from \"{target}\"."),
+            (1, 0, 0) => t!("app.browse.add_one", target = target).to_string(),
+            (0, 1, 0) => t!("app.browse.replace_one", target = target).to_string(),
+            (0, 0, 1) => t!("app.browse.delete_one", target = target).to_string(),
             (c, e, d) => {
                 let mut parts = Vec::new();
                 if e > 0 {
-                    parts.push(format!("replaces {e} {}", documents(e)));
+                    parts.push(if e == 1 {
+                        t!("app.browse.part_replaces_one", count = e).to_string()
+                    } else {
+                        t!("app.browse.part_replaces_many", count = e).to_string()
+                    });
                 }
                 if c > 0 {
-                    parts.push(format!("adds {c} {}", documents(c)));
+                    parts.push(if c == 1 {
+                        t!("app.browse.part_adds_one", count = c).to_string()
+                    } else {
+                        t!("app.browse.part_adds_many", count = c).to_string()
+                    });
                 }
                 if d > 0 {
-                    parts.push(format!("deletes {d} {}", documents(d)));
+                    parts.push(if d == 1 {
+                        t!("app.browse.part_deletes_one", count = d).to_string()
+                    } else {
+                        t!("app.browse.part_deletes_many", count = d).to_string()
+                    });
                 }
-                format!("This {} in \"{target}\".", parts.join(", "))
+                t!(
+                    "app.browse.summary",
+                    parts = parts.join(&t!("app.common.list_separator")),
+                    target = target
+                )
+                .to_string()
             }
         };
         let whole = if edits > 0 {
-            " A cell edit replaces the whole document."
+            t!("app.browse.whole_note").to_string()
         } else {
-            ""
+            String::new()
         };
-        let description =
-            format!("{description}{whole} It cannot be undone, and bulk writes are not atomic.");
-        let change = if count == 1 { "change" } else { "changes" };
+        let description = format!("{description}{whole}{}", t!("app.browse.irreversible_note"));
         let this = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (this, changes) = (this.clone(), changes.clone());
             alert
-                .title(format!("Submit {count} {change}?"))
+                .title(if count == 1 {
+                    t!("app.browse.submit_one", count = count).to_string()
+                } else {
+                    t!("app.browse.submit_many", count = count).to_string()
+                })
                 .description(description.clone())
-                .ok_text("Submit")
+                .ok_text(t!("app.action.submit").to_string())
                 .ok_variant(if deletes > 0 {
                     ButtonVariant::Danger
                 } else {
@@ -978,23 +1017,23 @@ impl DataBrowser {
                     // instead of leaving the screen and the cluster to disagree.
                     Ok(r) if (200..300).contains(&r.status) => {
                         match browse::parse_bulk(&r.body) {
-                            Ok(n) => {
-                                let change = if n == 1 { "change" } else { "changes" };
-                                window.push_notification(
-                                    Notification::success(format!(
-                                        "{n} {change} applied to \"{}\".",
-                                        this.target
-                                    ))
-                                    .title("Changes submitted")
-                                    .id1::<WriteNotice>(this.target.clone()),
-                                    cx,
-                                )
-                            }
+                            Ok(n) => window.push_notification(
+                                Notification::success(if n == 1 {
+                                    t!("app.browse.applied_one", count = n, target = this.target)
+                                        .to_string()
+                                } else {
+                                    t!("app.browse.applied_many", count = n, target = this.target)
+                                        .to_string()
+                                })
+                                .title(t!("app.browse.changes_submitted").to_string())
+                                .id1::<WriteNotice>(this.target.clone()),
+                                cx,
+                            ),
                             Err(reason) => window.push_notification(
-                                Notification::warning(format!(
-                                    "Bulk reported an error; some changes may have been applied: {reason}"
-                                ))
-                                .title("Check the refreshed page")
+                                Notification::warning(
+                                    t!("app.browse.bulk_warning", reason = reason).to_string(),
+                                )
+                                .title(t!("app.browse.check_refreshed").to_string())
                                 .id1::<WriteFailure>(this.target.clone()),
                                 cx,
                             ),
@@ -1029,7 +1068,10 @@ fn column_sort(order: Order) -> ColumnSort {
 }
 
 impl Render for DataBrowser {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let present = self.detail.is_some() || self.draft.is_some();
+        let sample =
+            crate::motion::side_panel(("browse-detail", self.target.clone()), present, window, cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let staged = self.deleted.len() + self.edits.len() + usize::from(self.draft.is_some());
@@ -1050,7 +1092,7 @@ impl Render for DataBrowser {
                     .ghost()
                     .small()
                     .icon(IconName::Search)
-                    .tooltip("Apply the filter")
+                    .tooltip(t!("app.browse.apply_filter").to_string())
                     .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
             )
             .child(
@@ -1058,7 +1100,7 @@ impl Render for DataBrowser {
                     .ghost()
                     .small()
                     .icon(IconName::RefreshCw)
-                    .tooltip("Reload the page")
+                    .tooltip(t!("app.browse.reload_page").to_string())
                     .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
             )
             .child(div().w(px(1.)).h_4().bg(theme.border))
@@ -1067,8 +1109,8 @@ impl Render for DataBrowser {
                     .ghost()
                     .small()
                     .icon(IconName::Plus)
-                    .label("Add row")
-                    .tooltip("Write a new document")
+                    .label(t!("app.browse.add_row").to_string())
+                    .tooltip(t!("app.browse.write_new_document").to_string())
                     .disabled(!can_write)
                     .on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx))),
             )
@@ -1077,8 +1119,8 @@ impl Render for DataBrowser {
                     .ghost()
                     .small()
                     .icon(IconName::Trash)
-                    .label("Delete row")
-                    .tooltip("Stage the selected row for deletion")
+                    .label(t!("app.browse.delete_row").to_string())
+                    .tooltip(t!("app.browse.delete_row_tooltip").to_string())
                     .disabled(!can_write)
                     .on_click(cx.listener(|this, _, window, cx| this.delete_row(window, cx))),
             )
@@ -1087,16 +1129,15 @@ impl Render for DataBrowser {
                     .primary()
                     .small()
                     .icon(IconName::Upload)
-                    .label("Submit")
-                    .tooltip("Review and apply the staged changes")
+                    .label(t!("app.action.submit").to_string())
+                    .tooltip(t!("app.browse.submit_tooltip").to_string())
                     .disabled(!can_write || staged == 0 || self.write.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.confirm_submit(window, cx))),
             )
             .children((staged > 0).then(|| {
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(SharedString::from(format!("{staged} staged")))
+                div().text_xs().text_color(muted).child(SharedString::from(
+                    t!("app.browse.staged", count = staged).to_string(),
+                ))
             }))
             .child({
                 let columns = self
@@ -1110,7 +1151,7 @@ impl Render for DataBrowser {
                     .ghost()
                     .small()
                     .icon(IconName::Columns3)
-                    .tooltip("Show or hide columns")
+                    .tooltip(t!("app.browse.columns_tooltip").to_string())
                     .disabled(columns.is_empty())
                     .dropdown_menu(move |menu, _, _| {
                         let toggle: hits_table::OnColumn = {
@@ -1139,22 +1180,32 @@ impl Render for DataBrowser {
             (State::Loading, None) if self.draft.is_none() => div()
                 .p_2()
                 .text_color(muted)
-                .child("Loading…")
+                .child(t!("app.status.loading"))
                 .into_any_element(),
             (state, table) => {
-                let panel = if self.draft.is_some() {
-                    Some(Panel::New)
+                let live = if let Some(draft) = self.draft.clone() {
+                    Some(Panel::New(draft))
                 } else {
                     self.detail
                         .and_then(|ix| table.as_ref()?.read(cx).delegate().doc(ix))
                         .map(|d| Panel::Document(SharedString::from(d.to_string())))
+                };
+                // During the exit transition the live fields are already clear, so draw the
+                // snapshot taken when the panel closed.
+                let exiting = live.is_none();
+                let panel = if present {
+                    live
+                } else if sample.should_render() {
+                    self.closing.clone()
+                } else {
+                    None
                 };
                 let empty = matches!(state, State::Ready { rows: 0, .. });
                 let area = if empty {
                     div()
                         .p_2()
                         .text_color(muted)
-                        .child("No matching documents.")
+                        .child(t!("app.browse.no_matching_docs"))
                         .into_any_element()
                 } else {
                     match table {
@@ -1169,14 +1220,11 @@ impl Render for DataBrowser {
                     .child(div().flex_1().min_w_0().child(area))
                     .children(panel.map(|panel| {
                         let (title, editor, editable, copied, staged_delete) = match &panel {
-                            Panel::New => (
-                                SharedString::from("New document"),
-                                self.draft.clone().expect("the new panel has a draft"),
+                            Panel::New(editor) => (
+                                SharedString::from(t!("app.browse.new_document").to_string()),
+                                editor.clone(),
                                 true,
-                                self.draft
-                                    .as_ref()
-                                    .map(|d| d.read(cx).value().to_string())
-                                    .unwrap_or_default(),
+                                editor.read(cx).value().to_string(),
                                 false,
                             ),
                             Panel::Document(doc) => {
@@ -1193,7 +1241,7 @@ impl Render for DataBrowser {
                                         }
                                     });
                                 (
-                                    SharedString::from("Document"),
+                                    SharedString::from(t!("app.browse.document").to_string()),
                                     self.doc_view.clone(),
                                     false,
                                     doc.to_string(),
@@ -1208,6 +1256,9 @@ impl Render for DataBrowser {
                             .flex_col()
                             .border_l_1()
                             .border_color(border)
+                            // Opacity only: animating the width would re-lay out the table on
+                            // every frame.
+                            .opacity(sample.progress)
                             .child(
                                 div()
                                     .flex()
@@ -1219,14 +1270,14 @@ impl Render for DataBrowser {
                                         div()
                                             .text_xs()
                                             .text_color(theme.danger)
-                                            .child("Staged for deletion")
+                                            .child(t!("app.browse.staged_for_deletion"))
                                     }))
                                     .child(
                                         Button::new("detail-copy")
                                             .ghost()
                                             .small()
                                             .icon(IconName::Copy)
-                                            .tooltip("Copy the document")
+                                            .tooltip(t!("app.browse.copy_document").to_string())
                                             .on_click(move |_, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     copied.clone(),
@@ -1238,27 +1289,27 @@ impl Render for DataBrowser {
                                             .ghost()
                                             .small()
                                             .icon(IconName::Close)
-                                            .tooltip("Close")
+                                            .tooltip(t!("app.action.close").to_string())
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.detail = None;
-                                                this.draft = None;
-                                                cx.notify();
+                                                this.close_panel(cx);
                                             })),
                                     ),
                             )
                             .children(editable.then(|| {
                                 div().px_2().pb_1().text_xs().text_color(muted).child(
-                                    SharedString::from(format!(
-                                        "Edit the JSON, then press Submit to add it to \"{}\".",
-                                        self.target
-                                    )),
+                                    SharedString::from(
+                                        t!("app.browse.draft_hint", target = self.target)
+                                            .to_string(),
+                                    ),
                                 )
                             }))
                             .child(
                                 div().flex_1().min_h_0().child(
                                     Editor::new(&editor)
                                         .bordered(false)
-                                        .readonly(!editable || self.readonly)
+                                        // A draft that is fading out accepts no more typing: its
+                                        // text is no longer going to be submitted.
+                                        .readonly(!editable || self.readonly || exiting)
                                         .h_full(),
                                 ),
                             )
@@ -1282,13 +1333,15 @@ impl Render for DataBrowser {
             ) if *rows > 0 => {
                 let first = paging.from + 1;
                 let last = paging.from + *rows as u64;
-                let of = total.map(|t| format!(" of {t}")).unwrap_or_default();
+                let of = total
+                    .map(|t| t!("app.browse.summary_of", total = t).to_string())
+                    .unwrap_or_default();
                 let server = server_ms
-                    .map(|ms| format!(" (cluster {ms} ms)"))
+                    .map(|ms| t!("app.browse.summary_cluster_ms", ms = ms).to_string())
                     .unwrap_or_default();
                 format!("{first}–{last}{of} · {} ms{server}", took.as_millis())
             }
-            (State::Loading, _) => "Loading…".to_string(),
+            (State::Loading, _) => t!("app.status.loading").to_string(),
             _ => String::new(),
         };
         let footer = div()
@@ -1301,7 +1354,7 @@ impl Render for DataBrowser {
                     .ghost()
                     .small()
                     .icon(IconName::ChevronLeft)
-                    .tooltip("Previous page")
+                    .tooltip(t!("app.browse.previous_page").to_string())
                     .disabled(!has_prev)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let page = this.page.saturating_sub(1);
@@ -1313,7 +1366,7 @@ impl Render for DataBrowser {
                     .ghost()
                     .small()
                     .icon(IconName::ChevronRight)
-                    .tooltip("Next page")
+                    .tooltip(t!("app.browse.next_page").to_string())
                     .disabled(!has_next)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let page = this.page + 1;
@@ -1327,18 +1380,17 @@ impl Render for DataBrowser {
                     .child(SharedString::from(summary)),
             )
             .children(capped.then(|| {
-                div().text_color(muted).child(SharedString::from(format!(
-                    "Paging stops at index.max_result_window ({}).",
-                    self.window_limit
-                )))
+                div().text_color(muted).child(SharedString::from(
+                    t!("app.browse.paging_capped", limit = self.window_limit).to_string(),
+                ))
             }))
             .child(div().flex_1())
             .child(
                 Button::new("browse-size")
                     .ghost()
                     .small()
-                    .label(format!("{} / page", self.size))
-                    .tooltip("Change the page size")
+                    .label(t!("app.browse.page_size", size = self.size).to_string())
+                    .tooltip(t!("app.browse.change_page_size").to_string())
                     .on_click(cx.listener(|this, _, window, cx| this.resize(window, cx))),
             );
         div()

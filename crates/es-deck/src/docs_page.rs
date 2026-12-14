@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use es_client::Client;
+use rust_i18n::t;
 
 /// The only site pages are fetched from: a schema can name any address, and a mirror may be set in
 /// `schema-url.txt`, so an address that is not here is never requested.
@@ -86,7 +87,12 @@ pub fn prepare(raw: &str, link: &str) -> String {
     }
     if let Some(release) = older_release(link) {
         out.push_str(&format!(
-            "\n*This is the current documentation. This cluster runs {release}: [the {release} page]({link}) may differ.*\n"
+            "\n{}\n",
+            t!(
+                "app.docs.older_release_note",
+                release = release,
+                link = link
+            )
         ));
     }
     for line in lines {
@@ -94,7 +100,7 @@ pub fn prepare(raw: &str, link: &str) -> String {
         out.push('\n');
     }
     if cut {
-        out.push_str(&format!("\n[Continue reading online]({link})\n"));
+        out.push_str(&format!("\n[{}]({link})\n", t!("app.docs.continue_online")));
     }
     out
 }
@@ -172,17 +178,12 @@ pub async fn load(dir: PathBuf, client: Arc<Client>, path: String) -> Result<Str
     if let Some(page) = read_cached(&dir, &path) {
         return Ok(page);
     }
-    let resp = client.markdown(&path).await.map_err(|e| {
-        format!(
-            "The documentation site could not be reached: {}.",
-            e.reason()
-        )
-    })?;
+    let resp = client
+        .markdown(&path)
+        .await
+        .map_err(|e| t!("app.docs.unreachable", reason = e.reason()).to_string())?;
     if resp.status != 200 {
-        return Err(format!(
-            "The documentation site answered {} for this page.",
-            resp.status
-        ));
+        return Err(t!("app.docs.bad_status", status = resp.status).to_string());
     }
     // A page the site has no Markdown for comes back as 200 HTML, which the card would show as
     // markup.
@@ -193,7 +194,7 @@ pub async fn load(dir: PathBuf, client: Arc<Client>, path: String) -> Result<Str
         .unwrap_or_default()
         .to_ascii_lowercase();
     if head.starts_with("<!doctype") || head.starts_with("<html") {
-        return Err("The documentation site has no readable version of this page.".into());
+        return Err(t!("app.docs.no_readable").to_string());
     }
     write_cached(&dir, &path, &resp.body);
     Ok(resp.body)

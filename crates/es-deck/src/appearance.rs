@@ -43,15 +43,6 @@ impl Pref {
         }
     }
 
-    /// How the choice reads to the user.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::System => "Follow system",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
-        }
-    }
-
     /// A missing or unreadable file leaves the default; the file holds only this one choice, so a
     /// failed read must not stop the application.
     pub fn load(path: &Path) -> Self {

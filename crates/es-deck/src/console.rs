@@ -51,6 +51,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Task, TestSupportExt as _, Window, actions, div, rems,
 };
+use rust_i18n::t;
 
 use crate::appearance::{self, Pref};
 use crate::completion::{LspCompletion, LspHover, LspInlayHints};
@@ -60,6 +61,7 @@ use crate::flagged_lines::FlaggedLines;
 use crate::history_list::HistoryList;
 use crate::hits_table::{self, HitsTable};
 use crate::hover_card::{self, HoverCard};
+use crate::language::Language;
 use crate::library::{Changed, Library};
 use crate::lsp_client::LspClient;
 use crate::menu_bar::MenuBar;
@@ -131,54 +133,66 @@ const APP_NAME: &str = "elasticsearch-deck";
 /// Help, for the platforms where the window draws the only menu bar.
 fn file_menu(desktop: bool) -> Menu {
     let mut items = vec![
-        MenuItem::action("New console", NewConsole),
-        MenuItem::action("Close tab", CloseTab),
-        MenuItem::action("Reopen closed tab", ReopenTab),
+        MenuItem::action(t!("app.menu.new_console").to_string(), NewConsole),
+        MenuItem::action(t!("app.menu.close_tab").to_string(), CloseTab),
+        MenuItem::action(t!("app.menu.reopen_closed_tab").to_string(), ReopenTab),
     ];
     if desktop {
         items.push(MenuItem::separator());
-        items.push(MenuItem::action("Settings…", OpenSettings));
+        items.push(MenuItem::action(
+            t!("app.menu.settings").to_string(),
+            OpenSettings,
+        ));
     }
-    Menu::new("File").items(items)
+    Menu::new(t!("app.menu.file").to_string()).items(items)
 }
 
 /// What acts on the request in the editor, and the one switch that decides whether a request may
 /// change the cluster.
 fn request_menu(readonly: bool) -> Menu {
-    Menu::new("Request").items([
-        MenuItem::action("Send", Send),
-        MenuItem::action("Cancel", CancelRequest),
-        MenuItem::action("Format body", Format),
-        MenuItem::action("Suggest completions", ShowCompletions),
-        MenuItem::action("Show documentation", ShowHover),
-        MenuItem::action("Show full documentation", OpenDocs),
+    Menu::new(t!("app.menu.request").to_string()).items([
+        MenuItem::action(t!("app.menu.send").to_string(), Send),
+        MenuItem::action(t!("app.menu.cancel").to_string(), CancelRequest),
+        MenuItem::action(t!("app.menu.format_body").to_string(), Format),
+        MenuItem::action(
+            t!("app.menu.suggest_completions").to_string(),
+            ShowCompletions,
+        ),
+        MenuItem::action(t!("app.menu.show_documentation").to_string(), ShowHover),
+        MenuItem::action(t!("app.menu.show_full_documentation").to_string(), OpenDocs),
         MenuItem::separator(),
-        MenuItem::action("Readonly", ToggleReadonly).checked(readonly),
+        MenuItem::action(t!("app.menu.readonly").to_string(), ToggleReadonly).checked(readonly),
     ])
 }
 
 /// What changes what the window shows: panels, folded blocks and which tab is up.
 fn view_menu() -> Menu {
-    Menu::new("View").items([
-        MenuItem::action("Command palette…", ShowPalette),
+    Menu::new(t!("app.menu.view").to_string()).items([
+        MenuItem::action(t!("app.menu.command_palette").to_string(), ShowPalette),
         MenuItem::separator(),
-        MenuItem::action("Toggle tree", ToggleTree),
+        MenuItem::action(t!("app.menu.toggle_tree").to_string(), ToggleTree),
         MenuItem::separator(),
-        MenuItem::action("Fold all", FoldAll),
-        MenuItem::action("Unfold all", UnfoldAll),
+        MenuItem::action(t!("app.menu.fold_all").to_string(), FoldAll),
+        MenuItem::action(t!("app.menu.unfold_all").to_string(), UnfoldAll),
         MenuItem::separator(),
-        MenuItem::action("Next tab", NextTab),
-        MenuItem::action("Previous tab", PreviousTab),
+        MenuItem::action(t!("app.menu.next_tab").to_string(), NextTab),
+        MenuItem::action(t!("app.menu.previous_tab").to_string(), PreviousTab),
     ])
 }
 
 fn help_menu(desktop: bool) -> Menu {
-    let mut items = vec![MenuItem::action("Shortcuts", ShowShortcuts)];
+    let mut items = vec![MenuItem::action(
+        t!("app.menu.shortcuts").to_string(),
+        ShowShortcuts,
+    )];
     if desktop {
         items.push(MenuItem::separator());
-        items.push(MenuItem::action(format!("About {APP_NAME}"), ShowAbout));
+        items.push(MenuItem::action(
+            t!("app.menu.about", app = APP_NAME).to_string(),
+            ShowAbout,
+        ));
     }
-    Menu::new("Help").items(items)
+    Menu::new(t!("app.menu.help").to_string()).items(items)
 }
 
 /// The macOS application menu. AppKit shows the first menu under the application's name; without
@@ -186,13 +200,16 @@ fn help_menu(desktop: bool) -> Menu {
 #[cfg(target_os = "macos")]
 fn application_menu() -> Menu {
     Menu::new(APP_NAME).items([
-        MenuItem::action(format!("About {APP_NAME}"), ShowAbout),
+        MenuItem::action(t!("app.menu.about", app = APP_NAME).to_string(), ShowAbout),
         MenuItem::separator(),
-        MenuItem::action("Settings…", OpenSettings),
+        MenuItem::action(t!("app.menu.settings").to_string(), OpenSettings),
         MenuItem::separator(),
-        MenuItem::os_submenu("Services", gpui_kit::SystemMenuType::Services),
+        MenuItem::os_submenu(
+            t!("app.menu.services").to_string(),
+            gpui_kit::SystemMenuType::Services,
+        ),
         MenuItem::separator(),
-        MenuItem::action(format!("Quit {APP_NAME}"), Quit),
+        MenuItem::action(t!("app.menu.quit", app = APP_NAME).to_string(), Quit),
     ])
 }
 
@@ -452,11 +469,11 @@ enum TreeSync {
 impl TreeSync {
     /// The word the tree uses while it waits: `Loading…` before there is anything to show,
     /// `Refreshing…` once there is.
-    fn label(self) -> Option<&'static str> {
+    fn label(self) -> Option<SharedString> {
         match self {
             Self::Idle => None,
-            Self::Loading => Some("Loading…"),
-            Self::Refreshing => Some("Refreshing…"),
+            Self::Loading => Some(t!("app.console.tree.loading").to_string().into()),
+            Self::Refreshing => Some(t!("app.console.tree.refreshing").to_string().into()),
         }
     }
 }
@@ -608,6 +625,31 @@ pub(crate) fn editor_menu_icons() -> Vec<IconName> {
         .collect()
 }
 
+/// The label of an editor menu entry, translated; on Windows the key follows it in the shortcut
+/// column, as [`menu_look::labelled`] does for a static label.
+fn menu_entry_label(label: &'static str, keys: &str) -> SharedString {
+    let translated = match label {
+        "Send request" => t!("app.console.menu.send_request").to_string(),
+        "Format body" => t!("app.console.menu.format_body").to_string(),
+        "Suggest completions" => t!("app.console.menu.suggest_completions").to_string(),
+        "Show documentation" => t!("app.console.menu.show_documentation").to_string(),
+        "Show full documentation" => t!("app.console.menu.show_full_documentation").to_string(),
+        "Fold all" => t!("app.console.menu.fold_all").to_string(),
+        "Unfold all" => t!("app.console.menu.unfold_all").to_string(),
+        "Cut" => t!("app.console.menu.cut").to_string(),
+        "Copy" => t!("app.console.menu.copy").to_string(),
+        "Paste" => t!("app.console.menu.paste").to_string(),
+        "Select all" => t!("app.console.menu.select_all").to_string(),
+        // A label without a translation keeps the generic treatment.
+        _ => return menu_look::labelled(label, Some(keys)),
+    };
+    if cfg!(target_os = "windows") {
+        format!("{translated}\t{}", menu_look::key_label(keys)).into()
+    } else {
+        translated.into()
+    }
+}
+
 /// The builder for an editor's right-click menu: [`editor_menu_entries`], then
 /// [`text_menu_entries`].
 fn editor_menu(
@@ -627,7 +669,7 @@ fn editor_menu(
             ))
             .fold(menu, |menu, entry| match entry {
                 Some(e) => menu.menu_with_icon_disabled(
-                    menu_look::labelled(e.label, Some(e.keys)),
+                    menu_entry_label(e.label, e.keys),
                     menu_look::icon(e.icon, dark, e.enabled),
                     !e.enabled,
                     e.action,
@@ -640,7 +682,7 @@ fn editor_menu(
 /// A tab-menu item that runs `run` for the tab called `name`. The name, not an index, is what the
 /// menu keeps: tabs can move between the right click and the choice.
 fn tab_menu_item(
-    label: &'static str,
+    label: impl Into<SharedString>,
     console: &Entity<Console>,
     name: &str,
     disabled: bool,
@@ -663,7 +705,7 @@ fn announcement(run: &Run, notice: Option<&SharedString>) -> (SharedString, bool
     }
     match run {
         Run::Idle => (SharedString::default(), false),
-        Run::Sending => ("Sending request".into(), false),
+        Run::Sending => (t!("app.console.status.sending").to_string().into(), false),
         Run::Failed(why) => (why.clone(), true),
         Run::Done {
             status,
@@ -672,17 +714,19 @@ fn announcement(run: &Run, notice: Option<&SharedString>) -> (SharedString, bool
             cut,
             found,
         } => {
-            let mut text = format!(
-                "Response {status}, {} ms, {}",
-                took.as_millis(),
-                human_size(*bytes)
-            );
+            let mut text = t!(
+                "app.console.status.response",
+                status = status,
+                ms = took.as_millis(),
+                size = human_size(*bytes)
+            )
+            .to_string();
             if let Some(found) = found {
                 text.push_str(", ");
                 text.push_str(found);
             }
             if *cut {
-                text.push_str(", showing the first 2 MB");
+                text.push_str(&t!("app.console.status.first_2mb"));
             }
             (text.into(), false)
         }
@@ -694,24 +738,30 @@ fn announcement(run: &Run, notice: Option<&SharedString>) -> (SharedString, bool
 fn identity_text(id: &es_client::Identity) -> (String, String) {
     use es_client::AuthKind;
     let who = match (id.auth, id.user.is_empty()) {
-        (AuthKind::None, _) => "No auth".to_string(),
-        (AuthKind::Basic, false) => format!("{} (Basic)", id.user),
-        (AuthKind::Basic, true) => "Basic".to_string(),
-        (AuthKind::ApiKey, _) => "API key".to_string(),
-        (AuthKind::Bearer, _) => "Bearer token".to_string(),
+        (AuthKind::None, _) => t!("app.console.status.no_auth").to_string(),
+        (AuthKind::Basic, false) => {
+            t!("app.console.status.basic_user", user = id.user.as_str()).to_string()
+        }
+        (AuthKind::Basic, true) => t!("app.console.status.basic").to_string(),
+        (AuthKind::ApiKey, _) => t!("app.console.status.api_key").to_string(),
+        (AuthKind::Bearer, _) => t!("app.console.status.bearer").to_string(),
     };
     if id.host.is_empty() {
         return (String::new(), String::new());
     }
     let transport = match (id.https, id.insecure) {
-        (true, false) => "HTTPS",
-        (true, true) => "HTTPS, certificate not verified",
-        (false, _) => "HTTP, not encrypted",
+        (true, false) => "HTTPS".to_string(),
+        (true, true) => t!("app.console.status.https_unverified").to_string(),
+        (false, _) => t!("app.console.status.http_unencrypted").to_string(),
     };
-    (
-        format!("{} · {who}", id.host),
-        format!("Connected to {} over {transport} as {who}", id.host),
+    let spoken = t!(
+        "app.console.status.connected_over",
+        host = id.host.as_str(),
+        transport = transport.as_str(),
+        who = who.as_str()
     )
+    .to_string();
+    (format!("{} · {who}", id.host), spoken)
 }
 
 /// The live region that carries [`announcement`] to assistive technology. It is drawn nowhere:
@@ -936,6 +986,8 @@ pub struct Console {
     sort: Option<(String, ColumnSort)>,
     /// The row whose whole document the side panel shows.
     detail: Option<usize>,
+    /// The document the panel showed when it closed, drawn while its exit transition runs.
+    closing_detail: Option<SharedString>,
     /// The last response as a collapsible tree; `None` when it was not JSON.
     tree: Option<Entity<TreeState>>,
     /// The whole last response body, for Save; the viewers may show less.
@@ -971,6 +1023,10 @@ pub struct Console {
     theme: Pref,
     /// Where the choice is remembered, next to the other config files.
     appearance_file: PathBuf,
+    /// The interface language the user chose; menus and translated labels rebuild from it.
+    language: Language,
+    /// Where the choice is remembered, next to the other config files.
+    language_file: PathBuf,
     /// Diagnostics in the editor text as of the last check; `None` before the first one.
     problems: Option<usize>,
     /// The rows of the editor text the last check flagged, painted as bands with a gutter icon.
@@ -1058,6 +1114,12 @@ impl Console {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // `main` applies this before the window exists; doing it first here too keeps a console
+        // built directly, as the tests and any future second entry point do, on the remembered
+        // language before any component string is built.
+        let language_file = connections.with_file_name("language.json");
+        let language = Language::load(&language_file);
+        language.apply();
         let docs_dir = connections
             .parent()
             .map(PathBuf::from)
@@ -1188,7 +1250,10 @@ impl Console {
         // The filter is a fixed field at the top of the tree, not a search mode behind an icon:
         // filtering is frequent enough that hiding its box behind a toggle costs a click a time.
         let targets = cx.new(|cx| ListState::new(Targets::default(), window, cx));
-        let tree_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let tree_filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("app.console.tree.filter_placeholder").to_string())
+        });
         cx.subscribe_in(
             &tree_filter,
             window,
@@ -1375,6 +1440,7 @@ impl Console {
             hidden: HashSet::new(),
             sort: None,
             detail: None,
+            closing_detail: None,
             tree: None,
             full_body: None,
             targets,
@@ -1394,6 +1460,8 @@ impl Console {
             readonly: false,
             theme,
             appearance_file,
+            language,
+            language_file,
             problems: None,
             flagged,
             crumbs: Vec::new(),
@@ -1545,15 +1613,20 @@ impl Console {
             return;
         }
         let Some(http) = self.http.clone() else {
-            self.fail(window, "Not connected", "Choose a connection first.", cx);
+            self.fail(
+                window,
+                t!("app.console.errors.not_connected").to_string(),
+                t!("app.console.errors.choose_connection").to_string(),
+                cx,
+            );
             return;
         };
         let editor = self.editor.read(cx);
         let Some(req) = Request::at(&editor.value(), editor.cursor()) else {
             self.fail(
                 window,
-                "No request at the cursor",
-                "A request line starts with GET, POST, PUT, DELETE or HEAD, then its path.",
+                t!("app.console.errors.no_request_title").to_string(),
+                t!("app.console.errors.no_request_detail").to_string(),
                 cx,
             );
             return;
@@ -1561,8 +1634,8 @@ impl Console {
         if self.readonly && es_dsl_core::is_write(&req.method, &req.path) {
             self.fail(
                 window,
-                "Readonly is on",
-                "This request would change the cluster.",
+                t!("app.console.errors.readonly_title").to_string(),
+                t!("app.console.errors.readonly_detail").to_string(),
                 cx,
             );
             return;
@@ -1581,27 +1654,30 @@ impl Console {
         generation: u64,
         tab: &str,
         req: &Request,
-    ) -> Option<(&'static str, &'static str)> {
+    ) -> Option<(String, String)> {
         if self.generation != generation {
             return Some((
-                "Connection changed",
-                "The request was not sent. Choose the connection again.",
+                t!("app.console.errors.connection_changed_title").to_string(),
+                t!("app.console.errors.connection_changed_detail").to_string(),
             ));
         }
         if self.page != Page::Console {
             return Some((
-                "Console hidden",
-                "The request was not sent. Open the Console page and send it again.",
+                t!("app.console.errors.console_hidden_title").to_string(),
+                t!("app.console.errors.console_hidden_detail").to_string(),
             ));
         }
         if self.active != tab {
             return Some((
-                "Console changed",
-                "The request was not sent. Send it again from this console.",
+                t!("app.console.errors.console_changed_title").to_string(),
+                t!("app.console.errors.console_changed_detail").to_string(),
             ));
         }
         if self.readonly && es_dsl_core::is_write(&req.method, &req.path) {
-            return Some(("Readonly is on", "This request would change the cluster."));
+            return Some((
+                t!("app.console.errors.readonly_title").to_string(),
+                t!("app.console.errors.readonly_detail").to_string(),
+            ));
         }
         None
     }
@@ -1636,7 +1712,12 @@ impl Console {
                             return;
                         }
                         let Some(http) = this.http.clone() else {
-                            this.fail(window, "Not connected", "Choose a connection first.", cx);
+                            this.fail(
+                                window,
+                                t!("app.console.errors.not_connected").to_string(),
+                                t!("app.console.errors.choose_connection").to_string(),
+                                cx,
+                            );
                             return;
                         };
                         this.dispatch(http, req, window, cx);
@@ -1709,11 +1790,19 @@ impl Console {
                         // without this call the body kept the kit's own colors, with keys unpainted.
                         this.response_paint.refresh(&shown, cx);
                         let found = parsed.as_ref().map(|h| match &h.total {
-                            Some(t) => format!("{} of {t} hits", h.rows.len()),
-                            None => format!("{} hits", h.rows.len()),
+                            Some(t) => t!(
+                                "app.console.status.found_of",
+                                count = h.rows.len(),
+                                total = t
+                            )
+                            .to_string(),
+                            None => {
+                                t!("app.console.status.found", count = h.rows.len()).to_string()
+                            }
                         });
                         this.parsed = parsed;
                         this.detail = None;
+                        this.closing_detail = None;
                         this.rebuild_hits(window, cx);
                         this.view = if this.hits.is_some() {
                             View::Table
@@ -1732,13 +1821,20 @@ impl Console {
                         // The bar keeps a short status; the reason, including the cluster when the
                         // request never reached it, is reported as a toast like the Data Browser's.
                         let message = match e {
-                            es_client::Error::Cancelled => "The request was cancelled.".to_string(),
-                            e => format!("Could not reach {base}: {}", e.reason()),
+                            es_client::Error::Cancelled => {
+                                t!("app.console.status.cancelled").to_string()
+                            }
+                            e => t!(
+                                "app.console.status.unreachable",
+                                base = base.as_str(),
+                                reason = e.reason()
+                            )
+                            .to_string(),
                         };
                         this.run = Run::Failed(message.clone().into());
                         window.push_notification(
                             Notification::error(message)
-                                .title("Request failed")
+                                .title(t!("app.console.status.request_failed").to_string())
                                 .id::<SendFailure>(),
                             cx,
                         );
@@ -1839,6 +1935,7 @@ impl Console {
                     return;
                 }
                 this.detail = Some(row);
+                this.closing_detail = None;
                 let text = table
                     .read(cx)
                     .delegate()
@@ -1905,7 +2002,22 @@ impl Console {
         self.sort = (sort != ColumnSort::Default).then(|| (column.to_string(), sort));
         // The rows move, so the open document would belong to a different row.
         self.detail = None;
+        self.closing_detail = None;
         self.rebuild_hits(window, cx);
+    }
+
+    /// Closes the result side panel, keeping the document it showed so the exit transition can
+    /// still draw it after the live selection is gone.
+    fn close_detail(&mut self, cx: &mut Context<Self>) {
+        self.closing_detail = self.detail.and_then(|ix| {
+            let table = self.hits.as_ref()?.read(cx);
+            table
+                .delegate()
+                .doc(ix)
+                .map(|d| SharedString::from(d.to_string()))
+        });
+        self.detail = None;
+        cx.notify();
     }
 
     /// Re-indents the JSON body of the request under the cursor; one undo step reverts it.
@@ -1933,7 +2045,7 @@ impl Console {
             }
             None => {
                 // The status region says it; the next send replaces it.
-                self.notice = Some("No documentation for this request.".into());
+                self.notice = Some(t!("app.console.errors.no_docs").to_string().into());
                 cx.notify();
             }
         }
@@ -1977,7 +2089,12 @@ impl Console {
                 .await;
             if let Err(e) = written {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.fail(window, "Could not save the response", e.to_string(), cx);
+                    this.fail(
+                        window,
+                        t!("app.console.errors.could_not_save_response").to_string(),
+                        e.to_string(),
+                        cx,
+                    );
                 });
             }
         })
@@ -2017,10 +2134,11 @@ impl Console {
     fn fail(
         &mut self,
         window: &mut Window,
-        title: &'static str,
+        title: impl Into<SharedString>,
         message: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
+        let title = title.into();
         let message = message.into();
         // Platforms announce a change of text, so the same failure twice in a row is heard once.
         self.notice = Some(format!("{title}. {message}").into());
@@ -2028,7 +2146,7 @@ impl Console {
         // rather than piling up copies of the same message.
         window.push_notification(
             Notification::error(message)
-                .title(title)
+                .title(title.clone())
                 .id1::<FailureNote>(title),
             cx,
         );
@@ -2117,6 +2235,9 @@ impl Console {
     fn swap_pane(&mut self, leaving: String, entering: &str, cx: &mut Context<Self>) -> String {
         self.sending = None;
         self.notice = None;
+        // The panel belongs to the tab that was showing it; the entering tab's own detail drives
+        // the next frame.
+        self.closing_detail = None;
         let run = match std::mem::replace(&mut self.run, Run::Idle) {
             Run::Sending => Run::Idle,
             run => run,
@@ -2453,6 +2574,28 @@ impl Console {
         self.theme
     }
 
+    /// The interface language currently applied; the Settings page shows it.
+    pub(crate) fn language(&self) -> Language {
+        self.language
+    }
+
+    /// Applies and remembers the interface language. The locale is global state GPUI does not
+    /// track, so the menus are rebuilt and every window redrawn here; the dialog the change came
+    /// from keeps the labels it was built with until it is reopened.
+    pub(crate) fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        if self.language == language {
+            return;
+        }
+        self.language = language;
+        language.apply();
+        let path = self.language_file.clone();
+        cx.background_spawn(async move { language.save(&path) })
+            .detach();
+        self.refresh_menus(cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
     /// Applies and remembers the appearance. The Settings field has no window to hand, which only
     /// matters for following the system on platforms that report the appearance per window.
     pub(crate) fn set_theme(
@@ -2582,21 +2725,21 @@ impl Console {
                     let (delete, delete_name) = (delete.clone(), delete_name.clone());
                     let menu = menu
                         .item(tab_menu_item(
-                            "Close",
+                            t!("app.console.tabs.close").to_string(),
                             &close_menu,
                             &close_name,
                             !closable,
                             Console::close_named_tab,
                         ))
                         .item(tab_menu_item(
-                            "Close others",
+                            t!("app.console.tabs.close_others").to_string(),
                             &close_menu,
                             &close_name,
                             !closable,
                             Console::close_other_tabs,
                         ))
                         .item(tab_menu_item(
-                            "Close tabs to the right",
+                            t!("app.console.tabs.close_right").to_string(),
                             &close_menu,
                             &close_name,
                             !has_right,
@@ -2607,19 +2750,25 @@ impl Console {
                     }
                     menu.separator()
                         .item(
-                            PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
-                                let name = rename_name.clone();
-                                rename.update(cx, |this, cx| this.rename_console(name, window, cx))
-                            }),
+                            PopupMenuItem::new(t!("app.console.tabs.rename").to_string()).on_click(
+                                move |_, window, cx| {
+                                    let name = rename_name.clone();
+                                    rename.update(cx, |this, cx| {
+                                        this.rename_console(name, window, cx)
+                                    })
+                                },
+                            ),
                         )
-                        .item(PopupMenuItem::new("Delete").danger().on_click(
-                            move |_, window, cx| {
-                                let name = delete_name.clone();
-                                delete.update(cx, |this, cx| {
-                                    this.confirm_delete_console(name, window, cx)
-                                })
-                            },
-                        ))
+                        .item(
+                            PopupMenuItem::new(t!("app.console.tabs.delete").to_string())
+                                .danger()
+                                .on_click(move |_, window, cx| {
+                                    let name = delete_name.clone();
+                                    delete.update(cx, |this, cx| {
+                                        this.confirm_delete_console(name, window, cx)
+                                    })
+                                }),
+                        )
                 })
                 .occlude(true)
                 .into_any_element()
@@ -2631,8 +2780,14 @@ impl Console {
             .small()
             .icon(IconName::Plus)
             .disabled(self.summary.is_none())
-            .tooltip(format!("New console ({NEW_CONSOLE_SHORTCUT})"))
-            .accessibility_label("New console")
+            .tooltip(
+                t!(
+                    "app.console.tabs.new_console_shortcut",
+                    shortcut = NEW_CONSOLE_SHORTCUT
+                )
+                .to_string(),
+            )
+            .accessibility_label(t!("app.console.tabs.new_console").to_string())
             .on_click(cx.listener(|this, _, _, cx| this.new_console(cx)));
         div()
             .flex()
@@ -2812,8 +2967,8 @@ impl Console {
         {
             self.fail(
                 window,
-                "Not saved",
-                "Nothing to save, or it touches the security APIs.",
+                t!("app.console.errors.not_saved").to_string(),
+                t!("app.console.errors.nothing_to_save").to_string(),
                 cx,
             );
         }
@@ -2837,8 +2992,8 @@ impl Console {
         if op.is_write() && self.readonly {
             self.fail(
                 window,
-                "Read-only mode",
-                "Turn off Readonly to change the cluster.",
+                t!("app.console.errors.readonly_mode").to_string(),
+                t!("app.console.errors.readonly_mode_detail").to_string(),
                 cx,
             );
             return;
@@ -2921,7 +3076,10 @@ impl Console {
     /// Asks for an alias name, then adds it to `index`. The dialog closes when the name is taken;
     /// the outcome arrives as a toast, so the tree stays usable while the request is in flight.
     fn add_alias_dialog(&mut self, index: String, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("alias"));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("app.console.dialogs.alias_placeholder").to_string())
+        });
         // The dialog belongs to the connection it was opened on; a switch while it is open must
         // not add the alias to whatever cluster answers now.
         let generation = self.generation;
@@ -2951,49 +3109,60 @@ impl Console {
         let focus = input.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             let (input, console, index) = (input.clone(), console.clone(), index.clone());
-            dialog.title(format!("Add alias to \"{index}\"")).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(Input::new(&input).aria_label("Alias"))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("add-alias-cancel")
-                                    .small()
-                                    .label("Cancel")
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(
-                                Button::new("add-alias-ok")
-                                    .primary()
-                                    .small()
-                                    .label("Add alias")
-                                    .on_click({
-                                        let (input, console, index) =
-                                            (input.clone(), console.clone(), index.clone());
-                                        move |_, window, cx| {
-                                            let alias = input.read(cx).value().trim().to_string();
-                                            if alias.is_empty() {
-                                                return;
-                                            }
-                                            if console.read(cx).generation != generation {
+            dialog
+                .title(t!("app.console.aliases.add_title", index = index.as_str()).to_string())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            Input::new(&input)
+                                .aria_label(t!("app.console.dialogs.alias").to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("add-alias-cancel")
+                                        .small()
+                                        .label(t!("app.console.dialogs.cancel").to_string())
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("add-alias-ok")
+                                        .primary()
+                                        .small()
+                                        .label(t!("app.console.aliases.add_button").to_string())
+                                        .on_click({
+                                            let (input, console, index) =
+                                                (input.clone(), console.clone(), index.clone());
+                                            move |_, window, cx| {
+                                                let alias =
+                                                    input.read(cx).value().trim().to_string();
+                                                if alias.is_empty() {
+                                                    return;
+                                                }
+                                                if console.read(cx).generation != generation {
+                                                    window.close_dialog(cx);
+                                                    return;
+                                                }
+                                                console.update(cx, |this, cx| {
+                                                    this.add_alias(
+                                                        index.clone(),
+                                                        alias,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
                                                 window.close_dialog(cx);
-                                                return;
                                             }
-                                            console.update(cx, |this, cx| {
-                                                this.add_alias(index.clone(), alias, window, cx);
-                                            });
-                                            window.close_dialog(cx);
-                                        }
-                                    }),
-                            ),
-                    ),
-            )
+                                        }),
+                                ),
+                        ),
+                )
         });
         window.defer(cx, move |window, cx| {
             focus.update(cx, |state, cx| state.focus(window, cx))
@@ -3006,10 +3175,11 @@ impl Console {
         &mut self,
         call: impl std::future::Future<Output = es_client::Result<es_client::Response>> + 'static,
         success: String,
-        failure_title: &'static str,
+        failure_title: impl Into<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let failure_title = failure_title.into();
         let generation = self.generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = call.await;
@@ -3030,7 +3200,7 @@ impl Console {
                             .unwrap_or_else(|| response.body.chars().take(300).collect());
                         this.fail(
                             window,
-                            failure_title,
+                            failure_title.clone(),
                             format!("{}: {reason}", response.status),
                             cx,
                         );
@@ -3057,8 +3227,13 @@ impl Console {
         let call = async move { es_client::manage::add_alias(&http, &target, &name).await };
         self.apply_write(
             call,
-            format!("Alias \"{alias}\" added to \"{index}\"."),
-            "Could not add alias",
+            t!(
+                "app.console.aliases.added",
+                alias = alias.as_str(),
+                index = index.as_str()
+            )
+            .to_string(),
+            t!("app.console.aliases.could_not_add").to_string(),
             window,
             cx,
         );
@@ -3077,9 +3252,16 @@ impl Console {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (this, index, alias) = (this.clone(), index.clone(), alias.clone());
             alert
-                .title(format!("Remove alias \"{alias}\" from \"{index}\"?"))
-                .description("Searches through the alias will no longer reach this index.")
-                .ok_text("Remove alias")
+                .title(
+                    t!(
+                        "app.console.aliases.remove_from_index_title",
+                        alias = alias.as_str(),
+                        index = index.as_str()
+                    )
+                    .to_string(),
+                )
+                .description(t!("app.console.aliases.remove_from_index_detail").to_string())
+                .ok_text(t!("app.console.aliases.remove_button").to_string())
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
@@ -3107,8 +3289,13 @@ impl Console {
         let call = async move { es_client::manage::remove_alias(&http, &target, &name).await };
         self.apply_write(
             call,
-            format!("Alias \"{alias}\" removed from \"{index}\"."),
-            "Could not remove alias",
+            t!(
+                "app.console.aliases.removed_from_index",
+                alias = alias.as_str(),
+                index = index.as_str()
+            )
+            .to_string(),
+            t!("app.console.aliases.could_not_remove").to_string(),
             window,
             cx,
         );
@@ -3126,9 +3313,15 @@ impl Console {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (this, alias) = (this.clone(), alias.clone());
             alert
-                .title(format!("Remove alias \"{alias}\"?"))
-                .description("Searches through the alias will no longer reach any index.")
-                .ok_text("Remove alias")
+                .title(
+                    t!(
+                        "app.console.aliases.remove_everywhere_title",
+                        alias = alias.as_str()
+                    )
+                    .to_string(),
+                )
+                .description(t!("app.console.aliases.remove_everywhere_detail").to_string())
+                .ok_text(t!("app.console.aliases.remove_button").to_string())
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
@@ -3155,8 +3348,8 @@ impl Console {
         let call = async move { es_client::manage::remove_alias_everywhere(&http, &name).await };
         self.apply_write(
             call,
-            format!("Alias \"{alias}\" removed."),
-            "Could not remove alias",
+            t!("app.console.aliases.removed", alias = alias.as_str()).to_string(),
+            t!("app.console.aliases.could_not_remove").to_string(),
             window,
             cx,
         );
@@ -3170,8 +3363,8 @@ impl Console {
         let call = async move { es_client::manage::open_index(&http, &target).await };
         self.apply_write(
             call,
-            format!("Index \"{index}\" is open."),
-            "Could not open index",
+            t!("app.console.indices.opened", index = index.as_str()).to_string(),
+            t!("app.console.indices.could_not_open").to_string(),
             window,
             cx,
         );
@@ -3185,11 +3378,9 @@ impl Console {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (this, index) = (this.clone(), index.clone());
             alert
-                .title(format!("Close index \"{index}\"?"))
-                .description(
-                    "A closed index cannot be searched or written until it is reopened. Its data stays on disk.",
-                )
-                .ok_text("Close index")
+                .title(t!("app.console.indices.close_title", index = index.as_str()).to_string())
+                .description(t!("app.console.indices.close_detail").to_string())
+                .ok_text(t!("app.console.indices.close_button").to_string())
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
@@ -3211,8 +3402,8 @@ impl Console {
         let call = async move { es_client::manage::close_index(&http, &target).await };
         self.apply_write(
             call,
-            format!("Index \"{index}\" is closed."),
-            "Could not close index",
+            t!("app.console.indices.closed", index = index.as_str()).to_string(),
+            t!("app.console.indices.could_not_close").to_string(),
             window,
             cx,
         );
@@ -3234,11 +3425,9 @@ impl Console {
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
             let (this, name) = (this.clone(), name.clone());
             alert
-                .title(format!("Delete console \"{name}\"?"))
-                .description(
-                    "The requests written in it are removed. Sent requests stay in the history.",
-                )
-                .ok_text("Delete console")
+                .title(t!("app.console.consoles.delete_title", name = name.as_str()).to_string())
+                .description(t!("app.console.consoles.delete_detail").to_string())
+                .ok_text(t!("app.console.consoles.delete_button").to_string())
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
                     this.update(cx, |this, cx| this.delete_console(name.clone(), cx));
@@ -3290,56 +3479,64 @@ impl Console {
         window.open_dialog(cx, move |dialog, _, _| {
             let (input, console) = (input.clone(), console.clone());
             let old = old.clone();
-            dialog.title("Rename").child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(Input::new(&input).aria_label("Name"))
-                    .child(
-                        div().flex().justify_end().child(
-                            Button::new("rename-ok")
-                                .primary()
-                                .small()
-                                .label("Rename")
-                                .on_click({
-                                    let input = input.clone();
-                                    move |_, window, cx| {
-                                        let new = input.read(cx).value().trim().to_string();
-                                        let new: String = new.chars().take(60).collect();
-                                        let (console, old) = (console.clone(), old.clone());
-                                        console.update(cx, |this, cx| {
-                                            let conn = this.connection_name();
-                                            let done = this.library.update(cx, |library, cx| {
-                                                library.rename_saved(
-                                                    &conn,
-                                                    Kind::Console,
-                                                    &old,
-                                                    &new,
-                                                    cx,
-                                                )
-                                            });
-                                            // Tabs and the autosave follow the console by name.
-                                            if done {
-                                                if let Some(pane) = this.panes.remove(&old) {
-                                                    this.panes.insert(new.clone(), pane);
-                                                }
-                                                for t in
-                                                    this.tabs.iter_mut().chain([&mut this.active])
-                                                {
-                                                    if *t == old {
-                                                        *t = new.clone();
+            dialog
+                .title(t!("app.console.dialogs.rename").to_string())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            Input::new(&input)
+                                .aria_label(t!("app.console.dialogs.name").to_string()),
+                        )
+                        .child(
+                            div().flex().justify_end().child(
+                                Button::new("rename-ok")
+                                    .primary()
+                                    .small()
+                                    .label(t!("app.console.dialogs.rename").to_string())
+                                    .on_click({
+                                        let input = input.clone();
+                                        move |_, window, cx| {
+                                            let new = input.read(cx).value().trim().to_string();
+                                            let new: String = new.chars().take(60).collect();
+                                            let (console, old) = (console.clone(), old.clone());
+                                            console.update(cx, |this, cx| {
+                                                let conn = this.connection_name();
+                                                let done =
+                                                    this.library.update(cx, |library, cx| {
+                                                        library.rename_saved(
+                                                            &conn,
+                                                            Kind::Console,
+                                                            &old,
+                                                            &new,
+                                                            cx,
+                                                        )
+                                                    });
+                                                // Tabs and the autosave follow the console by name.
+                                                if done {
+                                                    if let Some(pane) = this.panes.remove(&old) {
+                                                        this.panes.insert(new.clone(), pane);
+                                                    }
+                                                    for t in this
+                                                        .tabs
+                                                        .iter_mut()
+                                                        .chain([&mut this.active])
+                                                    {
+                                                        if *t == old {
+                                                            *t = new.clone();
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            cx.notify();
-                                        });
-                                        window.close_dialog(cx);
-                                    }
-                                }),
+                                                cx.notify();
+                                            });
+                                            window.close_dialog(cx);
+                                        }
+                                    }),
+                            ),
                         ),
-                    ),
-            )
+                )
         });
     }
 
@@ -3357,7 +3554,7 @@ impl Console {
         let id = window.open_dialog(cx, move |dialog, window, _| {
             // The list (12rem) plus the form need more than the default 448px, or the two squeeze together.
             dialog
-                .title("Connections")
+                .title(t!("app.console.dialogs.connections").to_string())
                 .w(rems(45.).to_pixels(window.rem_size()))
                 .child(panel.clone())
         });
@@ -3385,6 +3582,7 @@ impl Console {
         self.browsers.clear();
         (self.hits, self.tree, self.full_body) = (None, None, None);
         (self.parsed, self.sort, self.detail) = (None, None, None);
+        self.closing_detail = None;
         self.hidden.clear();
         self.view = View::Json;
         self.tree_sync = TreeSync::Idle;
@@ -3403,20 +3601,22 @@ impl Console {
         let dialog = window.open_dialog(cx, move |dialog, window, _| {
             let console = console.clone();
             dialog
-                .title("History")
+                .title(t!("app.console.dialogs.history").to_string())
                 .w(rems(40.).to_pixels(window.rem_size()))
                 .child(
-                    div()
-                        .h_80()
-                        .child(List::new(&list).search_placeholder("Search requests")),
+                    div().h_80().child(
+                        List::new(&list).search_placeholder(
+                            t!("app.console.dialogs.search_requests").to_string(),
+                        ),
+                    ),
                 )
                 .footer(
                     DialogFooter::new().child(
                         Button::new("clear-history")
                             .small()
                             .icon(IconName::Trash)
-                            .label("Clear history")
-                            .tooltip("Delete every request recorded for this connection")
+                            .label(t!("app.console.dialogs.clear_history").to_string())
+                            .tooltip(t!("app.console.dialogs.clear_history_tooltip").to_string())
                             .on_click(move |_, _, cx| {
                                 console.update(cx, |this, cx| this.clear_history(cx))
                             }),
@@ -3470,10 +3670,15 @@ impl Console {
                         .fold(Command::new(&state), |command, group| command.group(group))
                         .large()
                         .bordered(false)
-                        .placeholder("Type a command, tab, index or connection")
+                        .placeholder(t!("app.console.dialogs.palette_placeholder").to_string())
                         .max_h(rems(24.))
                         .highlight_matches(true)
-                        .empty(|_, _, _| div().p_4().text_sm().child("Nothing matches"))
+                        .empty(|_, _, _| {
+                            div()
+                                .p_4()
+                                .text_sm()
+                                .child(t!("app.console.dialogs.nothing_matches").to_string())
+                        })
                         .on_confirm(move |ix, window, cx| {
                             let Some(pick) = palette::pick_at(&picks, ix).cloned() else {
                                 return;
@@ -3566,7 +3771,7 @@ impl Console {
         window.open_dialog(cx, move |dialog, _, _| {
             // The keys come from the strings the bindings were made with, so this list cannot
             // drift from what actually works.
-            let line = |keys: &'static str, what: &'static str| {
+            let line = |keys: &'static str, what: String| {
                 div()
                     .flex()
                     .items_center()
@@ -3574,35 +3779,64 @@ impl Console {
                     .child(div().w_48().flex().gap_1().children(key_caps(keys)))
                     .child(what)
             };
-            dialog.title("Shortcuts").child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(line(SEND_KEY, "Send the request at the cursor"))
-                    .child(line(FORMAT_KEY, "Re-indent the request body"))
-                    .child(line(NEW_CONSOLE_KEY, "Open a new console in a tab"))
-                    .child(line(REOPEN_TAB_KEY, "Reopen the tab closed last"))
-                    .child(line(PALETTE_KEY, "Open the command palette"))
-                    .child(line(CONSOLE_PAGE_KEY, "Show the Console page"))
-                    .child(line(MONITORING_PAGE_KEY, "Show the Dashboard page"))
-                    .child(line(HISTORY_PAGE_KEY, "Open history"))
-                    .child(line(SETTINGS_PAGE_KEY, "Open settings"))
-                    .child(line(
-                        HOVER_KEY,
-                        "Show documentation for the word at the cursor",
-                    ))
-                    .child(line(
-                        DOCS_KEY,
-                        "Open the full documentation page for the key at the cursor",
-                    ))
-                    .child(line(FOLD_KEY, "Fold every block in the editor"))
-                    .child(line(UNFOLD_KEY, "Unfold every block in the editor"))
-                    .child(line(
-                        FILTER_KEY,
-                        "Filter the tree, while the tree has focus",
-                    )),
-            )
+            dialog
+                .title(t!("app.console.dialogs.shortcuts").to_string())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(line(SEND_KEY, t!("app.console.shortcuts.send").to_string()))
+                        .child(line(
+                            FORMAT_KEY,
+                            t!("app.console.shortcuts.format").to_string(),
+                        ))
+                        .child(line(
+                            NEW_CONSOLE_KEY,
+                            t!("app.console.shortcuts.new_console").to_string(),
+                        ))
+                        .child(line(
+                            REOPEN_TAB_KEY,
+                            t!("app.console.shortcuts.reopen_tab").to_string(),
+                        ))
+                        .child(line(
+                            PALETTE_KEY,
+                            t!("app.console.shortcuts.palette").to_string(),
+                        ))
+                        .child(line(
+                            CONSOLE_PAGE_KEY,
+                            t!("app.console.shortcuts.console_page").to_string(),
+                        ))
+                        .child(line(
+                            MONITORING_PAGE_KEY,
+                            t!("app.console.shortcuts.dashboard_page").to_string(),
+                        ))
+                        .child(line(
+                            HISTORY_PAGE_KEY,
+                            t!("app.console.shortcuts.history").to_string(),
+                        ))
+                        .child(line(
+                            SETTINGS_PAGE_KEY,
+                            t!("app.console.shortcuts.settings").to_string(),
+                        ))
+                        .child(line(
+                            HOVER_KEY,
+                            t!("app.console.shortcuts.docs").to_string(),
+                        ))
+                        .child(line(
+                            DOCS_KEY,
+                            t!("app.console.shortcuts.full_docs").to_string(),
+                        ))
+                        .child(line(FOLD_KEY, t!("app.console.shortcuts.fold").to_string()))
+                        .child(line(
+                            UNFOLD_KEY,
+                            t!("app.console.shortcuts.unfold").to_string(),
+                        ))
+                        .child(line(
+                            FILTER_KEY,
+                            t!("app.console.shortcuts.filter_tree").to_string(),
+                        )),
+                )
         });
     }
 
@@ -3612,15 +3846,23 @@ impl Console {
 
     fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.open_dialog(cx, |dialog, _, _| {
-            dialog.title(format!("About {APP_NAME}")).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .text_sm()
-                    .child(concat!("Version ", env!("CARGO_PKG_VERSION")))
-                    .child("An Elasticsearch REST console with Query DSL completion."),
-            )
+            dialog
+                .title(t!("app.console.dialogs.about", app = APP_NAME).to_string())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_sm()
+                        .child(
+                            t!(
+                                "app.console.dialogs.version",
+                                version = env!("CARGO_PKG_VERSION")
+                            )
+                            .to_string(),
+                        )
+                        .child(t!("app.console.dialogs.about_description").to_string()),
+                )
         });
     }
 
@@ -3997,7 +4239,7 @@ fn title_context(active: &str, request_line: &str) -> Option<TitleContext> {
 /// The first `Console N` that no tab or saved console uses.
 fn next_console_name(taken: impl Fn(&str) -> bool) -> String {
     (1..)
-        .map(|n| format!("Console {n}"))
+        .map(|n| t!("app.console.tabs.generated_name", n = n).to_string())
         .find(|name| !taken(name))
         .unwrap_or_default()
 }
@@ -4067,7 +4309,7 @@ fn consoles_crumb(muted: Hsla) -> impl IntoElement {
     context_crumb(
         "crumb-consoles",
         Folder::Consoles.icon(),
-        Folder::Consoles.title().into(),
+        Folder::Consoles.title(),
         muted,
     )
 }
@@ -4243,7 +4485,7 @@ impl Console {
                 context_crumb(
                     "crumb-page",
                     Page::Monitoring.icon(),
-                    Page::Monitoring.title().into(),
+                    Page::Monitoring.title(),
                     muted,
                 )
                 .into_any_element(),
@@ -4253,7 +4495,7 @@ impl Console {
                 context_crumb(
                     "crumb-folder",
                     crumb.folder.icon(),
-                    crumb.folder.title().into(),
+                    crumb.folder.title(),
                     muted,
                 )
                 .into_any_element(),
@@ -4324,14 +4566,20 @@ impl Console {
     fn render_connection_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (dot, status) = if self.online {
-            (theme.success, "Connected")
+            (
+                theme.success,
+                t!("app.console.status.connected").to_string(),
+            )
         } else {
-            (theme.danger, "The cluster did not answer the last refresh")
+            (
+                theme.danger,
+                t!("app.console.status.refresh_failed").to_string(),
+            )
         };
-        let label = self
-            .summary
-            .as_ref()
-            .map_or("Connect…".into(), |s| s.name.clone());
+        let label = self.summary.as_ref().map_or(
+            t!("app.console.status.connect_ellipsis").to_string().into(),
+            |s| s.name.clone(),
+        );
         let current = label.to_string();
         let panel = self.panel.clone();
         let console = cx.entity();
@@ -4361,11 +4609,13 @@ impl Console {
                 // The check sits on the right so every entry keeps its connection icon.
                 menu.check_side(Side::Right)
                     .when(empty, |menu| {
-                        menu.item(PopupMenuItem::label("No saved connections"))
+                        menu.item(PopupMenuItem::label(
+                            t!("app.console.connection.no_saved").to_string(),
+                        ))
                     })
                     .separator()
                     .item(
-                        PopupMenuItem::new("Add connection…")
+                        PopupMenuItem::new(t!("app.console.connection.add").to_string())
                             .icon(IconName::Plus)
                             .on_click(move |_, window, cx| {
                                 add.update(cx, |this, cx| {
@@ -4374,7 +4624,7 @@ impl Console {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("Manage connections…")
+                        PopupMenuItem::new(t!("app.console.connection.manage").to_string())
                             .icon(IconName::Settings)
                             .on_click(move |_, window, cx| {
                                 manage
@@ -4418,17 +4668,22 @@ impl Console {
             .dropdown_menu(move |menu, _, _| {
                 let (open, name) = (console.clone(), open_name.clone());
                 menu.item(
-                    PopupMenuItem::new("Open in REST Console")
+                    PopupMenuItem::new(t!("app.console.connection.open_rest").to_string())
                         .icon(IconName::SquareTerminal)
                         .on_click(move |_, _, cx| {
                             let name = name.clone();
                             open.update(cx, |this, cx| this.open_named(name, cx))
                         }),
                 )
-                .item(PopupMenuItem::new("Copy name").on_click({
-                    let name = copy_name.clone();
-                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
-                }))
+                .item(
+                    PopupMenuItem::new(t!("app.console.connection.copy_name").to_string())
+                        .on_click({
+                            let name = copy_name.clone();
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
+                            }
+                        }),
+                )
             })
     }
 
@@ -4448,11 +4703,14 @@ impl Console {
                 Button::new("send")
                     .xsmall()
                     .icon(IconName::Play)
-                    .label("Send")
+                    .label(t!("app.console.request.send").to_string())
                     .primary()
                     .loading(sending)
                     .disabled(!connected)
-                    .tooltip(format!("Send the request at the cursor ({SEND_SHORTCUT})"))
+                    .tooltip(
+                        t!("app.console.request.send_tooltip", shortcut = SEND_SHORTCUT)
+                            .to_string(),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
             )
             .when(sending, |bar| {
@@ -4461,8 +4719,8 @@ impl Console {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Square)
-                        .label("Stop")
-                        .tooltip("Cancel the request in flight")
+                        .label(t!("app.console.request.stop").to_string())
+                        .tooltip(t!("app.console.request.stop_tooltip").to_string())
                         .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                 )
             })
@@ -4471,9 +4729,15 @@ impl Console {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Braces)
-                    .label("Format")
+                    .label(t!("app.console.request.format").to_string())
                     .disabled(!connected)
-                    .tooltip(format!("Re-indent the request body ({FORMAT_SHORTCUT})"))
+                    .tooltip(
+                        t!(
+                            "app.console.request.format_tooltip",
+                            shortcut = FORMAT_SHORTCUT
+                        )
+                        .to_string(),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| this.format(window, cx))),
             );
         let editor = self.editor.clone();
@@ -4531,8 +4795,8 @@ impl Console {
                     .icon(IconName::PanelLeft)
                     .selected(self.sidebar_open)
                     .disabled(!connected)
-                    .tooltip("Show or hide the tree")
-                    .accessibility_label("Show or hide the tree")
+                    .tooltip(t!("app.console.request.toggle_tree").to_string())
+                    .accessibility_label(t!("app.console.request.toggle_tree").to_string())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar_open = !this.sidebar_open;
                         cx.notify();
@@ -4545,22 +4809,26 @@ impl Console {
                     .small()
                     .icon(IconName::Save)
                     .disabled(!connected)
-                    .tooltip("Save a copy of the editor as a console")
+                    .tooltip(t!("app.console.request.save_console").to_string())
                     .on_click(cx.listener(|this, _, window, cx| this.save_console(window, cx))),
             )
             .child(divider())
             .child({
                 // One of the icon commands: the lock changes shape with the mode and is pressed
                 // while the mode is on, and the status bar repeats the state next to the response.
-                let (icon, tip) = if self.readonly {
+                let (icon, tip): (IconName, SharedString) = if self.readonly {
                     (
                         IconName::Lock,
-                        "Readonly is on: requests that change the cluster are blocked",
+                        t!("app.console.request.readonly_on_tooltip")
+                            .to_string()
+                            .into(),
                     )
                 } else {
                     (
                         IconName::LockOpen,
-                        "Readonly is off: requests can change the cluster",
+                        t!("app.console.request.readonly_off_tooltip")
+                            .to_string()
+                            .into(),
                     )
                 };
                 Button::new("readonly")
@@ -4568,7 +4836,7 @@ impl Console {
                     .small()
                     .icon(icon)
                     .selected(self.readonly)
-                    .accessibility_label(tip)
+                    .accessibility_label(tip.clone())
                     .tooltip(tip)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_readonly(cx)))
             })
@@ -4597,7 +4865,7 @@ impl Console {
                     .gap_1()
                     .text_color(muted)
                     .child(Spinner::new().xsmall().color(muted))
-                    .child("Sending")
+                    .child(t!("app.console.status.sending_label").to_string())
                     .into_any_element(),
             ),
             // A failed send is reported by its toast; the bar does not repeat it.
@@ -4641,17 +4909,25 @@ impl Console {
                             .gap_1()
                             .text_color(warning)
                             .child(Icon::new(IconName::TriangleAlert).xsmall())
-                            .child("Showing the first 2 MB"),
+                            .child(t!("app.console.status.showing_first_2mb").to_string()),
                     );
                 }
                 Some(line.into_any_element())
             }
         };
-        let problems = self.problems.map(|n| {
+        // Silence means no problems: the chip only appears when there is something to fix.
+        let problems = self.problems.filter(|n| *n > 0).map(|n| {
             let (text, color, icon) = match n {
-                0 => ("No problems".to_string(), muted, IconName::CircleCheck),
-                1 => ("1 problem".to_string(), warning, IconName::TriangleAlert),
-                n => (format!("{n} problems"), warning, IconName::TriangleAlert),
+                1 => (
+                    t!("app.console.status.one_problem").to_string(),
+                    warning,
+                    IconName::TriangleAlert,
+                ),
+                n => (
+                    t!("app.console.status.problems", count = n).to_string(),
+                    warning,
+                    IconName::TriangleAlert,
+                ),
             };
             div()
                 .flex()
@@ -4677,7 +4953,7 @@ impl Console {
                     .id("readonly-badge")
                     .test_support()
                     .role(Role::Status)
-                    .aria_label("Readonly is on")
+                    .aria_label(t!("app.console.status.readonly_on_badge").to_string())
                     .flex()
                     .flex_none()
                     .items_center()
@@ -4691,7 +4967,7 @@ impl Console {
                     .px_1p5()
                     .text_color(warning)
                     .child(Icon::new(IconName::Lock).small().text_color(warning))
-                    .child("Readonly"),
+                    .child(t!("app.console.status.readonly").to_string()),
             );
         }
         // The caret's JSON path is not here: it is docked under the request it describes, see
@@ -4807,7 +5083,13 @@ impl Console {
             .id("json-path")
             .test_support()
             .role(Role::Button)
-            .aria_label(format!("Copy JSON path {full}"))
+            .aria_label(
+                t!(
+                    "app.console.result.copy_json_path_full",
+                    path = full.as_str()
+                )
+                .to_string(),
+            )
             .flex()
             .flex_none()
             .items_center()
@@ -4830,7 +5112,9 @@ impl Console {
             .text_xs()
             .cursor_pointer()
             .hover(|hover| hover.bg(muted.opacity(0.12)))
-            .tooltip(|window, cx| Tooltip::new("Copy JSON path").build(window, cx))
+            .tooltip(|window, cx| {
+                Tooltip::new(t!("app.console.result.copy_json_path").to_string()).build(window, cx)
+            })
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
             })
@@ -4887,13 +5171,13 @@ impl Console {
                 div()
                     .text_base()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Not connected"),
+                    .child(t!("app.console.connection.not_connected").to_string()),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("Choose a saved connection, or add one to get started."),
+                    .child(t!("app.console.connection.choose_saved").to_string()),
             )
             .children((!names.is_empty()).then(|| {
                 div()
@@ -4910,7 +5194,10 @@ impl Console {
                             .w_full()
                             .icon(IconName::Database)
                             .label(name.clone())
-                            .accessibility_label(format!("Connect to {name}"))
+                            .accessibility_label(
+                                t!("app.console.connection.connect_to", name = name.as_str())
+                                    .to_string(),
+                            )
                             .on_click(move |_, window, cx| {
                                 panel.update(cx, |p, cx| p.switch_to(&target, window, cx));
                             })
@@ -4926,7 +5213,7 @@ impl Console {
                         Button::new("add-connection")
                             .primary()
                             .icon(IconName::Plus)
-                            .label("Add connection…")
+                            .label(t!("app.console.connection.add").to_string())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_connections(Some(false), window, cx)
                             })),
@@ -4934,7 +5221,7 @@ impl Console {
                     .child(
                         Button::new("manage-connections")
                             .ghost()
-                            .label("Manage connections…")
+                            .label(t!("app.console.connection.manage").to_string())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_connections(None, window, cx)
                             })),
@@ -4956,13 +5243,13 @@ impl Console {
         let blank = self.editor.read(cx).value().trim().is_empty();
         let (title, hint) = if blank {
             (
-                "Nothing run yet",
-                format!("Write a request and press {SEND_SHORTCUT} to run it."),
+                t!("app.console.result.nothing_run").to_string(),
+                t!("app.console.result.write_request", shortcut = SEND_SHORTCUT).to_string(),
             )
         } else {
             (
-                "Nothing run yet",
-                format!("Press {SEND_SHORTCUT} to run the request at the cursor."),
+                t!("app.console.result.nothing_run").to_string(),
+                t!("app.console.result.press_send", shortcut = SEND_SHORTCUT).to_string(),
             )
         };
         div()
@@ -4992,12 +5279,24 @@ impl Console {
                     .gap_1()
                     .children(SAMPLES.iter().enumerate().map(|(ix, (name, text))| {
                         let (name, text) = (*name, *text);
+                        let label = match name {
+                            "Cluster health" => {
+                                t!("app.console.samples.cluster_health").to_string()
+                            }
+                            "List indices" => t!("app.console.samples.list_indices").to_string(),
+                            "Search everything" => {
+                                t!("app.console.samples.search_everything").to_string()
+                            }
+                            other => other.to_string(),
+                        };
                         let head = text.lines().next().unwrap_or_default();
                         div()
                             .id(("sample-request", ix))
                             .test_support()
                             .role(Role::Button)
-                            .aria_label(format!("Insert {text}"))
+                            .aria_label(
+                                t!("app.console.result.insert_sample", request = text).to_string(),
+                            )
                             .flex()
                             .items_center()
                             .gap_3()
@@ -5010,7 +5309,7 @@ impl Console {
                                 this.fill_editor(text, window, cx)
                             }))
                             .child(Icon::new(IconName::Play).xsmall().text_color(muted))
-                            .child(div().text_sm().child(name))
+                            .child(div().text_sm().child(label))
                             .child(
                                 div()
                                     .font_family(mono.clone())
@@ -5024,7 +5323,14 @@ impl Console {
 
     /// The response viewer: view tabs and actions above the body. Only built once a response
     /// exists. `show_body` is false while the response is collapsed to its header row.
-    fn render_response(&self, cx: &mut Context<Self>, show_body: bool) -> impl IntoElement {
+    fn render_response(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        show_body: bool,
+    ) -> impl IntoElement {
+        // Sampled before the theme borrow: the sample needs the app mutably.
+        let sample = crate::motion::side_panel("result-detail", self.detail.is_some(), window, cx);
         let theme = cx.theme();
         let palette = TreePalette {
             key: crate::paint::color(Token::Key, theme.is_dark()),
@@ -5036,12 +5342,24 @@ impl Console {
         };
         let mut views = Vec::new();
         if self.hits.is_some() {
-            views.push((View::Table, "Table", IconName::Table2));
+            views.push((
+                View::Table,
+                t!("app.console.result.view_table").to_string(),
+                IconName::Table2,
+            ));
         }
         if self.tree.is_some() {
-            views.push((View::Tree, "Tree", IconName::ListTree));
+            views.push((
+                View::Tree,
+                t!("app.console.result.view_tree").to_string(),
+                IconName::ListTree,
+            ));
         }
-        views.push((View::Json, "JSON", IconName::Braces));
+        views.push((
+            View::Json,
+            t!("app.console.result.view_json").to_string(),
+            IconName::Braces,
+        ));
         let selected = views
             .iter()
             .position(|(v, ..)| *v == self.view)
@@ -5062,7 +5380,7 @@ impl Console {
                 // meaning for tests and screen readers.
                 Tab::new()
                     .icon(Icon::new(*icon).xsmall())
-                    .aria_label(*label)
+                    .aria_label(label.clone())
             }));
         let table = self.hits.as_ref().filter(|_| self.view == View::Table);
         let outline = self.tree.as_ref().filter(|_| self.view == View::Tree);
@@ -5074,7 +5392,7 @@ impl Console {
                     .ghost()
                     .icon(IconName::Copy)
                     .small()
-                    .label("Copy path")
+                    .label(t!("app.console.result.copy_path").to_string())
                     .on_click(cx.listener(|this, _, _, cx| this.copy_path(cx)))
             }))
             .children(table.map(|_| {
@@ -5089,8 +5407,8 @@ impl Console {
                     .ghost()
                     .small()
                     .icon(IconName::Columns3)
-                    .tooltip("Show or hide columns")
-                    .accessibility_label("Show or hide columns")
+                    .tooltip(t!("app.console.result.columns").to_string())
+                    .accessibility_label(t!("app.console.result.columns").to_string())
                     .disabled(columns.is_empty())
                     .dropdown_menu(move |menu, _, _| {
                         let toggle: hits_table::OnColumn = {
@@ -5113,8 +5431,8 @@ impl Console {
                     .ghost()
                     .icon(IconName::Download)
                     .small()
-                    .tooltip("Save a copy of the response")
-                    .accessibility_label("Save a copy of the response")
+                    .tooltip(t!("app.console.result.save").to_string())
+                    .accessibility_label(t!("app.console.result.save").to_string())
                     .on_click(cx.listener(|this, _, _, cx| this.save_response(cx))),
             );
         // Maximized, the response already has the height; the way out is to restore the split.
@@ -5124,17 +5442,23 @@ impl Console {
                     .ghost()
                     .small()
                     .icon(IconName::Minimize)
-                    .tooltip("Restore the split view")
-                    .accessibility_label("Restore the split view")
+                    .tooltip(t!("app.console.result.restore_split").to_string())
+                    .accessibility_label(t!("app.console.result.restore_split").to_string())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_result_maximized(cx))),
             )
         } else {
             // The result lives below the editor: folding it moves the top edge down, and
             // expanding moves it back up, so the chevrons follow that direction.
-            let (icon, tip) = if show_body {
-                (IconName::ChevronDown, "Collapse the result")
+            let (icon, tip): (IconName, SharedString) = if show_body {
+                (
+                    IconName::ChevronDown,
+                    t!("app.console.result.collapse").to_string().into(),
+                )
             } else {
-                (IconName::ChevronUp, "Expand the result")
+                (
+                    IconName::ChevronUp,
+                    t!("app.console.result.expand").to_string().into(),
+                )
             };
             actions
                 .child(
@@ -5142,8 +5466,8 @@ impl Console {
                         .ghost()
                         .small()
                         .icon(IconName::Maximize)
-                        .tooltip("Maximize the result")
-                        .accessibility_label("Maximize the result")
+                        .tooltip(t!("app.console.result.maximize").to_string())
+                        .accessibility_label(t!("app.console.result.maximize").to_string())
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_result_maximized(cx))),
                 )
                 .child(
@@ -5151,7 +5475,7 @@ impl Console {
                         .ghost()
                         .small()
                         .icon(icon)
-                        .tooltip(tip)
+                        .tooltip(tip.clone())
                         .accessibility_label(tip)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_result_collapsed(cx))),
                 )
@@ -5172,6 +5496,13 @@ impl Console {
                             .detail
                             .and_then(|ix| t.read(cx).delegate().doc(ix))
                             .map(|d| SharedString::from(d.to_string()));
+                        // During the exit transition the live selection is already gone, so draw
+                        // the document the panel closed with.
+                        let doc = match doc {
+                            Some(doc) => Some(doc),
+                            None if sample.should_render() => self.closing_detail.clone(),
+                            None => None,
+                        };
                         let border = theme.border;
                         div()
                             .size_full()
@@ -5186,6 +5517,9 @@ impl Console {
                                     .flex_col()
                                     .border_l_1()
                                     .border_color(border)
+                                    // Opacity only: animating the width would re-lay out the
+                                    // table on every frame.
+                                    .opacity(sample.progress)
                                     .child(
                                         div()
                                             .flex()
@@ -5197,14 +5531,20 @@ impl Console {
                                                     .flex_1()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("Document"),
+                                                    .child(
+                                                        t!("app.console.result.document")
+                                                            .to_string(),
+                                                    ),
                                             )
                                             .child(
                                                 Button::new("result-detail-copy")
                                                     .ghost()
                                                     .small()
                                                     .icon(IconName::Copy)
-                                                    .tooltip("Copy the document")
+                                                    .tooltip(
+                                                        t!("app.console.result.copy_document")
+                                                            .to_string(),
+                                                    )
                                                     .on_click(move |_, _, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(
@@ -5218,10 +5558,11 @@ impl Console {
                                                     .ghost()
                                                     .small()
                                                     .icon(IconName::Close)
-                                                    .tooltip("Close")
+                                                    .tooltip(
+                                                        t!("app.console.result.close").to_string(),
+                                                    )
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.detail = None;
-                                                        cx.notify();
+                                                        this.close_detail(cx);
                                                     })),
                                             ),
                                     )
@@ -5368,13 +5709,13 @@ impl Render for Console {
         // Idle is the only state with neither a result nor a request in flight to report.
         let empty = matches!(self.run, Run::Idle);
         let sidebar_width = self.sidebar_width;
-        let tool = |id: &'static str, icon: IconName, tip: &'static str| {
+        let tool = |id: &'static str, icon: IconName, tip: SharedString| {
             // The tooltip describes the button; an icon-only button still needs a name.
             Button::new(id)
                 .ghost()
                 .small()
                 .icon(icon)
-                .tooltip(tip)
+                .tooltip(tip.clone())
                 .accessibility_label(tip)
         };
         let meta = self.meta.clone();
@@ -5396,7 +5737,8 @@ impl Render for Console {
                 tool(
                     "tree-refresh",
                     IconName::RefreshCw,
-                    sync.label().unwrap_or("Reload the tree"),
+                    sync.label()
+                        .unwrap_or_else(|| t!("app.console.tree.reload").to_string().into()),
                 )
                 .loading(sync != TreeSync::Idle)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -5406,8 +5748,12 @@ impl Render for Console {
                 })),
             )
             .child(
-                tool("disconnect", IconName::Unplug, "Disconnect")
-                    .on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))),
+                tool(
+                    "disconnect",
+                    IconName::Unplug,
+                    t!("app.console.tree.disconnect").to_string().into(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))),
             );
         let muted = theme.muted_foreground;
         let targets = card()
@@ -5710,7 +6056,7 @@ impl Render for Console {
                                                                     )),
                                                             );
                                                         let content = if response {
-                                                            self.render_response(cx, show_body)
+                                                            self.render_response(window, cx, show_body)
                                                                 .into_any_element()
                                                         } else if empty {
                                                             self.render_empty_response(cx)
@@ -10295,6 +10641,77 @@ mod tests {
         })
         .unwrap();
         cx.update(|cx| assert_eq!(console.read(cx).detail, None));
+    }
+
+    /// Closing the document panel fades it out: the panel keeps the document it was showing until
+    /// the exit transition ends, then leaves the tree. Whether the panel is open stays a matter of
+    /// state, not of the animation.
+    #[gpui_kit::test]
+    fn the_document_panel_fades_out_and_finally_leaves_the_tree(cx: &mut TestAppContext) {
+        const HITS: &str = r#"{"hits":{"total":{"value":1,"relation":"eq"},"hits":[
+            {"_index":"logs","_id":"1","_source":{"n":10}}]}}"#;
+        let (window, console) = console_window(cx);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            console.update(cx, |this, cx| {
+                this.run = Run::Done {
+                    status: 200,
+                    took: Duration::from_millis(3),
+                    bytes: HITS.len(),
+                    cut: false,
+                    found: None,
+                };
+                this.parsed = es_client::parse_hits(HITS);
+                this.rebuild_hits(window, cx);
+                this.view = View::Table;
+            });
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let table = console.read(cx).hits.clone().unwrap();
+            table.update(cx, |t, cx| t.set_selected_row(0, cx));
+        });
+        cx.run_until_parked();
+        // The entrance starts on its first frame; let it finish so the exit starts from opaque.
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("result-detail").is_some(),
+                "the row's document is shown"
+            );
+            window.click("result-detail-close", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(console.detail, None, "closing clears the selection");
+            assert!(
+                console.closing_detail.is_some(),
+                "the closing panel keeps its document while it fades"
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("result-detail").is_some(),
+                "the panel is still drawn while it fades"
+            );
+        })
+        .unwrap();
+        // The exit transition is shorter than this; past it the panel is gone.
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("result-detail").is_none(),
+                "the panel leaves the tree once the fade ends"
+            );
+        })
+        .unwrap();
     }
 
     /// A result wider than the window must scroll inside the window. The page's flex item used

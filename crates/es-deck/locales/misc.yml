@@ -1,0 +1,38 @@
+_version: 2
+app:
+  docs:
+    older_release_note:
+      en: "*This is the current documentation. This cluster runs %{release}: [the %{release} page](%{link}) may differ.*"
+      zh-CN: "*这是最新版本的文档。此集群运行的是 %{release}：[%{release} 版页面](%{link}) 可能有所不同。*"
+    continue_online:
+      en: Continue reading online
+      zh-CN: 继续在线阅读
+    unreachable:
+      en: "The documentation site could not be reached: %{reason}."
+      zh-CN: "无法访问文档站点：%{reason}。"
+    bad_status:
+      en: "The documentation site answered %{status} for this page."
+      zh-CN: "文档站点对此页面返回 %{status}。"
+    no_readable:
+      en: The documentation site has no readable version of this page.
+      zh-CN: 文档站点没有此页面的可读版本。
+  hover:
+    read_full_documentation:
+      en: Read full documentation
+      zh-CN: 阅读完整文档
+    loading_documentation:
+      en: Loading documentation…
+      zh-CN: 正在加载文档…
+    try_again:
+      en: Try again
+      zh-CN: 重试
+    open_documentation:
+      en: Open documentation
+      zh-CN: 打开文档
+  tray:
+    show:
+      en: Show
+      zh-CN: 显示
+    quit:
+      en: Quit
+      zh-CN: 退出

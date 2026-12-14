@@ -8,6 +8,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use es_client::monitoring_history::DEFAULT_RETENTION_DAYS;
+use gpui_kit::SharedString;
+use rust_i18n::t;
 
 /// The retention choices offered by the History view, in days.
 pub const RETENTIONS: [u64; 5] = [1, 3, 7, 14, 30];
@@ -114,12 +116,12 @@ impl Range {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> SharedString {
         match self {
-            Self::Hour => "Last hour",
-            Self::SixHours => "Last 6 hours",
-            Self::Day => "Last 24 hours",
-            Self::SevenDays => "Last 7 days",
+            Self::Hour => t!("app.history.last_hour").into(),
+            Self::SixHours => t!("app.history.last_six_hours").into(),
+            Self::Day => t!("app.history.last_day").into(),
+            Self::SevenDays => t!("app.history.last_week").into(),
         }
     }
 
@@ -160,11 +162,11 @@ impl Mode {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> SharedString {
         match self {
-            Self::Pressure => "Pressure",
-            Self::Throughput => "Throughput",
-            Self::Latency => "Latency",
+            Self::Pressure => t!("app.history.pressure").into(),
+            Self::Throughput => t!("app.history.throughput").into(),
+            Self::Latency => t!("app.history.latency").into(),
         }
     }
 }

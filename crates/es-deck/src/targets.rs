@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 
 use gpui_kit::actions;
+use rust_i18n::t;
 
 use es_client::monitoring::HealthStatus;
 
@@ -53,16 +54,16 @@ impl Folder {
         FOLDERS.iter().position(|f| *f == self).unwrap_or(0)
     }
 
-    pub fn title(self) -> &'static str {
+    pub fn title(self) -> SharedString {
         match self {
-            Self::Consoles => "Consoles",
-            Self::Indices => "Indices",
-            Self::Aliases => "Aliases",
-            Self::DataStreams => "Data streams",
-            Self::Nodes => "Nodes",
-            Self::Templates => "Templates",
-            Self::Tasks => "Tasks",
-            Self::Pipelines => "Ingest pipelines",
+            Self::Consoles => t!("app.targets.folders.consoles").to_string().into(),
+            Self::Indices => t!("app.targets.folders.indices").to_string().into(),
+            Self::Aliases => t!("app.targets.folders.aliases").to_string().into(),
+            Self::DataStreams => t!("app.targets.folders.data_streams").to_string().into(),
+            Self::Nodes => t!("app.targets.folders.nodes").to_string().into(),
+            Self::Templates => t!("app.targets.folders.templates").to_string().into(),
+            Self::Tasks => t!("app.targets.folders.tasks").to_string().into(),
+            Self::Pipelines => t!("app.targets.folders.pipelines").to_string().into(),
         }
     }
 
@@ -173,7 +174,7 @@ const ALIASES_SHOWN: usize = 3;
 /// What the alias line's tooltip lists: every alias of the index on its own line, since the line
 /// itself names only the first few.
 fn alias_tooltip(aliases: &[String]) -> String {
-    format!("Aliases\n{}", aliases.join("\n"))
+    t!("app.targets.aliases_tooltip", aliases = aliases.join("\n")).to_string()
 }
 
 /// What the alias line under an index draws.
@@ -214,7 +215,14 @@ fn alias_line(line: AliasLine<'_>) -> impl IntoElement {
     div()
         .id(("tree-aliases", id))
         .test_support()
-        .aria_label(format!("Aliases of {index}: {}", aliases.join(", ")))
+        .aria_label(
+            t!(
+                "app.targets.aliases_of",
+                index = index,
+                aliases = aliases.join(", ")
+            )
+            .to_string(),
+        )
         .w_full()
         .h(rems(1.75))
         // The chevron column, then the icon column the index's own icon sits in.
@@ -277,14 +285,14 @@ fn alias_chip(
             .child(tag)
             .into_any_element();
     };
-    let tip = SharedString::from(format!("Show what {alias} points to"));
+    let tip = SharedString::from(t!("app.targets.alias_points_to", alias = alias).to_string());
     let (click_menu, click_alias) = (menu.clone(), alias.to_string());
     let (index, name) = (index.to_string(), alias.to_string());
     div()
         .id(("tree-alias", row_id(&format!("{index}/{alias}")) as usize))
         .test_support()
         .role(Role::Button)
-        .aria_label(format!("Filter by alias {alias}"))
+        .aria_label(t!("app.targets.filter_by_alias_named", alias = alias).to_string())
         .min_w_0()
         .max_w(rems(10.))
         .rounded(radius)
@@ -314,7 +322,7 @@ fn alias_menu(
 ) -> PopupMenu {
     popup
         .item(
-            PopupMenuItem::new("Filter by alias")
+            PopupMenuItem::new(t!("app.targets.filter_by_alias"))
                 .icon(IconName::Search)
                 .on_click(op_handler(
                     menu.clone(),
@@ -323,7 +331,7 @@ fn alias_menu(
                 )),
         )
         .item(
-            PopupMenuItem::new("Open in Data Browser")
+            PopupMenuItem::new(t!("app.targets.open_data_browser"))
                 .icon(IconName::Table2)
                 .on_click(op_handler(
                     menu.clone(),
@@ -332,7 +340,7 @@ fn alias_menu(
                 )),
         )
         .item(
-            PopupMenuItem::new("Copy alias name")
+            PopupMenuItem::new(t!("app.targets.copy_alias"))
                 .icon(IconName::Copy)
                 .on_click(op_handler(
                     menu.clone(),
@@ -342,7 +350,7 @@ fn alias_menu(
         )
         .separator()
         .item(
-            PopupMenuItem::new("Remove from index…")
+            PopupMenuItem::new(t!("app.targets.remove_from_index"))
                 .icon(IconName::Unlink)
                 .danger()
                 .disabled(!writes_allowed)
@@ -423,14 +431,15 @@ pub fn format_count(count: u64) -> String {
     }
 }
 
-/// The word a health dot's tooltip and accessible name use.
-fn health_text(status: HealthStatus) -> &'static str {
+/// The localized word a health dot's tooltip and accessible name use.
+fn health_text(status: HealthStatus) -> String {
     match status {
-        HealthStatus::Green => "green",
-        HealthStatus::Yellow => "yellow",
-        HealthStatus::Red => "red",
-        HealthStatus::Unknown => "unknown",
+        HealthStatus::Green => t!("app.targets.health_green"),
+        HealthStatus::Yellow => t!("app.targets.health_yellow"),
+        HealthStatus::Red => t!("app.targets.health_red"),
+        HealthStatus::Unknown => t!("app.targets.health_unknown"),
     }
+    .to_string()
 }
 
 /// The colour of the health dot. Unknown stays quiet instead of borrowing a real status's colour.
@@ -447,16 +456,15 @@ fn health_color(status: HealthStatus, theme: &gpui_kit::component::Theme) -> Hsl
 /// second label: the colour is the glance value, and the word is one hover away.
 fn health_dot(status: HealthStatus, color: Hsla, id: usize) -> impl IntoElement {
     let word = health_text(status);
+    let tip = t!("app.targets.health", word = word).to_string();
     div()
         .id(("tree-health", id))
         .flex_none()
         .size(px(6.))
         .rounded_full()
         .bg(color)
-        .aria_label(format!("Health: {word}"))
-        .tooltip(move |window, cx| {
-            Tooltip::new(SharedString::from(format!("Health: {word}"))).build(window, cx)
-        })
+        .aria_label(tip.clone())
+        .tooltip(move |window, cx| Tooltip::new(SharedString::from(tip.clone())).build(window, cx))
 }
 
 /// How many trailing characters of a long name always stay visible.
@@ -1396,7 +1404,7 @@ fn target_menu(
     // reopened. Offer the request in the REST console instead.
     if folder != Folder::Indices || !closed {
         popup = popup.item(
-            PopupMenuItem::new("Open in Data Browser")
+            PopupMenuItem::new(t!("app.targets.open_data_browser"))
                 .icon(IconName::Table2)
                 .action(Box::new(OpenInDataBrowser))
                 .on_click(op_handler(
@@ -1407,7 +1415,7 @@ fn target_menu(
         );
     }
     let mut popup = popup.item(
-        PopupMenuItem::new("Open in REST Console")
+        PopupMenuItem::new(t!("app.targets.open_rest_console"))
             .icon(IconName::SquareTerminal)
             .action(Box::new(OpenInRestConsole))
             .on_click(op_handler(
@@ -1420,9 +1428,9 @@ fn target_menu(
     if folder == Folder::Aliases || folder == Folder::DataStreams || !closed {
         popup = popup.separator().item(
             PopupMenuItem::new(if expanded {
-                "Hide mapping"
+                t!("app.targets.hide_mapping")
             } else {
-                "Show mapping"
+                t!("app.targets.show_mapping")
             })
             .icon(if expanded {
                 IconName::EyeOff
@@ -1443,7 +1451,7 @@ fn target_menu(
     }
     if folder == Folder::Indices {
         popup = popup.item(
-            PopupMenuItem::new("Show settings")
+            PopupMenuItem::new(t!("app.targets.show_settings"))
                 .icon(IconName::Settings)
                 .on_click(op_handler(
                     menu.clone(),
@@ -1454,7 +1462,7 @@ fn target_menu(
     }
     if folder == Folder::Aliases {
         return popup.separator().item(
-            PopupMenuItem::new("Remove alias…")
+            PopupMenuItem::new(t!("app.targets.remove_alias_ellipsis"))
                 .icon(IconName::Unlink)
                 .danger()
                 .disabled(!writes_allowed)
@@ -1462,41 +1470,46 @@ fn target_menu(
         );
     }
     popup = popup.separator().item(
-        PopupMenuItem::new("Add alias…")
+        PopupMenuItem::new(t!("app.targets.add_alias"))
             .icon(IconName::Plus)
             .disabled(!writes_allowed)
             .on_click(op_handler(menu.clone(), ConsoleOp::AddAlias, label.clone())),
     );
     if aliases.is_empty() || !writes_allowed {
-        popup = popup.item(PopupMenuItem::new("Remove alias").disabled(true));
+        popup = popup.item(PopupMenuItem::new(t!("app.targets.remove_alias")).disabled(true));
     } else {
         let (index, remove) = (label.clone(), menu.clone());
-        popup = popup.submenu("Remove alias", window, cx, move |sub, _, _| {
-            aliases.clone().into_iter().fold(sub, |sub, alias| {
-                let (remove, index) = (remove.clone(), index.clone());
-                let name = alias.clone();
-                sub.item(PopupMenuItem::new(alias).on_click(move |_, window, cx| {
-                    remove(
-                        ConsoleOp::RemoveAlias(name.clone()),
-                        index.clone(),
-                        window,
-                        cx,
-                    );
-                }))
-            })
-        });
+        popup = popup.submenu(
+            t!("app.targets.remove_alias"),
+            window,
+            cx,
+            move |sub, _, _| {
+                aliases.clone().into_iter().fold(sub, |sub, alias| {
+                    let (remove, index) = (remove.clone(), index.clone());
+                    let name = alias.clone();
+                    sub.item(PopupMenuItem::new(alias).on_click(move |_, window, cx| {
+                        remove(
+                            ConsoleOp::RemoveAlias(name.clone()),
+                            index.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                })
+            },
+        );
     }
     popup = popup.separator();
     if closed {
         popup.item(
-            PopupMenuItem::new("Open index")
+            PopupMenuItem::new(t!("app.targets.open_index"))
                 .icon(IconName::LockOpen)
                 .disabled(!writes_allowed)
                 .on_click(op_handler(menu, ConsoleOp::OpenIndex, label)),
         )
     } else {
         popup.item(
-            PopupMenuItem::new("Close index…")
+            PopupMenuItem::new(t!("app.targets.close_index"))
                 .icon(IconName::Lock)
                 .danger()
                 .disabled(!writes_allowed)
@@ -1537,13 +1550,13 @@ impl ListDelegate for Targets {
     ) -> impl IntoElement {
         let (title, detail) = if self.query.trim().is_empty() {
             (
-                "Nothing here yet".to_string(),
-                "The cluster listed no objects.".to_string(),
+                t!("app.targets.nothing_here").to_string(),
+                t!("app.targets.cluster_listed_nothing").to_string(),
             )
         } else {
             (
-                format!("No matches for “{}”", self.query.trim()),
-                "Clear the filter to see everything.".to_string(),
+                t!("app.targets.no_matches_for", query = self.query.trim()).to_string(),
+                t!("app.targets.clear_filter").to_string(),
             )
         };
         let theme = cx.theme();
@@ -1673,7 +1686,7 @@ impl ListDelegate for Targets {
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(muted)
-                                .child("CLOSED"),
+                                .child(t!("app.targets.closed")),
                         )
                         .child(div().text_xs().text_color(muted).child(count.to_string())),
                 )
@@ -1719,10 +1732,11 @@ impl ListDelegate for Targets {
                             .id(("tree-expand", id as usize))
                             .test_support()
                             .role(Role::Button)
-                            .aria_label(format!(
-                                "{} fields of {name}",
-                                if open { "Hide" } else { "Show" }
-                            ))
+                            .aria_label(if open {
+                                t!("app.targets.hide_fields", name = name).to_string()
+                            } else {
+                                t!("app.targets.show_fields", name = name).to_string()
+                            })
                             .size_full()
                             .flex()
                             .items_center()
@@ -1808,7 +1822,9 @@ impl ListDelegate for Targets {
                         }),
                     )
                     .children(docs.map(|count| {
-                        let tip = SharedString::from(format!("{count} documents"));
+                        let tip = SharedString::from(
+                            t!("app.targets.documents", count = count).to_string(),
+                        );
                         div()
                             .id(("tree-docs", id as usize))
                             .flex_none()
@@ -1868,26 +1884,30 @@ impl ListDelegate for Targets {
                                     let (rename, delete) = (menu.clone(), menu.clone());
                                     let (rename_name, delete_name) = (label.clone(), label.clone());
                                     popup
-                                        .item(PopupMenuItem::new("Rename…").on_click(
-                                            move |_, window, cx| {
-                                                rename(
-                                                    ConsoleOp::Rename,
-                                                    rename_name.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            },
-                                        ))
-                                        .item(PopupMenuItem::new("Delete").danger().on_click(
-                                            move |_, window, cx| {
-                                                delete(
-                                                    ConsoleOp::Delete,
-                                                    delete_name.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            },
-                                        ))
+                                        .item(
+                                            PopupMenuItem::new(t!("app.targets.rename")).on_click(
+                                                move |_, window, cx| {
+                                                    rename(
+                                                        ConsoleOp::Rename,
+                                                        rename_name.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                },
+                                            ),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(t!("app.action.delete"))
+                                                .danger()
+                                                .on_click(move |_, window, cx| {
+                                                    delete(
+                                                        ConsoleOp::Delete,
+                                                        delete_name.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }),
+                                        )
                                 })
                                 .occlude(true),
                         )
@@ -1913,7 +1933,7 @@ impl ListDelegate for Targets {
                 div()
                     .id("tree-status")
                     .test_support()
-                    .aria_label("Loading…")
+                    .aria_label(t!("app.status.loading").to_string())
                     .w_full()
                     // Every line of the list has one height.
                     .h(rems(1.75))
@@ -1925,7 +1945,7 @@ impl ListDelegate for Targets {
                     .text_xs()
                     .text_color(muted)
                     .child(Spinner::new().xsmall().color(muted))
-                    .child("Loading…"),
+                    .child(t!("app.status.loading")),
             ),
             Line::GroupLabel(slot, i) => {
                 let (alias, members) = {
@@ -1933,7 +1953,14 @@ impl ListDelegate for Targets {
                     (group.alias.clone(), group.members.clone())
                 };
                 let id = row_id(&format!("{slot}/group/{alias}")) as usize;
-                let tip = SharedString::from(format!("Alias {alias}\n{}", members.join("\n")));
+                let tip = SharedString::from(
+                    t!(
+                        "app.targets.alias_group_tooltip",
+                        alias = alias,
+                        members = members.join("\n")
+                    )
+                    .to_string(),
+                );
                 item(("tree-group-label", id)).child(
                     div()
                         .relative()
@@ -1955,7 +1982,14 @@ impl ListDelegate for Targets {
                             div()
                                 .id(("tree-group-name", id))
                                 .test_support()
-                                .aria_label(format!("Alias {alias}: {}", members.join(", ")))
+                                .aria_label(
+                                    t!(
+                                        "app.targets.alias_members",
+                                        alias = alias,
+                                        members = members.join(", ")
+                                    )
+                                    .to_string(),
+                                )
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
@@ -1984,15 +2018,14 @@ impl ListDelegate for Targets {
                         .gap_1p5()
                         .text_xs()
                         .text_color(muted)
-                        .child("Loading fields…"),
+                        .child(t!("app.targets.loading_fields")),
                 )
             }
             Line::Failed(slot, i) => {
                 let label = self.shown[slot].get(i)?.label.clone();
                 let id = row_id(&format!("{slot}/{label}")) as usize;
-                let tip = SharedString::from(format!(
-                    "Reading the mapping of {label} failed. Collapse and reopen the row to retry."
-                ));
+                let tip =
+                    SharedString::from(t!("app.targets.mapping_failed", label = label).to_string());
                 item(("tree-failed", id)).child(
                     div()
                         .id(("tree-failed-note", id))
@@ -2010,7 +2043,7 @@ impl ListDelegate for Targets {
                         .text_color(muted)
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .child(tree_icon(IconName::CircleAlert).text_color(theme.danger))
-                        .child("Could not load fields"),
+                        .child(t!("app.targets.could_not_load_fields")),
                 )
             }
             Line::Field(slot, i, f) => {
@@ -2026,10 +2059,11 @@ impl ListDelegate for Targets {
                             .id(("tree-field-expand", row_id(&path) as usize))
                             .test_support()
                             .role(Role::Button)
-                            .aria_label(format!(
-                                "{} fields of {path}",
-                                if open { "Hide" } else { "Show" }
-                            ))
+                            .aria_label(if open {
+                                t!("app.targets.hide_fields", path = path).to_string()
+                            } else {
+                                t!("app.targets.show_fields", path = path).to_string()
+                            })
                             .size_full()
                             .flex()
                             .items_center()
@@ -2151,6 +2185,16 @@ mod tests {
         let aliases = ["logs".to_string(), "logs-write".to_string()];
         assert_eq!(alias_tooltip(&aliases), "Aliases\nlogs\nlogs-write");
         assert_eq!(alias_tooltip(&aliases[..1]), "Aliases\nlogs");
+    }
+
+    /// The dot names the status with the localized word; the English locale reads the same as
+    /// the value the cluster reports.
+    #[test]
+    fn health_dots_use_the_localized_status_words() {
+        assert_eq!(health_text(HealthStatus::Green), "green");
+        assert_eq!(health_text(HealthStatus::Yellow), "yellow");
+        assert_eq!(health_text(HealthStatus::Red), "red");
+        assert_eq!(health_text(HealthStatus::Unknown), "unknown");
     }
 
     /// The aliases take a line of their own right under their index, ahead of its fields, and an

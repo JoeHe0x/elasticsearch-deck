@@ -5,8 +5,10 @@ use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::{
     App, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Role,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, actions, div, rems,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, actions, div,
+    rems,
 };
+use rust_i18n::t;
 
 use crate::console::Console;
 use crate::surface::Surfaces;
@@ -23,10 +25,10 @@ pub enum Page {
 
 impl Page {
     /// The name shown in a tooltip, the page's crumb and its accessible name.
-    pub fn title(self) -> &'static str {
+    pub fn title(self) -> SharedString {
         match self {
-            Self::Console => "Console",
-            Self::Monitoring => "Dashboard",
+            Self::Console => t!("app.rail.console").into(),
+            Self::Monitoring => t!("app.rail.dashboard").into(),
         }
     }
 
@@ -93,7 +95,7 @@ pub fn rail(
     div()
         .id("navigation-rail")
         .role(Role::Navigation)
-        .aria_label("Pages")
+        .aria_label(t!("app.rail.pages"))
         .test_support()
         .flex_none()
         .h_full()
@@ -133,18 +135,22 @@ pub fn rail(
                 .items_center()
                 .gap_1()
                 .child(
-                    icon_button("rail-history", IconName::Clock, "History")
+                    icon_button("rail-history", IconName::Clock, t!("app.rail.history"))
                         .track_focus(focus.history())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.show_history(window, cx);
                         })),
                 )
                 .child(
-                    icon_button("rail-settings", IconName::Settings, "Settings")
-                        .track_focus(focus.settings())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show_settings(window, cx);
-                        })),
+                    icon_button(
+                        "rail-settings",
+                        IconName::Settings,
+                        t!("app.settings.title"),
+                    )
+                    .track_focus(focus.settings())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_settings(window, cx);
+                    })),
                 ),
         )
 }
@@ -168,10 +174,11 @@ fn page_button(
         }))
 }
 
-fn icon_button(id: &'static str, icon: IconName, label: &'static str) -> Button {
+fn icon_button(id: &'static str, icon: IconName, label: impl Into<SharedString>) -> Button {
+    let label = label.into();
     Button::new(id)
         .ghost()
         .icon(icon)
-        .tooltip(label)
+        .tooltip(label.clone())
         .accessibility_label(label)
 }
