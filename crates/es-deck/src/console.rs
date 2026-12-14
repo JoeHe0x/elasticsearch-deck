@@ -2939,6 +2939,7 @@ impl Console {
             path: req.path.clone(),
             body: req.body.clone(),
             at,
+            count: 1,
         };
         self.library
             .update(cx, |library, cx| library.record(entry, cx));
@@ -3627,30 +3628,45 @@ impl Console {
     pub(crate) fn show_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let list = self.history_list.clone();
         let console = cx.entity();
-        let dialog = window.open_dialog(cx, move |dialog, window, _| {
+        let dialog = window.open_dialog(cx, move |dialog, window, cx| {
             let console = console.clone();
-            dialog
-                .title(t!("app.console.dialogs.history").to_string())
-                .w(rems(40.).to_pixels(window.rem_size()))
-                .child(
-                    div().h_80().child(
-                        List::new(&list).search_placeholder(
-                            t!("app.console.dialogs.search_requests").to_string(),
+            let count = list.read(cx).delegate().total();
+            let muted = cx.theme().muted_foreground;
+            let dialog =
+                dialog
+                    .title(t!("app.console.dialogs.history").to_string())
+                    .w(rems(40.).to_pixels(window.rem_size()))
+                    .child(div().h_80().child(List::new(&list).search_placeholder(
+                        t!("app.console.dialogs.search_requests").to_string(),
+                    )));
+            // Clearing is offered only while there is something to clear.
+            if count == 0 {
+                return dialog;
+            }
+            dialog.footer(
+                DialogFooter::new().child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(muted).child(
+                            t!("app.console.dialogs.history_count", count = count).to_string(),
+                        ))
+                        .child(
+                            Button::new("clear-history")
+                                .small()
+                                .icon(IconName::Trash)
+                                .label(t!("app.console.dialogs.clear_history").to_string())
+                                .tooltip(
+                                    t!("app.console.dialogs.clear_history_tooltip").to_string(),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    console.update(cx, |this, cx| this.clear_history(cx))
+                                }),
                         ),
-                    ),
-                )
-                .footer(
-                    DialogFooter::new().child(
-                        Button::new("clear-history")
-                            .small()
-                            .icon(IconName::Trash)
-                            .label(t!("app.console.dialogs.clear_history").to_string())
-                            .tooltip(t!("app.console.dialogs.clear_history_tooltip").to_string())
-                            .on_click(move |_, _, cx| {
-                                console.update(cx, |this, cx| this.clear_history(cx))
-                            }),
-                    ),
-                )
+                ),
+            )
         });
         self.history_dialog = Some(dialog);
     }
@@ -11359,7 +11375,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
-                window.try_find_by_label("Clear history").is_some(),
+                window.try_find_by_label("Search requests").is_some(),
                 "the history shortcut opens the dialog"
             );
         })
@@ -11391,7 +11407,11 @@ mod tests {
             window.render_frame(cx);
             window.click("rail-history", cx);
             window.render_frame(cx);
-            assert!(window.try_find_by_label("Clear history").is_some());
+            assert!(window.try_find_by_label("Search requests").is_some());
+            assert!(
+                window.try_find_by_label("Clear history").is_none(),
+                "nothing to clear in an empty history"
+            );
             assert_eq!(
                 console.read(cx).page,
                 Page::Console,
@@ -11420,6 +11440,7 @@ mod tests {
             path: "_cat/health".into(),
             body: None,
             at: 1_700_000_000,
+            count: 1,
         };
         cx.update(|cx| library.update(cx, |library, cx| library.record(entry.clone(), cx)));
         cx.run_until_parked();
@@ -11478,6 +11499,7 @@ mod tests {
             path: "_cat/health".into(),
             body: None,
             at: 1_700_000_001,
+            count: 1,
         };
         cx.update(|cx| library.update(cx, |library, cx| library.record(entry.clone(), cx)));
         cx.run_until_parked();

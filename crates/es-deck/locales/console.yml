@@ -217,6 +217,9 @@ app:
       search_requests:
         en: 'Search requests'
         zh-CN: '搜索请求'
+      history_count:
+        en: '%{count} requests'
+        zh-CN: '%{count} 个请求'
       clear_history:
         en: 'Clear history'
         zh-CN: '清除历史记录'

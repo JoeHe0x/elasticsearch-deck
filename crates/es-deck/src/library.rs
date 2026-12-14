@@ -239,6 +239,7 @@ mod tests {
             path: path.into(),
             body: None,
             at: 0,
+            count: 1,
         }
     }
 

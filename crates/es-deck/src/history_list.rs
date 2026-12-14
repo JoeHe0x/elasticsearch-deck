@@ -12,6 +12,7 @@ use gpui_kit::component::empty::{
 };
 use gpui_kit::component::list::{ListDelegate, ListItem, ListState};
 use gpui_kit::component::{Icon, IndexPath, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 // Available in every build: it observes the row for UI tests when the kit's `test-support`
 // feature is on, and returns the element unchanged otherwise.
 use gpui_kit::base::TestSupportExt as _;
@@ -44,6 +45,11 @@ impl HistoryList {
         self.all = entries.collect();
         self.all.reverse();
         self.refilter();
+    }
+
+    /// How many requests the connection has recorded, whatever the search currently shows.
+    pub fn total(&self) -> usize {
+        self.all.len()
     }
 
     pub fn entry(&self, ix: IndexPath) -> Option<&Entry> {
@@ -101,6 +107,7 @@ impl ListDelegate for HistoryList {
         let theme = cx.theme();
         let (muted, radius) = (theme.muted_foreground, theme.radius);
         let mono = theme.mono_font_family.clone();
+        let mono_count = mono.clone();
         let e = self.shown.get(ix.row)?;
         // The same Postman method colors the title-bar crumb uses, so a row reads as the request
         // it reopens.
@@ -109,6 +116,7 @@ impl ListDelegate for HistoryList {
         let key = format!("{}{}{}{:?}", e.at, e.method, e.path, e.body);
         let (method, path) = (e.method.clone(), e.path.clone());
         let age = age_label(e.at, now_secs());
+        let count = e.count;
         let label = format!("{method} {path}");
         let row = row_id(&key);
         let hovered = self.hovered == Some(ix);
@@ -193,6 +201,17 @@ impl ListDelegate for HistoryList {
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                // Only a repeated request carries a count; a single send is the
+                                // unremarkable case.
+                                .when(count > 1, |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .font_family(mono_count.clone())
+                                            .child(SharedString::from(format!("×{count}"))),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .text_xs()
@@ -310,6 +329,7 @@ mod tests {
             path: path.into(),
             body: None,
             at,
+            count: 1,
         }
     }
 
