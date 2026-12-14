@@ -650,3 +650,20 @@ hide or reshape `_nodes/stats`; a real large cluster and the UI at that size.
   the trailing `，共 %{total} 条`) are kept as separate keys rather than assembled at call sites.
   Not verified: a rendered run of the Chinese interface; the macOS native menu after a switch
   (only compilation and headless tests ran here).
+
+## Hardening and hygiene candidates (2026-12-14, survey, no code yet)
+
+- **Forbid `unsafe` where there is none.** `#![forbid(unsafe_code)]` in `es-dsl-core` and
+  `es-client`.
+- **Workspace lints, measure first.** Candidates: `clippy::unwrap_used` and
+  `clippy::expect_used` for library crates (tests excepted) and `clippy::await_holding_lock`
+  (async requests share state with the UI). Not enabled: the warning count on the current tree
+  has not been measured. Enable through `[workspace.lints]` in the root `Cargo.toml`, one lint
+  per commit.
+- **Fuzzing.** `proptest` over JSON prefixes is already required; add `cargo-fuzz` on the
+  tolerant parser only if the property tests prove too shallow.
+- **Tools to evaluate under the research-first rule:** `cargo-deny` (licences, advisories),
+  `cargo-nextest`, `cargo-machete` (unused dependencies), `cargo-mutants` (test quality for
+  `es-dsl-core`). Licence, maintenance and size are not yet checked for any of them.
+- **Hand-off wording.** A gate that could not run (missing tool, platform limit) is reported as
+  skipped, never as passed.
