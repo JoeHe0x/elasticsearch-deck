@@ -14,6 +14,7 @@ use es_client::saved::{self, Kind, Saved};
 use es_client::{Client, Request};
 use es_dsl_core::Index;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::input::RopeExt as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -1602,6 +1603,25 @@ impl Console {
                 }
             });
         }));
+    }
+
+    /// Moves the caret to the first flagged range after it (wrapping around) and opens that
+    /// diagnostic's message, so the status bar's problem count leads to the details.
+    fn show_next_problem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |state, cx| {
+            let cursor = state.cursor();
+            let Some(entry) = state.diagnostics().and_then(|set| {
+                set.iter()
+                    .find(|entry| entry.range.start > cursor)
+                    .or_else(|| set.iter().next())
+                    .cloned()
+            }) else {
+                return;
+            };
+            let position = state.text().offset_to_position(entry.range.start);
+            state.set_cursor_position(position, window, cx);
+            state.present_diagnostic(entry, cx);
+        });
     }
 
     /// Runs the request under the cursor; a request already in flight is cancelled first.
@@ -5121,14 +5141,22 @@ impl Console {
                     IconName::TriangleAlert,
                 ),
             };
+            // The count alone says nothing about what is wrong: a click takes the user to the
+            // next flagged range and opens its message.
             div()
+                .id("problems-chip")
+                .test_support()
+                .role(Role::Button)
+                .aria_label(text.clone())
                 .flex()
                 .flex_none()
                 .items_center()
                 .gap_1()
+                .cursor_pointer()
                 .text_color(color)
                 .child(Icon::new(icon).xsmall().text_color(color))
                 .child(text)
+                .on_click(cx.listener(|this, _, window, cx| this.show_next_problem(window, cx)))
         });
         // The bar is window chrome: it shares the ground with the gutters instead of introducing
         // a third grey between the panels and the window edge.
@@ -5962,6 +5990,7 @@ impl Render for Console {
                     .gap_1()
                     .px_2()
                     .py_2()
+                    .rounded_t(radius)
                     .border_b_1()
                     .border_color(theme.border)
                     // The field is outside the list, so the arrow into the rows is forwarded: the
@@ -6148,6 +6177,7 @@ impl Render for Console {
                             .min_h_0()
                             .min_w_0()
                             .p_2()
+                            .pl_1()
                             .child(if self.page == Page::Monitoring {
                                 self.render_monitoring(surfaces, cx)
                             } else if self.http.is_some() {
@@ -6900,6 +6930,17 @@ mod tests {
         let shown = cx.update(|cx| editor.read(cx).diagnostics().map(|d| d.len()));
         assert_eq!(shown, Some(1));
         assert_eq!(cx.update(|cx| console.read(cx).problems), Some(1));
+
+        // Clicking the status-bar count leads to the details: the caret lands on the flagged
+        // key and its message opens.
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(0..0, cx));
+            console.update(cx, |this, cx| this.show_next_problem(window, cx));
+        })
+        .unwrap();
+        assert!(cx.update(|cx| editor.read(cx).diagnostic_popover().is_some()));
+        let cursor = cx.update(|cx| editor.read(cx).cursor());
+        assert_eq!(cursor, doc.find("\"nope\"").unwrap());
     }
 
     /// The check that underlines an unknown key flags its row too, and the flag does not outlive
