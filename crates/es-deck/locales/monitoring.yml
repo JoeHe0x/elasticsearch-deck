@@ -150,7 +150,7 @@ app:
         zh-CN: "索引"
       health:
         en: "Health"
-        zh-CN: "运行状况"
+        zh-CN: "健康"
       docs:
         en: "Docs"
         zh-CN: "文档数"
@@ -300,7 +300,7 @@ app:
     health:
       cluster_health:
         en: "Cluster health"
-        zh-CN: "集群运行状况"
+        zh-CN: "集群健康"
       node_stats:
         en: "Node stats"
         zh-CN: "节点统计"
@@ -309,7 +309,7 @@ app:
         zh-CN: "索引统计"
       index_health:
         en: "Index health"
-        zh-CN: "索引运行状况"
+        zh-CN: "索引健康"
       shard_data:
         en: "Shard data"
         zh-CN: "分片数据"
@@ -342,7 +342,7 @@ app:
         zh-CN: "最近 %{span} +%{count}"
       summary_status:
         en: "Cluster health: %{status}"
-        zh-CN: "集群运行状况：%{status}"
+        zh-CN: "集群健康：%{status}"
       summary_nodes:
         en: "%{count} nodes"
         zh-CN: "%{count} 个节点"
@@ -552,7 +552,7 @@ app:
         zh-CN: "本机"
       health:
         en: "Health"
-        zh-CN: "运行状况"
+        zh-CN: "健康"
       saving_locally:
         en: "saving locally"
         zh-CN: "本地保存中"
@@ -712,7 +712,7 @@ app:
         zh-CN: "HTTP 403；此连接需要%{privilege}"
       health_not_json:
         en: "the response was not cluster health JSON"
-        zh-CN: "响应不是集群运行状况的 JSON"
+        zh-CN: "响应不是集群健康的 JSON"
       nodes_not_json:
         en: "the node stats response was not JSON"
         zh-CN: "节点统计响应不是 JSON"
@@ -727,10 +727,10 @@ app:
         zh-CN: "索引统计响应中没有索引"
       index_health_not_json:
         en: "the index health response was not JSON"
-        zh-CN: "索引运行状况响应不是 JSON"
+        zh-CN: "索引健康响应不是 JSON"
       index_health_no_indices:
         en: "the index health response had no indices"
-        zh-CN: "索引运行状况响应中没有索引"
+        zh-CN: "索引健康响应中没有索引"
       last_success:
         en: "; last success %{age}"
         zh-CN: "；上次成功 %{age}"

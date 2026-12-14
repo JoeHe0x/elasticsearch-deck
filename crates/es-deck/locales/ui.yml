@@ -191,7 +191,7 @@ app:
         zh-CN: 任务
       pipelines:
         en: Ingest pipelines
-        zh-CN: 采集管道
+        zh-CN: 摄取管道
     closed:
       en: CLOSED
       zh-CN: 已关闭
@@ -299,7 +299,7 @@ app:
       zh-CN: 未知
     health:
       en: "Health: %{word}"
-      zh-CN: "运行状况：%{word}"
+      zh-CN: "健康：%{word}"
   palette:
     commands:
       en: Commands

@@ -498,7 +498,7 @@ app:
     samples:
       cluster_health:
         en: 'Cluster health'
-        zh-CN: '集群运行状况'
+        zh-CN: '集群健康'
       list_indices:
         en: 'List indices'
         zh-CN: '列出索引'
