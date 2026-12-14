@@ -16,6 +16,7 @@
 //! ```
 //!
 //! `has:` labels must all be offered, `lacks:` labels must not be. `none:` expects no candidates.
+#![allow(clippy::expect_used, reason = "test helpers assert by panicking")]
 
 use std::{fs, path::Path, sync::Arc};
 

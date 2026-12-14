@@ -19,6 +19,14 @@ rust-i18n = "4.2"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
+
+[workspace.lints.clippy]
+# Library crates must not panic on reachable paths (see CLAUDE.md code style).
+unwrap_used = "warn"
+expect_used = "warn"
+# A lock held across an await point can stall the UI thread and the async runtime.
+await_holding_lock = "deny"
+
 # 控制 target 体积：dev 不带调试信息（保留增量编译）。
 # 注意：debug = 0 已是全量关闭，下面的 package."*" 覆盖此时是冗余的；
 # 想保留自己代码的行号回溯就把 debug 改成 "line-tables-only"。

@@ -4,6 +4,7 @@
 //! node identity and paths are replaced, and only the two test indices are kept. The fixtures
 //! are committed so the parser is exercised against response shapes that were not written by
 //! hand. The cluster integration test in `it_cluster.rs` checks the same endpoints live.
+#![allow(clippy::expect_used, reason = "test helpers assert by panicking")]
 
 use es_client::monitoring::{
     HealthStatus, merge_indices, parse_health, parse_index_health, parse_indices_stats,
