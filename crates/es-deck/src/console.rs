@@ -1255,6 +1255,11 @@ impl Console {
         // The filter is a fixed field at the top of the tree, not a search mode behind an icon:
         // filtering is frequent enough that hiding its box behind a toggle costs a click a time.
         let targets = cx.new(|cx| ListState::new(Targets::default(), window, cx));
+        // The tree opens at the console's default width; dragging the splitter reports the rest.
+        targets.update(cx, |list, _| {
+            list.delegate_mut()
+                .set_width(rems(18.0).to_pixels(window.rem_size()), window.rem_size());
+        });
         let tree_filter = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t!("app.console.tree.filter_placeholder").to_string())
@@ -6059,12 +6064,21 @@ impl Render for Console {
                     .child(div().size_full().pr_1().child(targets)),
             );
         }
-        let split = split.on_resize(cx.listener(|this, state: &Entity<ResizableState>, _, cx| {
-            let sizes = state.read(cx).sizes();
-            if sizes.len() > 1 {
-                this.sidebar_width = sizes[0];
-            }
-        }));
+        let split = split.on_resize(cx.listener(
+            |this, state: &Entity<ResizableState>, window, cx| {
+                let sizes = state.read(cx).sizes();
+                if sizes.len() > 1 {
+                    this.sidebar_width = sizes[0];
+                    // Rows drop or restore badges as the tree crosses a width threshold.
+                    let (width, rem) = (sizes[0], window.rem_size());
+                    this.targets.update(cx, |list, cx| {
+                        if list.delegate_mut().set_width(width, rem) {
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        ));
         div()
             .size_full()
             .flex()

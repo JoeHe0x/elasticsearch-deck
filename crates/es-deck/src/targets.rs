@@ -467,6 +467,67 @@ fn health_dot(status: HealthStatus, color: Hsla, id: usize) -> impl IntoElement 
         .tooltip(move |window, cx| Tooltip::new(SharedString::from(tip.clone())).build(window, cx))
 }
 
+/// How much of an index row's metadata fits beside its name at the tree's current width.
+///
+/// The name is what identifies a row, so it keeps its space first and the badges give way in
+/// order of how little they tell at a glance: the size, then the document count. The health dot
+/// is tiny and stays. What is dropped is still in the name's tooltip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowDetail {
+    /// Health, document count and size.
+    Full,
+    /// Health and document count.
+    NoSize,
+    /// Health only.
+    DotOnly,
+}
+
+/// The least width, in rems, a row's name keeps while badges are still drawn.
+const NAME_MIN_WIDTH: f32 = 5.0;
+
+/// Tree width, in rems, from which the size badge fits next to a readable name. These are
+/// budgets for the row's fixed parts (indent, chevron, icon, dot, badges) plus a name of about
+/// ten characters; they are estimates from the row layout, not measurements.
+const SIZE_BADGE_MIN_WIDTH: f32 = 21.0;
+/// Tree width, in rems, from which the document count fits.
+const DOCS_BADGE_MIN_WIDTH: f32 = 16.5;
+
+impl RowDetail {
+    /// The detail a tree `width_rems` wide can carry. An unknown width draws everything.
+    fn for_width(width_rems: Option<f32>) -> Self {
+        match width_rems {
+            Some(w) if w < DOCS_BADGE_MIN_WIDTH => Self::DotOnly,
+            Some(w) if w < SIZE_BADGE_MIN_WIDTH => Self::NoSize,
+            _ => Self::Full,
+        }
+    }
+
+    fn shows_docs(self) -> bool {
+        self != Self::DotOnly
+    }
+
+    fn shows_size(self) -> bool {
+        self == Self::Full
+    }
+}
+
+/// The name's tooltip: the whole name and, when the row has had to drop badges, what they said.
+fn name_tooltip(
+    label: &str,
+    detail: RowDetail,
+    docs: Option<u64>,
+    size: Option<u64>,
+) -> SharedString {
+    let mut lines = vec![label.to_string()];
+    if !detail.shows_docs() {
+        lines.extend(docs.map(|count| t!("app.targets.documents", count = count).to_string()));
+    }
+    if !detail.shows_size() {
+        lines.extend(size.map(format_size));
+    }
+    SharedString::from(lines.join("\n"))
+}
+
 /// How many trailing characters of a long name always stay visible.
 const NAME_TAIL: usize = 10;
 
@@ -776,6 +837,9 @@ pub struct Targets {
     writes_allowed: bool,
     /// Whether the first read of the cluster is still running, which adds a line saying so.
     loading: bool,
+    /// The tree's current width, which decides how many badges a row draws. `None` until the
+    /// console reports one.
+    width: Option<Pixels>,
 }
 
 impl Default for Targets {
@@ -798,6 +862,7 @@ impl Default for Targets {
             menu: None,
             writes_allowed: true,
             loading: false,
+            width: None,
         };
         t.relayout();
         t
@@ -855,6 +920,19 @@ impl Targets {
     /// Gives the console rows a right-click menu and the index rows their expand control.
     pub fn set_menu(&mut self, menu: ConsoleMenu) {
         self.menu = Some(menu);
+    }
+
+    /// Tells the tree how wide it is drawn, so rows can drop badges before they crowd the name.
+    /// Returns whether the detail level changed, so the caller redraws only then.
+    pub fn set_width(&mut self, width: Pixels, rem: Pixels) -> bool {
+        let before = self.row_detail(rem);
+        self.width = Some(width);
+        before != self.row_detail(rem)
+    }
+
+    fn row_detail(&self, rem: Pixels) -> RowDetail {
+        let rem = f32::from(rem);
+        RowDetail::for_width(self.width.filter(|_| rem > 0.0).map(|w| f32::from(w) / rem))
     }
 
     /// Whether the row menus may offer writes. The console also guards the operation itself, so a
@@ -1594,9 +1672,10 @@ impl ListDelegate for Targets {
     fn render_item(
         &mut self,
         ix: IndexPath,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
+        let detail = self.row_detail(window.rem_size());
         let theme = cx.theme();
         let (muted, radius) = (theme.muted_foreground, theme.radius);
         let (glyph, arrow) = (
@@ -1799,12 +1878,13 @@ impl ListDelegate for Targets {
                         // The tail is what tells `…-000001` from `…-000002`, so a name that does
                         // not fit loses its middle: the head is cut with an ellipsis and the
                         // tail stays whole. The whole name is also one hover away.
-                        let tip = SharedString::from(label.clone());
+                        let tip = name_tooltip(&label, detail, docs, size);
                         let (head, tail) = split_name(&label);
                         div()
                             .id(("tree-name", id as usize))
                             .flex_1()
-                            .min_w_0()
+                            // A floor, so a crowded row still names its index.
+                            .min_w(rems(NAME_MIN_WIDTH))
                             .flex()
                             .overflow_hidden()
                             .when(closed, |d| d.text_color(muted))
@@ -1824,7 +1904,7 @@ impl ListDelegate for Targets {
                     })
                     // The document count sits beside the size in the same mono badge treatment,
                     // so the two readings line up down a column.
-                    .children(docs.map(|count| {
+                    .children(docs.filter(|_| detail.shows_docs()).map(|count| {
                         let tip = SharedString::from(
                             t!("app.targets.documents", count = count).to_string(),
                         );
@@ -1840,7 +1920,7 @@ impl ListDelegate for Targets {
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                             .child(format_count(count))
                     }))
-                    .children(size.map(|bytes| {
+                    .children(size.filter(|_| detail.shows_size()).map(|bytes| {
                         div()
                             .flex_none()
                             .px_1()
@@ -2192,6 +2272,45 @@ mod tests {
 
     /// The dot names the status with the localized word; the English locale reads the same as
     /// the value the cluster reports.
+    #[test]
+    fn a_narrow_tree_drops_the_size_badge_before_the_document_count() {
+        let cases = [
+            (None, RowDetail::Full),
+            (Some(30.0), RowDetail::Full),
+            (Some(SIZE_BADGE_MIN_WIDTH), RowDetail::Full),
+            (Some(SIZE_BADGE_MIN_WIDTH - 0.1), RowDetail::NoSize),
+            (Some(DOCS_BADGE_MIN_WIDTH), RowDetail::NoSize),
+            (Some(DOCS_BADGE_MIN_WIDTH - 0.1), RowDetail::DotOnly),
+            (Some(14.0), RowDetail::DotOnly),
+        ];
+        for (width, want) in cases {
+            assert_eq!(RowDetail::for_width(width), want, "width {width:?}");
+        }
+    }
+
+    #[test]
+    fn dropped_badges_move_into_the_name_tooltip() {
+        let full = name_tooltip("logs", RowDetail::Full, Some(33), Some(2048));
+        assert_eq!(full.as_ref(), "logs");
+        let no_size = name_tooltip("logs", RowDetail::NoSize, Some(33), Some(2048));
+        assert_eq!(no_size.as_ref(), "logs\n2.00KB");
+        let dot = name_tooltip("logs", RowDetail::DotOnly, Some(33), Some(2048));
+        assert!(
+            dot.starts_with("logs\n") && dot.ends_with("\n2.00KB"),
+            "{dot}"
+        );
+        assert_eq!(dot.lines().count(), 3);
+    }
+
+    #[test]
+    fn set_width_reports_only_a_change_of_detail() {
+        let (rem, mut t) = (px(16.), Targets::default());
+        assert!(t.set_width(rem * 14.0, rem), "full -> dot only");
+        assert!(!t.set_width(rem * 15.0, rem), "still dot only");
+        assert!(t.set_width(rem * 20.0, rem), "dot only -> no size");
+        assert!(t.set_width(rem * 25.0, rem), "no size -> full");
+    }
+
     #[test]
     fn health_dots_use_the_localized_status_words() {
         assert_eq!(health_text(HealthStatus::Green), "green");
