@@ -31,6 +31,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMen
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -316,8 +317,8 @@ pub fn bind_keys(cx: &mut App) {
         // Scoped to the tree panel, which holds the rows and the filter field: from the filter
         // itself the chord selects its text again instead of reaching the input's own binding.
         KeyBinding::new(FILTER_KEY, FocusTreeFilter, Some(TREE_CONTEXT)),
-        KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new(NEXT_TAB_KEY, NextTab, None),
+        KeyBinding::new(PREVIOUS_TAB_KEY, PreviousTab, None),
         KeyBinding::new(NEW_CONSOLE_KEY, NewConsole, None),
         KeyBinding::new(CLOSE_TAB_KEY, CloseTab, None),
         KeyBinding::new(REOPEN_TAB_KEY, ReopenTab, None),
@@ -398,6 +399,9 @@ pub(crate) const CLOSE_TAB_KEY: &str = "ctrl-w";
 pub(crate) const REOPEN_TAB_KEY: &str = "cmd-shift-t";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const REOPEN_TAB_KEY: &str = "ctrl-shift-t";
+
+const NEXT_TAB_KEY: &str = "ctrl-tab";
+const PREVIOUS_TAB_KEY: &str = "ctrl-shift-tab";
 
 /// How many closed tabs are remembered for reopening.
 const CLOSED_TABS_KEPT: usize = 10;
@@ -3778,74 +3782,176 @@ impl Console {
     }
 
     fn show_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             // The keys come from the strings the bindings were made with, so this list cannot
             // drift from what actually works.
+            let muted = cx.theme().muted_foreground;
+            let border = cx.theme().border;
+            let surfaces = Surfaces::new(cx.theme());
             let line = |keys: &'static str, what: String| {
                 div()
                     .flex()
+                    .w_full()
                     .items_center()
-                    .gap_4()
-                    .child(div().w_48().flex().gap_1().children(key_caps(keys)))
-                    .child(what)
+                    .gap_3()
+                    .py_1p5()
+                    .child(div().flex_1().min_w_0().text_sm().child(what))
+                    .child(div().flex_none().flex().gap_1().children(key_caps(keys)))
             };
-            dialog
-                .title(t!("app.console.dialogs.shortcuts").to_string())
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(line(SEND_KEY, t!("app.console.shortcuts.send").to_string()))
-                        .child(line(
-                            FORMAT_KEY,
-                            t!("app.console.shortcuts.format").to_string(),
-                        ))
-                        .child(line(
+            let group = |id: &'static str,
+                         title: String,
+                         icon: IconName,
+                         rows: Vec<(&'static str, String)>| {
+                let aria_label = title.clone();
+                div()
+                    .id(id)
+                    .test_support()
+                    .aria_label(aria_label)
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(cx.theme().radius_lg)
+                    .border_1()
+                    .border_color(border)
+                    .bg(surfaces.header)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(icon).size_4().text_color(muted))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted)
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .children(rows.into_iter().map(|(keys, what)| line(keys, what))),
+                    )
+                    .into_any_element()
+            };
+            let column = |groups: Vec<AnyElement>| {
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .children(groups)
+            };
+            let left = column(vec![
+                group(
+                    "shortcuts-request",
+                    t!("app.console.shortcuts.groups.request").to_string(),
+                    IconName::Play,
+                    vec![
+                        (SEND_KEY, t!("app.console.shortcuts.send").to_string()),
+                        (FORMAT_KEY, t!("app.console.shortcuts.format").to_string()),
+                        (
+                            COMPLETE_KEY,
+                            t!("app.console.menu.suggest_completions").to_string(),
+                        ),
+                    ],
+                ),
+                group(
+                    "shortcuts-tabs",
+                    t!("app.console.shortcuts.groups.tabs").to_string(),
+                    IconName::SquareTerminal,
+                    vec![
+                        (
                             NEW_CONSOLE_KEY,
                             t!("app.console.shortcuts.new_console").to_string(),
-                        ))
-                        .child(line(
+                        ),
+                        (CLOSE_TAB_KEY, t!("app.menu.close_tab").to_string()),
+                        (
                             REOPEN_TAB_KEY,
                             t!("app.console.shortcuts.reopen_tab").to_string(),
-                        ))
-                        .child(line(
-                            PALETTE_KEY,
-                            t!("app.console.shortcuts.palette").to_string(),
-                        ))
-                        .child(line(
+                        ),
+                        (NEXT_TAB_KEY, t!("app.menu.next_tab").to_string()),
+                        (PREVIOUS_TAB_KEY, t!("app.menu.previous_tab").to_string()),
+                    ],
+                ),
+            ]);
+            let right = column(vec![
+                group(
+                    "shortcuts-navigation",
+                    t!("app.console.shortcuts.groups.navigation").to_string(),
+                    IconName::Keyboard,
+                    vec![
+                        (PALETTE_KEY, t!("app.console.shortcuts.palette").to_string()),
+                        (
                             CONSOLE_PAGE_KEY,
                             t!("app.console.shortcuts.console_page").to_string(),
-                        ))
-                        .child(line(
+                        ),
+                        (
                             MONITORING_PAGE_KEY,
                             t!("app.console.shortcuts.dashboard_page").to_string(),
-                        ))
-                        .child(line(
+                        ),
+                        (
                             HISTORY_PAGE_KEY,
                             t!("app.console.shortcuts.history").to_string(),
-                        ))
-                        .child(line(
+                        ),
+                        (
                             SETTINGS_PAGE_KEY,
                             t!("app.console.shortcuts.settings").to_string(),
-                        ))
-                        .child(line(
-                            HOVER_KEY,
-                            t!("app.console.shortcuts.docs").to_string(),
-                        ))
-                        .child(line(
-                            DOCS_KEY,
-                            t!("app.console.shortcuts.full_docs").to_string(),
-                        ))
-                        .child(line(FOLD_KEY, t!("app.console.shortcuts.fold").to_string()))
-                        .child(line(
-                            UNFOLD_KEY,
-                            t!("app.console.shortcuts.unfold").to_string(),
-                        ))
-                        .child(line(
+                        ),
+                    ],
+                ),
+                group(
+                    "shortcuts-editor",
+                    t!("app.console.shortcuts.groups.editor").to_string(),
+                    IconName::TextAlignStart,
+                    vec![
+                        (HOVER_KEY, t!("app.console.shortcuts.docs").to_string()),
+                        (DOCS_KEY, t!("app.console.shortcuts.full_docs").to_string()),
+                        (FOLD_KEY, t!("app.console.shortcuts.fold").to_string()),
+                        (UNFOLD_KEY, t!("app.console.shortcuts.unfold").to_string()),
+                        (
                             FILTER_KEY,
                             t!("app.console.shortcuts.filter_tree").to_string(),
-                        )),
+                        ),
+                    ],
+                ),
+            ]);
+            dialog
+                .title(t!("app.palette.shortcuts").to_string())
+                .w(rems(52.).to_pixels(window.rem_size()))
+                .child(
+                    div()
+                        .id("shortcuts-panel")
+                        .flex()
+                        .w_full()
+                        .items_start()
+                        .gap_3()
+                        .max_h(rems(30.))
+                        .pr_1()
+                        .overflow_y_scrollbar()
+                        .child(left)
+                        .child(right),
+                )
+                .footer(
+                    DialogFooter::new().child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Kbd::label("Esc"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(t!("app.console.tabs.close")),
+                            ),
+                    ),
                 )
         });
     }
@@ -10579,6 +10685,58 @@ mod tests {
                 window.try_find_by_label("Theme: Dark").is_some(),
                 "the dialog follows the change it made"
             );
+        })
+        .unwrap();
+    }
+
+    /// The shortcuts dialog groups related keys so the list reads as a reference instead of one
+    /// long column, and it includes the tab commands people reach for from the keyboard.
+    #[gpui_kit::test]
+    fn the_shortcuts_dialog_is_grouped_and_covers_tab_navigation(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            console.update(cx, |this, cx| this.show_help(window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            for id in [
+                "shortcuts-request",
+                "shortcuts-tabs",
+                "shortcuts-navigation",
+                "shortcuts-editor",
+            ] {
+                assert!(
+                    window.try_find(id).is_some(),
+                    "the shortcuts dialog is missing the {id} group"
+                );
+            }
+            let request = window.find("shortcuts-request").bounds();
+            let tabs = window.find("shortcuts-tabs").bounds();
+            let navigation = window.find("shortcuts-navigation").bounds();
+            assert!(
+                request.size.width.as_f32() > 300.0,
+                "the cards keep room for their labels, got {}px",
+                request.size.width.as_f32()
+            );
+            assert!(
+                tabs.origin.y > request.origin.y,
+                "the second card stacks under the first"
+            );
+            assert!(
+                navigation.origin.x > request.origin.x + request.size.width,
+                "navigation sits in the right column"
+            );
+            let texts = gpui_kit::base::test_support::texts(window);
+            for keys in ["Ctrl+W", "Ctrl+Tab", "Ctrl+Shift+Tab", "Ctrl+Space"] {
+                assert!(
+                    texts.iter().any(|text| text.text() == keys),
+                    "the shortcuts dialog is missing {keys}"
+                );
+            }
         })
         .unwrap();
     }

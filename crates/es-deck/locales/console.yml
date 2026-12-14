@@ -257,6 +257,19 @@ app:
         en: 'Cancel'
         zh-CN: '取消'
     shortcuts:
+      groups:
+        request:
+          en: 'Request'
+          zh-CN: '请求'
+        tabs:
+          en: 'Tabs'
+          zh-CN: '标签页'
+        navigation:
+          en: 'Navigation'
+          zh-CN: '导航'
+        editor:
+          en: 'Editor'
+          zh-CN: '编辑器'
       send:
         en: 'Send the request at the cursor'
         zh-CN: '发送光标处的请求'
