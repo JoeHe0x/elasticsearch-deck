@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use anyhow::{Context, Result};
 use es_dsl_core::{Index, parse_version};
 use lsp_server::Connection;

@@ -1,4 +1,5 @@
 //! Completion engine core (no UI or network dependencies).
+#![forbid(unsafe_code)]
 
 mod analyze;
 mod candidate;

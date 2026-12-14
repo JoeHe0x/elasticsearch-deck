@@ -1,4 +1,5 @@
 //! LSP adapter over `es-dsl-core`: full-text document sync plus `textDocument/completion`.
+#![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 

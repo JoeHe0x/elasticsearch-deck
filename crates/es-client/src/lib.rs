@@ -2,6 +2,7 @@
 //!
 //! The client owns a small tokio runtime so callers may await from any executor. Every call returns
 //! a [`Task`]; dropping it or calling [`Task::abort`] cancels the in-flight request.
+#![forbid(unsafe_code)]
 
 pub mod browse;
 pub mod catalog;

@@ -3,6 +3,7 @@
 //! Limitations of this cut: only `interface` types and plain-property request bodies are indexed;
 //! `behaviors` / `attachedBehaviors` (e.g. `AdditionalProperty` field-name keys) are ignored,
 //! and generics on `inherits` are dropped. Availability is kept only as `stack.since`.
+#![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
 
