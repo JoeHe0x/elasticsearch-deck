@@ -1787,6 +1787,14 @@ impl ListDelegate for Targets {
                         })
                         .text_color(if closed { muted } else { glyph }),
                     )
+                    // Health is a dot rather than a word: the colour is the glance value and the
+                    // tooltip has the name. It sits next to the name because the name stretches
+                    // to fill the row, which would leave a trailing dot far from what it describes.
+                    .children(
+                        health.map(|status| {
+                            health_dot(status, health_color(status, theme), id as usize)
+                        }),
+                    )
                     .child({
                         // The tail is what tells `…-000001` from `…-000002`, so a name that does
                         // not fit loses its middle: the head is cut with an ellipsis and the
@@ -1814,14 +1822,8 @@ impl ListDelegate for Targets {
                                     .child(SharedString::from(tail.to_string()))
                             }))
                     })
-                    // Health is a dot rather than a word: the colour is the glance value and the
-                    // tooltip has the name. The document count sits beside the size in the same
-                    // mono badge treatment, so the two readings line up down a column.
-                    .children(
-                        health.map(|status| {
-                            health_dot(status, health_color(status, theme), id as usize)
-                        }),
-                    )
+                    // The document count sits beside the size in the same mono badge treatment,
+                    // so the two readings line up down a column.
                     .children(docs.map(|count| {
                         let tip = SharedString::from(
                             t!("app.targets.documents", count = count).to_string(),
