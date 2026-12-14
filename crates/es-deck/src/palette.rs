@@ -16,6 +16,7 @@ use gpui_kit::{ParentElement as _, Styled as _, div};
 use rust_i18n::t;
 
 use crate::console;
+use crate::navigation::Page;
 
 /// What a command row does. One variant per console command the palette offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +34,23 @@ pub enum Cmd {
     Shortcuts,
 }
 
+impl Cmd {
+    /// The command acts on the console: its tabs, tree or request editor. Choosing one from
+    /// another page has to bring the console back first.
+    pub fn needs_console(self) -> bool {
+        match self {
+            Self::Send
+            | Self::Cancel
+            | Self::Format
+            | Self::NewConsole
+            | Self::CloseTab
+            | Self::ReopenTab
+            | Self::ToggleTree => true,
+            Self::History | Self::ToggleReadonly | Self::Settings | Self::Shortcuts => false,
+        }
+    }
+}
+
 /// What a confirmed row stands for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
@@ -43,6 +61,17 @@ pub enum Pick {
     Target(String),
     /// A saved connection, by name.
     Connection(String),
+}
+
+impl Pick {
+    /// Whether showing the result needs the console page.
+    pub fn needs_console(&self) -> bool {
+        match self {
+            Self::Command(cmd) => cmd.needs_console(),
+            Self::Tab(_) | Self::Target(_) => true,
+            Self::Connection(_) => false,
+        }
+    }
 }
 
 /// One row of the palette.
@@ -81,10 +110,15 @@ pub struct Group {
 }
 
 /// What the palette is built from: a snapshot of the console, taken when it opens.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Inputs {
     pub connected: bool,
     pub readonly: bool,
+    /// The page the palette was opened over. Commands that only work in the console are left out
+    /// on every other page instead of being offered and then acting on something hidden.
+    pub page: Page,
+    /// The request editor is the visible document: the console page, not a Data Browser tab.
+    pub editor: bool,
     pub tabs: Vec<String>,
     /// A tab was closed since the connection was opened and can be brought back.
     pub can_reopen: bool,
@@ -96,76 +130,106 @@ pub struct Inputs {
     pub connection: Option<String>,
 }
 
+impl Default for Inputs {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            readonly: false,
+            page: Page::Console,
+            editor: true,
+            tabs: Vec::new(),
+            can_reopen: false,
+            active_tab: String::new(),
+            targets: Vec::new(),
+            connections: Vec::new(),
+            connection: None,
+        }
+    }
+}
+
 /// The groups in display order; a group with no rows is left out, so the coordinates the kit
 /// reports are positions in this list and nothing else.
 pub fn groups(inputs: &Inputs) -> Vec<Group> {
     let live = inputs.connected;
-    let commands = vec![
-        (
-            Row::new(
-                t!("app.palette.send"),
-                IconName::Play,
-                Pick::Command(Cmd::Send),
+    let mut commands: Vec<(Row, Option<&'static str>, bool)> = Vec::new();
+    // Request commands need the editor in front of the user. The console page can be showing a
+    // Data Browser, where they have no document to act on; every other page hides the console
+    // entirely.
+    if inputs.editor {
+        commands.extend([
+            (
+                Row::new(
+                    t!("app.palette.send"),
+                    IconName::Play,
+                    Pick::Command(Cmd::Send),
+                ),
+                Some(console::SEND_KEY),
+                !live,
             ),
-            Some(console::SEND_KEY),
-            !live,
-        ),
-        (
-            Row::new(
-                t!("app.palette.cancel"),
-                IconName::X,
-                Pick::Command(Cmd::Cancel),
+            (
+                Row::new(
+                    t!("app.palette.cancel"),
+                    IconName::X,
+                    Pick::Command(Cmd::Cancel),
+                ),
+                None,
+                !live,
             ),
-            None,
-            !live,
-        ),
-        (
-            Row::new(
-                t!("app.palette.format"),
-                IconName::TextAlignStart,
-                Pick::Command(Cmd::Format),
+            (
+                Row::new(
+                    t!("app.palette.format"),
+                    IconName::TextAlignStart,
+                    Pick::Command(Cmd::Format),
+                ),
+                Some(console::FORMAT_KEY),
+                !live,
             ),
-            Some(console::FORMAT_KEY),
-            !live,
-        ),
-        (
-            Row::new(
-                t!("app.menu.new_console"),
-                IconName::Plus,
-                Pick::Command(Cmd::NewConsole),
+        ]);
+    }
+    // The tab strip and tree only exist on the console page.
+    if inputs.page == Page::Console {
+        commands.extend([
+            (
+                Row::new(
+                    t!("app.menu.new_console"),
+                    IconName::Plus,
+                    Pick::Command(Cmd::NewConsole),
+                ),
+                Some(console::NEW_CONSOLE_KEY),
+                !live,
             ),
-            Some(console::NEW_CONSOLE_KEY),
-            !live,
-        ),
-        (
-            Row::new(
-                t!("app.menu.close_tab"),
-                IconName::Close,
-                Pick::Command(Cmd::CloseTab),
+            (
+                Row::new(
+                    t!("app.menu.close_tab"),
+                    IconName::Close,
+                    Pick::Command(Cmd::CloseTab),
+                ),
+                Some(console::CLOSE_TAB_KEY),
+                // The last tab stays, so with one there is nothing to close.
+                !live || inputs.tabs.len() < 2,
             ),
-            Some(console::CLOSE_TAB_KEY),
-            // The last tab stays, so with one there is nothing to close.
-            !live || inputs.tabs.len() < 2,
-        ),
-        (
-            Row::new(
-                t!("app.menu.reopen_closed_tab"),
-                IconName::Undo2,
-                Pick::Command(Cmd::ReopenTab),
+            (
+                Row::new(
+                    t!("app.menu.reopen_closed_tab"),
+                    IconName::Undo2,
+                    Pick::Command(Cmd::ReopenTab),
+                ),
+                Some(console::REOPEN_TAB_KEY),
+                !live || !inputs.can_reopen,
             ),
-            Some(console::REOPEN_TAB_KEY),
-            !live || !inputs.can_reopen,
+        ]);
+    }
+    commands.push((
+        Row::new(
+            t!("app.palette.history"),
+            IconName::Clock,
+            Pick::Command(Cmd::History),
         ),
-        (
-            Row::new(
-                t!("app.palette.history"),
-                IconName::Clock,
-                Pick::Command(Cmd::History),
-            ),
-            None,
-            !live,
-        ),
-        (
+        None,
+        !live,
+    ));
+    if inputs.page == Page::Console {
+        commands.push((
             Row::new(
                 t!("app.menu.toggle_tree"),
                 IconName::PanelLeft,
@@ -173,7 +237,9 @@ pub fn groups(inputs: &Inputs) -> Vec<Group> {
             ),
             None,
             !live,
-        ),
+        ));
+    }
+    commands.extend([
         (
             // Named for what it will do, like the toolbar button's tooltip.
             if inputs.readonly {
@@ -210,7 +276,7 @@ pub fn groups(inputs: &Inputs) -> Vec<Group> {
             None,
             false,
         ),
-    ];
+    ]);
     let commands: Vec<Row> = commands
         .into_iter()
         .map(|(mut row, keys, disabled)| {
@@ -346,11 +412,14 @@ mod tests {
     }
 
     fn find<'a>(groups: &'a [Group], pick: &Pick) -> &'a Row {
+        try_find(groups, pick).unwrap()
+    }
+
+    fn try_find<'a>(groups: &'a [Group], pick: &Pick) -> Option<&'a Row> {
         groups
             .iter()
             .flat_map(|g| &g.rows)
             .find(|r| &r.pick == pick)
-            .unwrap()
     }
 
     #[test]
@@ -425,6 +494,71 @@ mod tests {
             ..Inputs::default()
         });
         assert!(find(&g, &Pick::Command(Cmd::ReopenTab)).disabled);
+    }
+
+    #[test]
+    fn the_dashboard_leaves_out_console_commands_but_keeps_global_ones() {
+        let g = groups(&Inputs {
+            page: Page::Monitoring,
+            editor: false,
+            ..connected()
+        });
+        for cmd in [
+            Cmd::Send,
+            Cmd::Cancel,
+            Cmd::Format,
+            Cmd::NewConsole,
+            Cmd::CloseTab,
+            Cmd::ReopenTab,
+            Cmd::ToggleTree,
+        ] {
+            assert!(
+                try_find(&g, &Pick::Command(cmd)).is_none(),
+                "{cmd:?} acts on the hidden console"
+            );
+        }
+        for cmd in [
+            Cmd::History,
+            Cmd::ToggleReadonly,
+            Cmd::Settings,
+            Cmd::Shortcuts,
+        ] {
+            assert!(
+                try_find(&g, &Pick::Command(cmd)).is_some(),
+                "{cmd:?} is window-level and stays reachable"
+            );
+        }
+        // Tabs and targets stay: choosing one is how the palette switches back to the console.
+        assert!(find(&g, &Pick::Tab(1)).current);
+        assert!(find(&g, &Pick::Target("logs".into())).pick.needs_console());
+        assert!(!Pick::Command(Cmd::Settings).needs_console());
+    }
+
+    #[test]
+    fn a_data_browser_hides_the_request_commands_but_keeps_console_navigation() {
+        let g = groups(&Inputs {
+            editor: false,
+            ..connected()
+        });
+        for cmd in [Cmd::Send, Cmd::Cancel, Cmd::Format] {
+            assert!(
+                try_find(&g, &Pick::Command(cmd)).is_none(),
+                "{cmd:?} has no request document to act on"
+            );
+        }
+        for cmd in [
+            Cmd::NewConsole,
+            Cmd::CloseTab,
+            Cmd::ReopenTab,
+            Cmd::History,
+            Cmd::ToggleTree,
+            Cmd::ToggleReadonly,
+        ] {
+            assert!(
+                try_find(&g, &Pick::Command(cmd)).is_some(),
+                "{cmd:?} still applies while a browser is shown"
+            );
+        }
     }
 
     #[test]

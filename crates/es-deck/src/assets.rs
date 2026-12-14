@@ -175,6 +175,7 @@ mod tests {
                 targets: vec![("logs".into(), false), ("logs-current".into(), true)],
                 connections: vec!["dev".into()],
                 connection: Some("dev".into()),
+                ..Inputs::default()
             };
             icons.extend(
                 groups(&inputs)

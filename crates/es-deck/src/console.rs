@@ -3647,6 +3647,10 @@ impl Console {
         let inputs = palette::Inputs {
             connected,
             readonly: self.readonly,
+            page: self.page,
+            // A Data Browser fills the console page without a request editor; its keys are not
+            // the console's either.
+            editor: self.page == Page::Console && !self.browsers.contains_key(&self.active),
             tabs: self.tabs.clone(),
             can_reopen: !self.closed_tabs.is_empty(),
             active_tab: self.active.clone(),
@@ -3719,6 +3723,12 @@ impl Console {
     /// keys reach.
     fn run_pick(&mut self, pick: palette::Pick, window: &mut Window, cx: &mut Context<Self>) {
         use palette::{Cmd, Pick};
+        // The palette is window-level and stays open across a page switch. A row that needs the
+        // console brings it back first, so the result is visible instead of landing in a hidden
+        // tab. Tabs and targets do this too: they are how the palette doubles as a switcher.
+        if pick.needs_console() && self.page != Page::Console {
+            self.show_page(Page::Console, window, cx);
+        }
         match pick {
             Pick::Command(cmd) => match cmd {
                 Cmd::Send => self.send(window, cx),
@@ -10369,6 +10379,83 @@ mod tests {
         cx.simulate_keystrokes(window, "enter");
         cx.run_until_parked();
         cx.update(|cx| assert_eq!(console.read(cx).sidebar_open, open_before));
+    }
+
+    /// The palette is window-level, but its console commands are not: on the Dashboard there is
+    /// no request or tab strip for Send, Format or Toggle tree to act on, so they are not offered.
+    #[gpui_kit::test]
+    fn the_dashboard_palette_omits_console_commands(cx: &mut TestAppContext) {
+        // Opening the Dashboard starts its sampling requests on the HTTP client's thread.
+        cx.executor().allow_parking();
+        let (window, console) = console_window(cx);
+        cx.update(bind_keys);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            console.update(cx, |this, cx| this.show_page(Page::Monitoring, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| console.read(cx).page),
+            Page::Monitoring,
+            "the Dashboard is the page the palette opens over"
+        );
+        cx.simulate_keystrokes(window, PALETTE_KEY);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find_by_label("History…").is_some(),
+                "the palette itself still opens"
+            );
+            assert!(
+                window.try_find_by_label("Toggle tree").is_none(),
+                "console commands are left out on the Dashboard"
+            );
+            assert!(
+                window.try_find_by_label("Send request").is_none(),
+                "there is no request to send from the Dashboard"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The palette doubles as a tab switcher. A tab picked while the Dashboard is shown has to
+    /// bring the console back, or the choice would change something the user cannot see.
+    #[gpui_kit::test]
+    fn choosing_a_tab_from_the_dashboard_returns_to_the_console(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (window, console) = console_window(cx);
+        cx.update(bind_keys);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            console.update(cx, |this, cx| this.new_console(cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| console.read(cx).active.clone()), "Console 1");
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| this.show_page(Page::Monitoring, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(window, PALETTE_KEY);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window, "d e f a u l t enter");
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert_eq!(
+                console.page,
+                Page::Console,
+                "the picked tab is shown, not changed behind the Dashboard"
+            );
+            assert_eq!(console.active, "Default");
+        });
     }
 
     /// Settings opens from its command, reads the console's current choice, and writes the next
