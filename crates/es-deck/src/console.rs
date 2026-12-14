@@ -2176,6 +2176,11 @@ impl Console {
 
     /// Opens the Data Browser of an index or alias, or switches to the one already open.
     fn open_browser(&mut self, target: String, cx: &mut Context<Self>) {
+        // A closed index has no Data Browser: its document APIs answer 400 until it is reopened.
+        // Every entry point funnels here, so a hidden menu item is not the only guard.
+        if self.targets.read(cx).delegate().is_closed_index(&target) {
+            return;
+        }
         let key = browser_key(&target);
         if self.browsers.contains_key(&key) {
             self.activate_browser(key, cx);
@@ -3432,6 +3437,8 @@ impl Console {
                 targets
                     .rows(folder)
                     .iter()
+                    // A closed index cannot back a Data Browser, so do not offer it as a target.
+                    .filter(|row| folder != Folder::Indices || !row.closed)
                     .map(|r| (r.label.clone(), alias))
                     .collect::<Vec<_>>()
             };
@@ -6699,6 +6706,43 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             assert!(library.read(cx).console("c1", "table:logs").is_none());
+        });
+    }
+
+    /// A closed index must not get a Data Browser: its document APIs answer 400 until it is
+    /// reopened. The tree row, palette and shortcut all call `open_browser`.
+    #[gpui_kit::test]
+    fn a_closed_index_does_not_open_a_data_browser(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        attach_cluster(cx, &console);
+        let targets = cx.update(|cx| console.read(cx).targets.clone());
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            targets.update(cx, |list, cx| {
+                list.delegate_mut().set(
+                    Folder::Indices,
+                    vec![Row {
+                        label: "closed".into(),
+                        text: "GET closed/_search".into(),
+                        closed: true,
+                        ..Default::default()
+                    }],
+                );
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.update(|cx| {
+            console.update(cx, |this, cx| this.open_browser("closed".into(), cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let console = console.read(cx);
+            assert!(console.browsers.is_empty(), "no Data Browser is created");
+            assert!(
+                !console.tabs.iter().any(|tab| tab == &browser_key("closed")),
+                "no tab is added for the closed index"
+            );
         });
     }
 

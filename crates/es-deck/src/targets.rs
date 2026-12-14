@@ -836,6 +836,14 @@ impl Targets {
         &self.all[folder.slot()]
     }
 
+    /// Whether `name` is a closed index. Its document APIs answer 400 until it is reopened, so
+    /// the row has no Data Browser.
+    pub fn is_closed_index(&self, name: &str) -> bool {
+        self.all[Folder::Indices.slot()]
+            .iter()
+            .any(|row| row.closed && row.label == name)
+    }
+
     /// Gives the console rows a right-click menu and the index rows their expand control.
     pub fn set_menu(&mut self, menu: ConsoleMenu) {
         self.menu = Some(menu);
@@ -1383,8 +1391,11 @@ fn target_menu(
         aliases,
         writes_allowed,
     } = row;
-    let mut popup = popup
-        .item(
+    let mut popup = popup;
+    // A closed index cannot back a Data Browser: its document APIs answer 400 until it is
+    // reopened. Offer the request in the REST console instead.
+    if folder != Folder::Indices || !closed {
+        popup = popup.item(
             PopupMenuItem::new("Open in Data Browser")
                 .icon(IconName::Table2)
                 .action(Box::new(OpenInDataBrowser))
@@ -1393,17 +1404,18 @@ fn target_menu(
                     ConsoleOp::OpenBrowser,
                     label.clone(),
                 )),
-        )
-        .item(
-            PopupMenuItem::new("Open in REST Console")
-                .icon(IconName::SquareTerminal)
-                .action(Box::new(OpenInRestConsole))
-                .on_click(op_handler(
-                    menu.clone(),
-                    ConsoleOp::OpenConsole,
-                    label.clone(),
-                )),
         );
+    }
+    let mut popup = popup.item(
+        PopupMenuItem::new("Open in REST Console")
+            .icon(IconName::SquareTerminal)
+            .action(Box::new(OpenInRestConsole))
+            .on_click(op_handler(
+                menu.clone(),
+                ConsoleOp::OpenConsole,
+                label.clone(),
+            )),
+    );
     // A closed index has no readable mapping, so the row does not offer to show one.
     if folder == Folder::Aliases || folder == Folder::DataStreams || !closed {
         popup = popup.separator().item(
@@ -2638,6 +2650,24 @@ mod tests {
             .count();
         assert_eq!(headers, 1);
         assert_eq!(t.lines.len(), 1 + 1 + 2 + 1 + 3);
+    }
+
+    #[test]
+    fn only_a_closed_index_row_is_not_browsable() {
+        let mut t = Targets::default();
+        t.set(
+            Folder::Indices,
+            vec![
+                row("open"),
+                Row {
+                    closed: true,
+                    ..row("closed")
+                },
+            ],
+        );
+        assert!(!t.is_closed_index("open"));
+        assert!(t.is_closed_index("closed"));
+        assert!(!t.is_closed_index("missing"));
     }
 
     /// The rows shown under an expanded index, as (label, depth, open).
