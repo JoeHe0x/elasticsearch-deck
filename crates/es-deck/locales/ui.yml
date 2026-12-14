@@ -35,6 +35,15 @@ app:
     theme_dark:
       en: Dark
       zh-CN: 深色
+    color_theme:
+      en: Color theme
+      zh-CN: 配色方案
+    color_theme_default:
+      en: Default
+      zh-CN: 默认
+    color_theme_description:
+      en: Choosing a color theme also switches to its light or dark mode.
+      zh-CN: 选择配色方案会同时切换到它对应的浅色或深色模式。
     language:
       en: Language
       zh-CN: 语言

@@ -31,6 +31,7 @@ mod surface;
 mod targets;
 #[cfg(test)]
 mod test_support;
+mod themes;
 #[cfg(windows)]
 mod tray;
 

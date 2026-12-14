@@ -13,18 +13,22 @@ use rust_i18n::t;
 use crate::appearance::Pref;
 use crate::console::Console;
 use crate::language::Language;
+use crate::themes;
+
+/// The dropdown value that means no bundled theme.
+const DEFAULT_COLOR_THEME: &str = "default";
 
 /// Opens Settings as a dialog. The console owns the values; the console is behind a weak handle
 /// because the dialog can outlive it while it closes.
 pub fn show(console: WeakEntity<Console>, window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, move |dialog, window, _| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         dialog
             .title(t!("app.settings.title").to_string())
             .w(rems(52.).to_pixels(window.rem_size()))
             .child(
                 div().h(rems(30.)).child(
                     Settings::new("settings")
-                        .page(appearance_page(console.clone()))
+                        .page(appearance_page(console.clone(), cx))
                         .page(language_page(console.clone())),
                 ),
             )
@@ -74,9 +78,22 @@ fn language_page(console: WeakEntity<Console>) -> SettingPage {
         )
 }
 
-fn appearance_page(console: WeakEntity<Console>) -> SettingPage {
+fn appearance_page(console: WeakEntity<Console>, cx: &App) -> SettingPage {
     let read = console.clone();
-    let write = console;
+    let write = console.clone();
+    let color_read = console.clone();
+    let color_write = console;
+    // The default entry first, then the bundled themes. Its key cannot clash: the bundled themes'
+    // names are never "default".
+    let mut color_options = vec![(
+        SharedString::from(DEFAULT_COLOR_THEME),
+        SharedString::from(t!("app.settings.color_theme_default").to_string()),
+    )];
+    color_options.extend(
+        themes::choices(cx)
+            .into_iter()
+            .map(|(name, _)| (name.clone(), name)),
+    );
     SettingPage::new(t!("app.settings.appearance").to_string())
         .icon(IconName::Palette)
         .description(t!("app.settings.appearance_description").to_string())
@@ -113,6 +130,33 @@ fn appearance_page(console: WeakEntity<Console>) -> SettingPage {
                         .default_value(Pref::System.key()),
                     )
                     .description(t!("app.settings.theme_description").to_string()),
+                )
+                .item(
+                    SettingItem::new(
+                        t!("app.settings.color_theme").to_string(),
+                        SettingField::dropdown(
+                            color_options,
+                            move |cx: &App| {
+                                color_read
+                                    .read_with(cx, |console, _| console.color_theme().cloned())
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| SharedString::from(DEFAULT_COLOR_THEME))
+                            },
+                            move |value: SharedString, cx: &mut App| {
+                                let _ = color_write.update(cx, |console, cx| {
+                                    if value == DEFAULT_COLOR_THEME {
+                                        let pref = console.appearance();
+                                        console.set_theme(pref, None, cx);
+                                    } else {
+                                        console.set_color_theme(value, None, cx);
+                                    }
+                                });
+                            },
+                        )
+                        .default_value(DEFAULT_COLOR_THEME),
+                    )
+                    .description(t!("app.settings.color_theme_description").to_string()),
                 ),
         )
 }

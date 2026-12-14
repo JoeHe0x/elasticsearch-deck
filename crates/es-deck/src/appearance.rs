@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use gpui_kit::component::highlighter::ThemeStyle;
 use gpui_kit::component::scroll::ScrollbarMode;
-use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, Window, px, rgb};
+use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
+use gpui_kit::{App, Hsla, SharedString, Window, px, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::fonts;
@@ -68,13 +68,33 @@ impl Pref {
     }
 }
 
-/// Applies `pref`, then the look the rest of the app expects: the bundled fonts, the radii the kit
-/// resets on every theme load, the island surfaces, and scrollbars that show a long response has more.
-pub fn apply(pref: Pref, window: Option<&mut Window>, cx: &mut App) {
-    match pref {
-        Pref::System => Theme::sync_system_appearance(window, cx),
-        Pref::Light => Theme::change(ThemeMode::Light, window, cx),
-        Pref::Dark => Theme::change(ThemeMode::Dark, window, cx),
+/// Applies `pref` and the bundled color theme `color` (the kit's default when `None` or unknown),
+/// then the look the rest of the app expects: the bundled fonts, the radii the kit resets on every
+/// theme load, the island surfaces, and scrollbars that show a long response has more.
+///
+/// A named theme carries its own mode, so it wins over `pref`. Its text color, chart hues and
+/// punctuation are the theme author's choices, so only the default theme gets the app's own.
+pub fn apply(pref: Pref, color: Option<&SharedString>, window: Option<&mut Window>, cx: &mut App) {
+    let named = color.and_then(|name| ThemeRegistry::global(cx).themes().get(name).cloned());
+    let custom = named.is_some();
+    match named {
+        Some(config) => Theme::update(cx, |theme| theme.apply_config(&config)),
+        None => {
+            match pref {
+                Pref::System => Theme::sync_system_appearance(window, cx),
+                Pref::Light => Theme::change(ThemeMode::Light, window, cx),
+                Pref::Dark => Theme::change(ThemeMode::Dark, window, cx),
+            }
+            // `change` keeps whichever theme the mode slot holds, so a theme chosen earlier would
+            // survive being unchosen; put the kit's default back in the slot in use.
+            let registry = ThemeRegistry::global(cx);
+            let default = if Theme::global(cx).is_dark() {
+                registry.default_dark_theme().clone()
+            } else {
+                registry.default_light_theme().clone()
+            };
+            Theme::update(cx, |theme| theme.apply_config(&default));
+        }
     }
     Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
     let families = fonts::families(cx);
@@ -92,15 +112,19 @@ pub fn apply(pref: Pref, window: Option<&mut Window>, cx: &mut App) {
         // The kit's chart_1..5 are five lightness steps of the same blue, so a band of metrics
         // reads as one colour. Point them at the first five metric hues; the latency charts ask
         // `chart_tone` for their own two.
-        theme.chart_1 = chart_tone(0, dark);
-        theme.chart_2 = chart_tone(1, dark);
-        theme.chart_3 = chart_tone(2, dark);
-        theme.chart_4 = chart_tone(3, dark);
-        theme.chart_5 = chart_tone(4, dark);
+        if !custom {
+            theme.chart_1 = chart_tone(0, dark);
+            theme.chart_2 = chart_tone(1, dark);
+            theme.chart_3 = chart_tone(2, dark);
+            theme.chart_4 = chart_tone(3, dark);
+            theme.chart_5 = chart_tone(4, dark);
+        }
         // The kit's primary text is neutral-50 / neutral-950: nearly pure white or black. At that
         // contrast every row, cell and key is equally loud and strokes bloom against the ground,
         // so nothing leads. One step softer, with `muted_foreground` below it, gives the tiers.
-        theme.foreground = rgb(if dark { TEXT_DARK } else { TEXT_LIGHT }).into();
+        if !custom {
+            theme.foreground = rgb(if dark { TEXT_DARK } else { TEXT_LIGHT }).into();
+        }
         // The kit's default row line and stripe are indistinguishable from the panel (measured:
         // the same RGB), so rows were separated by padding alone.
         theme.tokens.table_row_border = theme.foreground.opacity(0.08).into();
@@ -130,7 +154,7 @@ pub fn apply(pref: Pref, window: Option<&mut Window>, cx: &mut App) {
         highlight.style.editor_active_line = Some(surfaces.header);
         // Braces, colons and commas are structure, not content. At full text brightness they
         // compete with the keys and values the highlight colors are meant to lead with.
-        if let Some(style) = punctuation_style(dark) {
+        if let Some(style) = punctuation_style(dark).filter(|_| !custom) {
             let syntax = &mut highlight.style.syntax;
             syntax.punctuation = Some(style);
             syntax.punctuation_bracket = Some(style);

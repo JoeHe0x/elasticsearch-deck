@@ -78,6 +78,7 @@ use crate::targets::{
     ConsoleOp, FieldRow, Folder, Group, OpenInDataBrowser, OpenInRestConsole, Row, Targets,
     field_icon, field_insertion, search_text,
 };
+use crate::themes;
 use es_dsl_core::Token;
 
 /// How often a connected console re-reads cluster metadata for targets it has not seen yet.
@@ -1028,6 +1029,10 @@ pub struct Console {
     theme: Pref,
     /// Where the choice is remembered, next to the other config files.
     appearance_file: PathBuf,
+    /// The bundled color theme the user chose, or `None` for the kit's default light/dark.
+    color_theme: Option<SharedString>,
+    /// Where the color theme is remembered.
+    color_theme_file: PathBuf,
     /// The interface language the user chose; menus and translated labels rebuild from it.
     language: Language,
     /// Where the choice is remembered, next to the other config files.
@@ -1373,10 +1378,13 @@ impl Console {
         // and, while it is `System`, on every change.
         let appearance_file = connections.with_file_name("appearance.json");
         let theme = Pref::load(&appearance_file);
-        appearance::apply(theme, Some(window), cx);
+        let color_theme_file = connections.with_file_name("color_theme.json");
+        themes::register(cx);
+        let color_theme = themes::load(&color_theme_file);
+        appearance::apply(theme, color_theme.as_ref(), Some(window), cx);
         cx.observe_window_appearance(window, |this, window, cx| {
-            if this.theme == Pref::System {
-                appearance::apply(this.theme, Some(window), cx);
+            if this.theme == Pref::System && this.color_theme.is_none() {
+                appearance::apply(this.theme, None, Some(window), cx);
             }
         })
         .detach();
@@ -1470,6 +1478,8 @@ impl Console {
             readonly: false,
             theme,
             appearance_file,
+            color_theme,
+            color_theme_file,
             language,
             language_file,
             problems: None,
@@ -2633,14 +2643,57 @@ impl Console {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.theme == pref {
+        if self.theme == pref && self.color_theme.is_none() {
             return;
         }
         self.theme = pref;
-        appearance::apply(pref, window, cx);
+        // Picking a mode puts the kit's default for it back: a named theme has a mode of its own.
+        self.color_theme = None;
+        appearance::apply(pref, None, window, cx);
+        let color_path = self.color_theme_file.clone();
+        cx.background_spawn(async move { themes::save(&color_path, None) })
+            .detach();
         let path = self.appearance_file.clone();
         cx.background_spawn(async move { pref.save(&path) })
             .detach();
+        cx.notify();
+    }
+
+    /// The bundled color theme currently applied, if any; the Settings page shows it.
+    pub(crate) fn color_theme(&self) -> Option<&SharedString> {
+        self.color_theme.as_ref()
+    }
+
+    /// Applies and remembers a bundled color theme. Its mode becomes the remembered appearance, so
+    /// the Theme field never shows "Follow system" over a dark palette.
+    pub(crate) fn set_color_theme(
+        &mut self,
+        name: SharedString,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(config) = gpui_kit::component::ThemeRegistry::global(cx)
+            .themes()
+            .get(&name)
+            .cloned()
+        else {
+            return;
+        };
+        let pref = if config.mode.is_dark() {
+            Pref::Dark
+        } else {
+            Pref::Light
+        };
+        self.theme = pref;
+        self.color_theme = Some(name.clone());
+        appearance::apply(pref, Some(&name), window, cx);
+        let (appearance_path, color_path) =
+            (self.appearance_file.clone(), self.color_theme_file.clone());
+        cx.background_spawn(async move {
+            pref.save(&appearance_path);
+            themes::save(&color_path, Some(&name));
+        })
+        .detach();
         cx.notify();
     }
 
@@ -10552,6 +10605,48 @@ mod tests {
         cx.update(|cx| assert_eq!(console.read(cx).theme, Pref::System));
     }
 
+    /// A bundled color theme applies with its own mode, is remembered, and choosing a mode again
+    /// puts the kit's default back instead of leaving the theme in the slot.
+    #[gpui_kit::test]
+    fn choosing_a_color_theme_applies_and_remembers_it(cx: &mut TestAppContext) {
+        let (window, console) = console_window_at(
+            cx,
+            std::env::temp_dir()
+                .join(format!("esdeck-color-theme-{}", std::process::id()))
+                .join("connections.json"),
+        );
+        let path = cx.update(|cx| console.read(cx).color_theme_file.clone());
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| {
+                this.set_color_theme("Tokyo Night".into(), Some(window), cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cx.theme().mode, ThemeMode::Dark);
+            assert_eq!(cx.theme().theme_name().as_ref(), "Tokyo Night");
+            assert_eq!(console.read(cx).appearance(), Pref::Dark);
+        });
+        for _ in 0..500 {
+            if themes::load(&path).is_some() {
+                break;
+            }
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(themes::load(&path).as_deref(), Some("Tokyo Night"));
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| this.set_theme(Pref::Dark, Some(window), cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cx.theme().theme_name().as_ref(), "Default Dark");
+            assert!(console.read(cx).color_theme().is_none());
+        });
+    }
+
     /// The mode `pref` should produce in a headless window, which is light.
     fn mode(pref: Pref) -> ThemeMode {
         match pref {
@@ -10738,8 +10833,8 @@ mod tests {
                 window.try_find_by_label("Theme: Follow system").is_some(),
                 "the field shows the console's choice"
             );
-            // The field's dropdown button; the page has only this one.
-            window.click("btn", cx);
+            // The first field is Theme; the color theme dropdown below it has a button of its own.
+            window.within("item-0").click("btn", cx);
         })
         .unwrap();
         cx.run_until_parked();
