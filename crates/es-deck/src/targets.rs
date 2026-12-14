@@ -9,7 +9,8 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, Theme};
+use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -170,39 +171,6 @@ pub struct Row {
 /// How many aliases the line under an index names before the rest collapse into `+N`.
 const ALIASES_SHOWN: usize = 3;
 
-/// The tree's ink: a blue navigation layer over the panel, with near-primary text. The kit's
-/// muted grey is deliberately absent; hierarchy comes from weight, tint and icon colour instead.
-#[derive(Clone, Copy)]
-struct TreeInk {
-    text: Hsla,
-    secondary: Hsla,
-    accent: Hsla,
-    icon: Hsla,
-    chevron: Hsla,
-    rule: Hsla,
-    wash: Hsla,
-    hover: Hsla,
-    closed: Hsla,
-}
-
-impl TreeInk {
-    fn new(theme: &Theme) -> Self {
-        let dark = theme.is_dark();
-        let accent = theme.blue;
-        Self {
-            text: theme.foreground,
-            secondary: theme.secondary_foreground,
-            accent,
-            icon: accent.opacity(0.9),
-            chevron: accent.opacity(0.65),
-            rule: accent.opacity(if dark { 0.22 } else { 0.14 }),
-            wash: accent.opacity(if dark { 0.16 } else { 0.09 }),
-            hover: accent.opacity(if dark { 0.12 } else { 0.08 }),
-            closed: theme.warning,
-        }
-    }
-}
-
 /// What the alias line's tooltip lists: every alias of the index on its own line, since the line
 /// itself names only the first few.
 fn alias_tooltip(aliases: &[String]) -> String {
@@ -215,7 +183,8 @@ struct AliasLine<'a> {
     index: &'a str,
     aliases: &'a [String],
     radius: Pixels,
-    ink: TreeInk,
+    glyph: Hsla,
+    muted: Hsla,
     /// Runs a chip's commands. Without it the chips are plain tags.
     menu: Option<ConsoleMenu>,
     writes_allowed: bool,
@@ -232,7 +201,8 @@ fn alias_line(line: AliasLine<'_>) -> impl IntoElement {
         index,
         aliases,
         radius,
-        ink,
+        glyph,
+        muted,
         menu,
         writes_allowed,
     } = line;
@@ -241,7 +211,7 @@ fn alias_line(line: AliasLine<'_>) -> impl IntoElement {
     let chips = aliases
         .iter()
         .take(ALIASES_SHOWN)
-        .map(move |alias| alias_chip(index, alias, radius, ink, menu.clone(), writes_allowed));
+        .map(move |alias| alias_chip(index, alias, radius, muted, menu.clone(), writes_allowed));
     div()
         .id(("tree-aliases", id))
         .test_support()
@@ -264,7 +234,7 @@ fn alias_line(line: AliasLine<'_>) -> impl IntoElement {
         .min_w_0()
         .overflow_hidden()
         .child(div().size_4().flex_none())
-        .child(tree_icon(IconName::Link2).text_color(ink.accent))
+        .child(tree_icon(IconName::Link2).text_color(glyph))
         .child(
             div()
                 .flex_1()
@@ -279,8 +249,6 @@ fn alias_line(line: AliasLine<'_>) -> impl IntoElement {
                         .id(("tree-aliases-more", id))
                         .flex_none()
                         .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ink.accent)
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .child(format!("+{others}"))
                 })),
@@ -293,11 +261,12 @@ fn alias_chip(
     index: &str,
     alias: &str,
     radius: Pixels,
-    ink: TreeInk,
+    muted: Hsla,
     menu: Option<ConsoleMenu>,
     writes_allowed: bool,
 ) -> AnyElement {
-    let tag = Tag::custom(ink.wash, ink.accent, ink.accent.opacity(0.3))
+    let tag = Tag::secondary()
+        .outline()
         .small()
         .rounded(radius)
         .min_w_0()
@@ -328,7 +297,7 @@ fn alias_chip(
         .max_w(rems(10.))
         .rounded(radius)
         .cursor_pointer()
-        .hover(|hover| hover.bg(ink.hover))
+        .hover(|hover| hover.bg(muted.opacity(0.15)))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_click(move |_, window, cx| {
             // The chip is its own control: the row under it must not see the click.
@@ -667,9 +636,9 @@ pub(crate) fn field_icon(kind: es_dsl_core::FieldKind) -> IconName {
     }
 }
 
-/// An icon of the tree: one 16px size, so every glyph in a row is drawn on whole device pixels.
-/// Mixing 12, 14 and 16px icons put each at a different scale of the 24-unit grid, and the thin
-/// ones came out blurred and uneven next to the folder.
+/// An icon of the tree: one 16px size and the lighter stroke, so every glyph in a row is drawn on
+/// whole device pixels. Mixing 12, 14 and 16px icons put each at a different scale of the 24-unit
+/// grid, and the thin ones came out blurred and uneven next to the folder.
 fn tree_icon(icon: IconName) -> Icon {
     Icon::default().path(tree_icon_path(icon)).size_4()
 }
@@ -681,6 +650,12 @@ fn chevron_icon(open: bool) -> Icon {
         IconName::ChevronRight
     })
 }
+
+/// How strongly the tree's glyphs are drawn, as a share of the text color. The kit's
+/// `muted_foreground` is too pale for a 1.5 stroke: the line is thin and the tone is faint, so the
+/// icon read as washed out next to the label.
+const ICON_STRENGTH: f32 = 0.7;
+const CHEVRON_STRENGTH: f32 = 0.55;
 
 /// The request a click on an index or alias inserts.
 pub fn search_text(name: &str) -> String {
@@ -1584,7 +1559,7 @@ impl ListDelegate for Targets {
                 t!("app.targets.clear_filter").to_string(),
             )
         };
-        let ink = TreeInk::new(cx.theme());
+        let theme = cx.theme();
         div()
             .id("tree-empty")
             .test_support()
@@ -1598,20 +1573,20 @@ impl ListDelegate for Targets {
             .child(
                 Icon::new(IconName::Search)
                     .size_8()
-                    .text_color(ink.accent.opacity(0.7)),
+                    .text_color(theme.muted_foreground.opacity(0.6)),
             )
             .child(
                 div()
                     .text_sm()
                     .text_center()
-                    .text_color(ink.text)
+                    .text_color(theme.foreground)
                     .child(title),
             )
             .child(
                 div()
                     .text_xs()
                     .text_center()
-                    .text_color(ink.secondary)
+                    .text_color(theme.muted_foreground)
                     .child(detail),
             )
     }
@@ -1623,18 +1598,21 @@ impl ListDelegate for Targets {
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
         let theme = cx.theme();
-        let ink = TreeInk::new(theme);
-        let radius = theme.radius;
-        let divider = ink.rule;
-        let rule = ink.rule;
+        let (muted, radius) = (theme.muted_foreground, theme.radius);
+        let (glyph, arrow) = (
+            theme.foreground.opacity(ICON_STRENGTH),
+            theme.foreground.opacity(CHEVRON_STRENGTH),
+        );
+        let divider = theme.foreground.opacity(0.07);
+        // The connector under a run stays quieter than a border: it is a relationship, not a
+        // surface.
+        let rule = muted.opacity(0.3);
         let mono = theme.mono_font_family.clone();
         let line = *self.lines.get(ix.row)?;
-        let selected = self.selected == Some(ix);
         // The kit paints hover and selection on the item, from the list tokens the appearance
         // setup points at the island surfaces. Painting a second fill here would double the tint.
         let row = move || {
             div()
-                .relative()
                 .w_full()
                 .h(rems(1.75))
                 .pl_2()
@@ -1645,16 +1623,6 @@ impl ListDelegate for Targets {
                 .items_center()
                 .gap_1p5()
                 .min_w_0()
-                .children(selected.then(|| {
-                    div()
-                        .absolute()
-                        .left_1()
-                        .top(rems(0.5))
-                        .bottom(rems(0.5))
-                        .w(px(2.))
-                        .rounded_full()
-                        .bg(ink.accent)
-                }))
         };
         let item = |id: (&'static str, usize)| ListItem::new(id).p_0().rounded(radius).text_sm();
         Some(match line {
@@ -1665,10 +1633,11 @@ impl ListDelegate for Targets {
                 let chevron = div()
                     .size_4()
                     .flex_none()
-                    .children((!empty).then(|| chevron_icon(open).text_color(ink.chevron)));
-                // A group heading: the section's own glyph leads the uppercase label, and the
-                // count is a tinted pill. The label stays darker than the rows so it anchors the
-                // group without turning into a second row of navigation.
+                    .children((!empty).then(|| chevron_icon(open).text_color(arrow)));
+                // A group heading, not a directory: Elasticsearch objects are not files, and a
+                // folder icon in front of `Indices` made the tree read as a file explorer. The
+                // label is small, upper case and dark, so the group is easy to find without
+                // competing with the rows under it.
                 item(("tree-folder", slot)).child(
                     row()
                         .relative()
@@ -1684,7 +1653,6 @@ impl ListDelegate for Targets {
                                 .bg(divider)
                         }))
                         .child(chevron)
-                        .child(tree_icon(FOLDERS[slot].icon()).text_color(ink.icon))
                         .child(
                             div()
                                 .flex_1()
@@ -1692,21 +1660,13 @@ impl ListDelegate for Targets {
                                 .truncate()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ink.text)
+                                .text_color(theme.foreground)
                                 .child(FOLDERS[slot].title().to_uppercase()),
                         )
                         .children((!empty).then(|| {
                             div()
-                                .flex_none()
-                                .h(rems(1.))
-                                .px_1p5()
-                                .flex()
-                                .items_center()
-                                .rounded_full()
-                                .bg(ink.wash)
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ink.accent)
+                                .text_color(muted)
                                 .child(self.folder_count(slot))
                         })),
                 )
@@ -1717,8 +1677,8 @@ impl ListDelegate for Targets {
                 item(("tree-closed", slot)).child(
                     row()
                         .pl_6()
-                        .child(chevron_icon(open).text_color(ink.chevron))
-                        .child(tree_icon(IconName::EyeOff).text_color(ink.closed))
+                        .child(chevron_icon(open).text_color(arrow))
+                        .child(tree_icon(IconName::EyeOff).text_color(muted))
                         .child(
                             div()
                                 .flex_1()
@@ -1726,23 +1686,10 @@ impl ListDelegate for Targets {
                                 .truncate()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ink.text)
+                                .text_color(muted)
                                 .child(t!("app.targets.closed")),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .h(rems(1.))
-                                .px_1p5()
-                                .flex()
-                                .items_center()
-                                .rounded_full()
-                                .bg(ink.closed.opacity(0.12))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ink.closed)
-                                .child(count.to_string()),
-                        ),
+                        .child(div().text_xs().text_color(muted).child(count.to_string())),
                 )
             }
             Line::Item(slot, i) => {
@@ -1797,7 +1744,7 @@ impl ListDelegate for Targets {
                             .justify_center()
                             .rounded(radius)
                             .cursor_pointer()
-                            .hover(|hover| hover.bg(ink.hover))
+                            .hover(|hover| hover.bg(muted.opacity(0.15)))
                             .on_click(move |_, window, cx| {
                                 // The chevron is its own control: a click here must not count as
                                 // a click on the row, or two quick expands would open the index.
@@ -1811,7 +1758,7 @@ impl ListDelegate for Targets {
                                     menu(ConsoleOp::ToggleFields(folder), name.clone(), window, cx);
                                 }
                             })
-                            .child(chevron_icon(open).text_color(ink.chevron))
+                            .child(chevron_icon(open).text_color(arrow))
                     }));
                 let inner = row()
                     .relative()
@@ -1838,11 +1785,7 @@ impl ListDelegate for Targets {
                         } else {
                             FOLDERS[slot].icon()
                         })
-                        .text_color(if closed {
-                            ink.closed
-                        } else {
-                            ink.icon
-                        }),
+                        .text_color(if closed { muted } else { glyph }),
                     )
                     .child({
                         // The tail is what tells `…-000001` from `…-000002`, so a name that does
@@ -1856,8 +1799,7 @@ impl ListDelegate for Targets {
                             .min_w_0()
                             .flex()
                             .overflow_hidden()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ink.text)
+                            .when(closed, |d| d.text_color(muted))
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                             .child(
                                 div()
@@ -1887,30 +1829,24 @@ impl ListDelegate for Targets {
                         div()
                             .id(("tree-docs", id as usize))
                             .flex_none()
-                            .h(rems(1.))
-                            .px_1p5()
-                            .flex()
-                            .items_center()
-                            .rounded_full()
-                            .bg(ink.wash)
+                            .px_1()
+                            .rounded(radius)
+                            .bg(muted.opacity(0.12))
                             .text_xs()
                             .font_family(mono.clone())
-                            .text_color(ink.accent)
+                            .text_color(muted)
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                             .child(format_count(count))
                     }))
                     .children(size.map(|bytes| {
                         div()
                             .flex_none()
-                            .h(rems(1.))
-                            .px_1p5()
-                            .flex()
-                            .items_center()
-                            .rounded_full()
-                            .bg(ink.wash)
+                            .px_1()
+                            .rounded(radius)
+                            .bg(muted.opacity(0.12))
                             .text_xs()
                             .font_family(mono.clone())
-                            .text_color(ink.accent)
+                            .text_color(muted)
                             .child(format_size(bytes))
                     }));
                 let entry = item(("tree-item", id as usize));
@@ -1988,7 +1924,8 @@ impl ListDelegate for Targets {
                     index: &r.label,
                     aliases: &r.aliases,
                     radius,
-                    ink,
+                    glyph,
+                    muted,
                     menu: self.menu.clone(),
                     writes_allowed: self.writes_allowed,
                 }))
@@ -2007,8 +1944,8 @@ impl ListDelegate for Targets {
                     .items_center()
                     .gap_1p5()
                     .text_xs()
-                    .text_color(ink.secondary)
-                    .child(Spinner::new().xsmall().color(ink.accent))
+                    .text_color(muted)
+                    .child(Spinner::new().xsmall().color(muted))
                     .child(t!("app.status.loading")),
             ),
             Line::GroupLabel(slot, i) => {
@@ -2041,7 +1978,7 @@ impl ListDelegate for Targets {
                         .overflow_hidden()
                         .child(div().size_4().flex_none())
                         .child(group_label_rule(rule))
-                        .child(tree_icon(IconName::Link2).text_color(ink.accent))
+                        .child(tree_icon(IconName::Link2).text_color(muted))
                         .child(
                             div()
                                 .id(("tree-group-name", id))
@@ -2058,8 +1995,7 @@ impl ListDelegate for Targets {
                                 .min_w_0()
                                 .truncate()
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ink.accent)
+                                .text_color(muted)
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(tip.clone()).build(window, cx)
                                 })
@@ -2082,7 +2018,7 @@ impl ListDelegate for Targets {
                         .items_center()
                         .gap_1p5()
                         .text_xs()
-                        .text_color(ink.secondary)
+                        .text_color(muted)
                         .child(t!("app.targets.loading_fields")),
                 )
             }
@@ -2105,7 +2041,7 @@ impl ListDelegate for Targets {
                         .items_center()
                         .gap_1p5()
                         .text_xs()
-                        .text_color(ink.secondary)
+                        .text_color(muted)
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .child(tree_icon(IconName::CircleAlert).text_color(theme.danger))
                         .child(t!("app.targets.could_not_load_fields")),
@@ -2135,7 +2071,7 @@ impl ListDelegate for Targets {
                             .justify_center()
                             .rounded(radius)
                             .cursor_pointer()
-                            .hover(|hover| hover.bg(ink.hover))
+                            .hover(|hover| hover.bg(muted.opacity(0.15)))
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 list.update(cx, |list, cx| {
@@ -2150,7 +2086,7 @@ impl ListDelegate for Targets {
                                     cx.notify();
                                 });
                             })
-                            .child(chevron_icon(open).text_color(ink.chevron)),
+                            .child(chevron_icon(open).text_color(arrow)),
                     );
                 }
                 item((
@@ -2187,10 +2123,10 @@ impl ListDelegate for Targets {
                                 .bottom(rems(-0.25))
                                 .left(rems(4.5 + level as f32))
                                 .w(px(1.))
-                                .bg(ink.rule)
+                                .bg(muted.opacity(0.2))
                         }))
                         .child(chevron)
-                        .child(tree_icon(field_icon(field.kind)).text_color(ink.icon))
+                        .child(tree_icon(field_icon(field.kind)).text_color(glyph))
                         .child({
                             // The full dotted path, since the name is cut at the type column.
                             let tip = SharedString::from(field.path.clone());
@@ -2204,8 +2140,6 @@ impl ListDelegate for Targets {
                                 .truncate()
                                 .font_family(mono.clone())
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ink.text)
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(tip.clone()).build(window, cx)
                                 })
@@ -2214,16 +2148,9 @@ impl ListDelegate for Targets {
                         .child(
                             div()
                                 .flex_none()
-                                .h(rems(1.))
-                                .px_1p5()
-                                .flex()
-                                .items_center()
-                                .rounded_full()
-                                .bg(ink.wash)
                                 .font_family(mono)
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ink.accent)
+                                .text_color(muted)
                                 .child(SharedString::from(field.ty)),
                         ),
                 )
