@@ -1163,6 +1163,9 @@ pub struct Console {
     browsers: HashMap<String, Entity<DataBrowser>>,
     /// The consoles shown as tabs above the editor, in opening order; `active` is one of them.
     tabs: Vec<String>,
+    /// Scroll state of the tab strip, so the active tab can be kept in view when the tabs outgrow
+    /// the width.
+    tab_scroll: ScrollHandle,
     /// Keys of the tabs closed since the connection was opened, the latest last, so a closed tab
     /// can be brought back. Only the key is kept: a console's text lives in the library and a Data
     /// Browser is rebuilt from its target.
@@ -1589,6 +1592,7 @@ impl Console {
             panes: HashMap::new(),
             browsers: HashMap::new(),
             tabs: vec![saved::AUTO_CONSOLE.into()],
+            tab_scroll: ScrollHandle::new(),
             closed_tabs: Vec::new(),
             paint,
             response_paint,
@@ -2829,11 +2833,18 @@ impl Console {
         let console = cx.entity();
         let theme = cx.theme();
         let (muted, foreground, radius) = (theme.muted_foreground, theme.foreground, theme.radius);
+        // Tabs past the width scroll sideways (wheel or trackpad) and the active one is brought
+        // into view, so opening or switching to a tab never leaves it clipped.
+        if let Some(ix) = self.tabs.iter().position(|t| *t == self.active) {
+            self.tab_scroll.scroll_to_item(ix);
+        }
         let strip = div()
+            .id("console-tabs")
             .flex()
             .items_center()
             .gap_1()
-            .overflow_x_hidden()
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
             .children(self.tabs.iter().enumerate().map(|(ix, name)| {
                 let browsing = self.browsers.contains_key(name);
                 let shown = name.strip_prefix(BROWSER_PREFIX).unwrap_or(name);
