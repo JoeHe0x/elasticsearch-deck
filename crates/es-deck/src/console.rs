@@ -5170,7 +5170,8 @@ impl Console {
     /// the caret. The same commands are in the menus and have key bindings.
     fn render_request_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let sending = matches!(self.run, Run::Sending);
-        let connected = self.http.is_some();
+        // Run and Format act on a request: with an empty editor there is nothing for them to do.
+        let usable = self.http.is_some() && !self.request_starts.is_empty();
         let border = cx.theme().border;
         // Softer than the card's own edges: the row is a quiet shelf for the commands, not a panel.
         let hairline = border.opacity(0.6);
@@ -5193,17 +5194,17 @@ impl Console {
             let run = Button::new("send-row")
                 .icon(IconName::Play)
                 .label(t!("app.console.request.send").to_string())
-                .disabled(!connected)
+                .disabled(!usable)
                 .tooltip(
                     t!("app.console.request.send_tooltip", shortcut = SEND_SHORTCUT).to_string(),
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)));
-            hollow(run, primary, on_primary, connected, cx)
+            hollow(run, primary, on_primary, usable, cx)
         };
         let format = Button::new("format")
             .icon(IconName::Braces)
             .label(t!("app.console.request.format").to_string())
-            .disabled(!connected)
+            .disabled(!usable)
             .tooltip(
                 t!(
                     "app.console.request.format_tooltip",
@@ -5214,7 +5215,7 @@ impl Console {
             .on_click(cx.listener(|this, _, window, cx| this.format(window, cx)));
         let bar = Toolbar::new("request-toolbar")
             .content(run)
-            .content(hollow(format, neutral, on_neutral, connected, cx));
+            .content(hollow(format, neutral, on_neutral, usable, cx));
         div()
             .flex_none()
             .flex()
