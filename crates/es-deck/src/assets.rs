@@ -85,6 +85,12 @@ fn with_stroke(svg: &[u8], width: &str) -> Vec<u8> {
 }
 
 /// Extras first, then the kit's defaults, as the kit's `extra_assets` example composes them.
+/// The path the title bar draws the application logo from.
+pub const LOGO_PATH: &str = "app-logo.png";
+
+/// The same artwork the window and installer icons are built from (`Cargo.toml` `icons`).
+const LOGO: &[u8] = include_bytes!("../assets/icon.png");
+
 pub struct AppAssets;
 
 impl AppAssets {
@@ -99,6 +105,9 @@ impl AppAssets {
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
         if let Some(name) = path.strip_prefix(TREE_ICONS) {
+        if path == LOGO_PATH {
+            return Ok(Some(Cow::Borrowed(LOGO)));
+        }
             let source = self.load_icon(&format!("icons/{name}"))?;
             return Ok(source.map(|svg| Cow::Owned(with_stroke(&svg, TREE_STROKE))));
         }
@@ -192,6 +201,13 @@ mod tests {
     }
 
     /// The tree draws its icons from a lighter-stroke copy; the plain path keeps the kit's weight,
+
+    /// The title bar's logo resolves through the asset source; a missing one would draw nothing.
+    #[test]
+    fn the_logo_is_bundled_as_a_png() {
+        let bytes = AppAssets.load(LOGO_PATH).unwrap().unwrap();
+        assert!(bytes.starts_with(b"\x89PNG"));
+    }
     /// so the toolbar and the rest of the window are unchanged.
     #[test]
     fn tree_icons_carry_the_tree_stroke_and_the_others_do_not() {

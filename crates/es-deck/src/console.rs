@@ -51,10 +51,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, Anchor, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity,
     Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
-    KeyDownEvent, Keystroke, Menu, MenuItem, MouseButton, MouseDownEvent, OwnedMenu,
+    KeyDownEvent, Keystroke, Menu, MenuItem, MouseButton, MouseDownEvent, ObjectFit, OwnedMenu,
     ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, actions, div,
-    point, px, rems,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, TestSupportExt as _,
+    Window, actions, div, img, point, px, rems,
 };
 use rust_i18n::t;
 
@@ -5121,7 +5121,16 @@ impl Console {
             .when(!cfg!(target_os = "macos"), |this| {
                 // The bar takes its content width; flex_none keeps it from growing so it
                 // does not take the row and push the crumbs against the toolbar.
-                this.child(div().flex_none().child(self.menu_bar.clone()))
+                .child(div().flex_none().child(self.menu_bar.clone()))
+                // The logo leads the row, in front of the menus; it is decoration, so it has no
+                // accessible name of its own. It is sized in rems like the rest of the chrome.
+                this.child(
+                    img(crate::assets::LOGO_PATH)
+                        .flex_none()
+                        .size_4()
+                        .mr_2()
+                        .object_fit(ObjectFit::Contain),
+                )
             })
             // The menus are commands, the crumbs say where the window is; a hairline keeps the
             // first crumb from reading as one more menu. With no crumbs there is nothing to
