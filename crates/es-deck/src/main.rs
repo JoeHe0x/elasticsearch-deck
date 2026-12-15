@@ -10,6 +10,7 @@ mod console;
 mod dashboard_history;
 mod data_browser;
 mod docs_page;
+mod explain_view;
 mod flagged_lines;
 mod fonts;
 mod history_list;

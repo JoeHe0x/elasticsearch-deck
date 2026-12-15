@@ -471,15 +471,9 @@ app:
       view_table:
         en: 'Table'
         zh-CN: '表格'
-      view_tree:
-        en: 'Tree'
-        zh-CN: '树形'
       view_json:
         en: 'JSON'
         zh-CN: 'JSON'
-      copy_path:
-        en: 'Copy path'
-        zh-CN: '复制路径'
       columns:
         en: 'Show or hide columns'
         zh-CN: '显示或隐藏列'

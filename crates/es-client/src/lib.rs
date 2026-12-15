@@ -7,9 +7,9 @@
 pub mod browse;
 pub mod catalog;
 pub mod connection;
+pub mod explain;
 pub mod history;
 mod hits;
-mod json_tree;
 pub mod manage;
 mod meta;
 pub mod monitoring;
@@ -20,7 +20,6 @@ mod store;
 pub use connection::{AuthKind, Connection, Identity, Keychain, Secrets};
 
 pub use hits::{CellKind, Hits, cell_value, parse_hits, value_text};
-pub use json_tree::{Node, json_tree};
 pub use meta::ClusterMeta;
 
 use std::fmt;

@@ -29,7 +29,6 @@ use gpui_kit::component::input::{
     ShowHover,
 };
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::list::ListItem;
 use gpui_kit::component::list::{List, ListEvent, ListState};
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
@@ -44,7 +43,6 @@ use gpui_kit::component::table::{ColumnSort, TableEvent, TableState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::toolbar::Toolbar;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, GlobalState, IndexPath, Selectable as _, Side,
     Sizable as _, Theme, WindowExt as _,
@@ -65,6 +63,7 @@ use crate::appearance::{self, Pref};
 use crate::completion::{LspCompletion, LspHover, LspInlayHints};
 use crate::connect::{ConnectPanel, Connected, NeedsSecret, row_id};
 use crate::data_browser::DataBrowser;
+use crate::explain_view;
 use crate::flagged_lines::FlaggedLines;
 use crate::history_list::HistoryList;
 use crate::hits_table::{self, HitsTable};
@@ -86,7 +85,6 @@ use crate::targets::{
     field_icon, field_insertion, search_text,
 };
 use crate::themes;
-use es_dsl_core::Token;
 
 /// How often a connected console re-reads cluster metadata for targets it has not seen yet.
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
@@ -117,6 +115,7 @@ actions!(
         ToggleTree,
         ToggleReadonly,
         ToggleProfile,
+        ToggleExplain,
         ShowHistory,
         ShowShortcuts,
         OpenSettings,
@@ -143,6 +142,7 @@ const APP_NAME: &str = "elasticsearch-deck";
 pub struct MenuState {
     pub readonly: bool,
     pub profiling: bool,
+    pub scoring: bool,
     pub page: Page,
 }
 
@@ -199,6 +199,10 @@ fn request_menu(state: MenuState) -> Menu {
         // meaningful while the console is up.
         MenuItem::action(t!("app.profile.menu_toggle").to_string(), ToggleProfile)
             .checked(state.profiling)
+            .disabled(off),
+        // Explain scores changes what Run sends too: every hit comes back with its explanation.
+        MenuItem::action(t!("app.explain.menu_toggle").to_string(), ToggleExplain)
+            .checked(state.scoring)
             .disabled(off),
     ])
 }
@@ -303,6 +307,7 @@ fn menu_icon(action: &dyn Action) -> Option<IconName> {
         (OpenDocs.name(), IconName::Globe),
         (ToggleReadonly.name(), IconName::Lock),
         (ToggleProfile.name(), IconName::ChartLine),
+        (ToggleExplain.name(), IconName::ListTree),
         (ShowPalette.name(), IconName::Search),
         (ToggleTree.name(), IconName::PanelLeft),
         (ShowHistory.name(), IconName::Clock),
@@ -483,11 +488,12 @@ const QUIT_KEY: &str = "cmd-q";
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum View {
     Table,
-    Tree,
     Json,
     /// Per-shard timings; offered whenever the response carries a `profile`, however the request
     /// got its `profile: true`.
     Profile,
+    /// Each hit with the explanation of its score; offered when the hits carry `_explanation`.
+    Scores,
 }
 
 /// How the editor and the response share their height. Collapsed keeps the response's header
@@ -830,6 +836,10 @@ const TOOLBAR_RADIUS: f32 = 6.0;
 /// 2x display, which reads as heavy on a button this small.
 const HOLLOW_BORDER: f32 = 0.5;
 
+/// Width shared by Run and Stop, which take turns in one slot. At their natural widths the
+/// buttons after them moved each time a request started or finished.
+const RUN_SLOT_WIDTH: gpui_kit::Pixels = gpui_kit::px(72.);
+
 /// A hollow button: a `tone` outline and label on no fill, which fills with `tone` under the pointer
 /// and turns its label `on_tone`. The kit's outline variant tints its fill at rest and only deepens
 /// it on hover, so the outline is the shell's border and the button inside is a custom variant that
@@ -902,23 +912,6 @@ fn switch_button(
 /// replaces the last toast instead of stacking another.
 struct SendFailure;
 
-fn tree_item(node: &es_client::Node, open: bool) -> TreeItem {
-    TreeItem::new(node.path.clone(), node.label.clone())
-        .expanded(open)
-        .children(node.children.iter().map(|c| tree_item(c, false)))
-}
-
-/// Colors of the response tree, by kind of text.
-#[derive(Clone, Copy)]
-struct TreePalette {
-    key: Hsla,
-    string: Hsla,
-    number: Hsla,
-    keyword: Hsla,
-    muted: Hsla,
-    guide: Hsla,
-}
-
 /// Marks a tab key as a Data Browser's, so it cannot equal the name of a saved console.
 const BROWSER_PREFIX: &str = "table:";
 
@@ -934,8 +927,8 @@ struct Pane {
     hidden: HashSet<String>,
     sort: Option<(String, ColumnSort)>,
     detail: Option<usize>,
-    tree: Option<Entity<TreeState>>,
     profile: Option<Entity<ProfileView>>,
+    scores: Option<Entity<explain_view::ScoresView>>,
     full_body: Option<String>,
     view: View,
     /// The text of the response editor.
@@ -1108,10 +1101,10 @@ pub struct Console {
     detail: Option<usize>,
     /// The document the panel showed when it closed, drawn while its exit transition runs.
     closing_detail: Option<SharedString>,
-    /// The last response as a collapsible tree; `None` when it was not JSON.
-    tree: Option<Entity<TreeState>>,
     /// The timings in the last response; `None` when it had no `profile`.
     profile: Option<Entity<ProfileView>>,
+    /// The score explanations in the last response; `None` when its hits have none.
+    scores: Option<Entity<explain_view::ScoresView>>,
     /// The whole last response body, for Save; the viewers may show less.
     full_body: Option<String>,
     targets: Entity<ListState<Targets>>,
@@ -1144,6 +1137,8 @@ pub struct Console {
     /// Runs `_search` requests with `profile: true`; per session, off at start. The editor text
     /// is never changed: the flag is added to the copy that is sent.
     profiling: bool,
+    /// Runs `_search` requests with `explain: true`; per session, off at start, like `profiling`.
+    scoring: bool,
     /// The appearance the user chose; only `System` lets later OS changes through.
     theme: Pref,
     /// Where the choice is remembered, next to the other config files.
@@ -1606,8 +1601,8 @@ impl Console {
             sort: None,
             detail: None,
             closing_detail: None,
-            tree: None,
             profile: None,
+            scores: None,
             full_body: None,
             targets,
             tree_filter,
@@ -1625,6 +1620,7 @@ impl Console {
             tree_shown: false,
             readonly: false,
             profiling: false,
+            scoring: false,
             theme,
             appearance_file,
             color_theme,
@@ -1841,8 +1837,22 @@ impl Console {
             );
             return;
         }
-        // Profile is added after the safety checks above, which judge the request as written.
-        // A search stays a read when `profile` is added, so the derived copy needs no second pass.
+        if self.scoring {
+            match es_client::explain::derive_scores(&req) {
+                Ok(scored) => req = scored,
+                // Not a search: nothing has hits to explain, so it runs as written.
+                Err(es_client::explain::Refusal::NotQuery) => {}
+                Err(es_client::explain::Refusal::BodyNotObject) => {
+                    self.fail(
+                        window,
+                        t!("app.explain.body_not_json_title").to_string(),
+                        t!("app.explain.body_not_json_detail").to_string(),
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
         if self.profiling {
             match es_client::profile::derive_profile(&req) {
                 Ok(profiled) => req = profiled,
@@ -1970,23 +1980,23 @@ impl Console {
         // The switch as it was when this request went out; flipping it while the request is in
         // flight must not change which view its answer opens.
         let profiled = self.profiling;
+        let scored = self.scoring;
         let call = http.send(req);
         self.sending = Some(cx.spawn_in(window, async move |this, cx| {
             let result = call.await;
             let took = started.elapsed();
-            let (parsed, nodes, timings) = match &result {
+            let (parsed, timings) = match &result {
                 Ok(resp) => {
                     let body = resp.body.clone();
                     cx.background_spawn(async move {
                         (
                             es_client::parse_hits(&body),
-                            es_client::json_tree(&body),
                             es_client::profile::parse_profile(&body),
                         )
                     })
                     .await
                 }
-                Err(_) => (None, None, None),
+                Err(_) => (None, None),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sending = None;
@@ -2003,13 +2013,6 @@ impl Console {
                             shown.truncate(end);
                         }
                         this.full_body = Some(resp.body);
-                        this.tree = nodes.map(|root| {
-                            cx.new(|cx| {
-                                let mut state = TreeState::new(cx);
-                                state.set_items(vec![tree_item(&root, true)], cx);
-                                state
-                            })
-                        });
                         this.response
                             .update(cx, |state, cx| state.set_value(shown.clone(), window, cx));
                         // `set_value` emits no change event, which is what repaints the response;
@@ -2035,8 +2038,11 @@ impl Console {
                         // The timings are what was asked for when Profile is on; a response
                         // that has them without the switch (a hand-written `profile: true`) keeps
                         // its usual first view and offers the tab.
+                        this.scores = this.build_scores(cx);
                         this.view = if this.profile.is_some() && profiled {
                             View::Profile
+                        } else if scored && this.has_scores() {
+                            View::Scores
                         } else if this.hits.is_some() {
                             View::Table
                         } else {
@@ -2345,16 +2351,6 @@ impl Console {
         }
     }
 
-    fn copy_path(&mut self, cx: &mut Context<Self>) {
-        let path = self
-            .tree
-            .as_ref()
-            .and_then(|t| t.read(cx).selected_item().map(|i| i.id.to_string()));
-        if let Some(path) = path {
-            cx.write_to_clipboard(ClipboardItem::new_string(path));
-        }
-    }
-
     fn cancel(&mut self, cx: &mut Context<Self>) {
         self.sending = None;
         self.run = Run::Idle;
@@ -2482,8 +2478,8 @@ impl Console {
             hidden: std::mem::take(&mut self.hidden),
             sort: self.sort.take(),
             detail: self.detail.take(),
-            tree: self.tree.take(),
             profile: self.profile.take(),
+            scores: self.scores.take(),
             full_body: self.full_body.take(),
             view: self.view,
             shown: self.response.read(cx).value().to_string(),
@@ -2496,8 +2492,8 @@ impl Console {
             self.view = View::Json;
             return String::new();
         };
-        (self.run, self.hits, self.tree) = (next.run, next.hits, next.tree);
-        self.profile = next.profile;
+        (self.run, self.hits) = (next.run, next.hits);
+        (self.profile, self.scores) = (next.profile, next.scores);
         (self.parsed, self.sort, self.detail) = (next.parsed, next.sort, next.detail);
         self.hidden = next.hidden;
         (self.full_body, self.view) = (next.full_body, next.view);
@@ -2775,6 +2771,38 @@ impl Console {
 
     /// The toolbar switch, the menu item and the action all land here. The switch only decides
     /// what the next Run sends; a response that already has timings keeps its Profile view.
+    /// The toolbar switch, the menu item and the action all land here. It only decides what the
+    /// next Run sends; the explanations come back inside each hit.
+    /// Whether the last response's hits carry explanations.
+    fn has_scores(&self) -> bool {
+        self.scores.is_some()
+    }
+
+    /// The Scores view of the last response, built when its hits carry explanations.
+    fn build_scores(&self, cx: &mut Context<Self>) -> Option<Entity<explain_view::ScoresView>> {
+        let parsed = self.parsed.as_ref()?;
+        let column = |name: &str| parsed.columns.iter().position(|c| c == name);
+        let (id, score) = (column("_id"), column("_explanation"));
+        score?;
+        let rows: Vec<(String, String, String)> = parsed
+            .rows
+            .iter()
+            .zip(&parsed.docs)
+            .map(|(row, doc)| {
+                let at =
+                    |ix: Option<usize>| ix.and_then(|ix| row.get(ix)).cloned().unwrap_or_default();
+                (at(id), at(score), doc.clone())
+            })
+            .collect();
+        Some(cx.new(|cx| explain_view::ScoresView::new(rows, cx)))
+    }
+
+    fn toggle_scoring(&mut self, cx: &mut Context<Self>) {
+        self.scoring = !self.scoring;
+        self.refresh_menus(cx);
+        cx.notify();
+    }
+
     fn toggle_profiling(&mut self, cx: &mut Context<Self>) {
         self.profiling = !self.profiling;
         self.refresh_menus(cx);
@@ -2826,6 +2854,7 @@ impl Console {
         MenuState {
             readonly: self.readonly,
             profiling: self.profiling,
+            scoring: self.scoring,
             page: self.page,
         }
     }
@@ -3444,6 +3473,25 @@ impl Console {
         cx.notify();
     }
 
+    /// Shows or hides the tree. Key bindings are dispatched from the focused node, so hiding the
+    /// tree while it holds the focus would leave the window with none and every shortcut, the
+    /// command palette included, would stop working; the focus goes back to the editor first.
+    fn toggle_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        if !self.sidebar_open {
+            let in_tree = self
+                .tree_filter
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+                || self.targets.read(cx).focus_handle(cx).is_focused(window);
+            if in_tree {
+                self.editor.update(cx, |state, cx| state.focus(window, cx));
+            }
+        }
+        cx.notify();
+    }
+
     /// Moves focus to the tree's filter field with its text selected, so typing replaces it.
     fn focus_tree_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.http.is_none() || !self.sidebar_open || self.page != Page::Console {
@@ -3994,7 +4042,7 @@ impl Console {
         self.tree_crumb = None;
         self.panes.clear();
         self.browsers.clear();
-        (self.hits, self.tree, self.full_body) = (None, None, None);
+        (self.hits, self.full_body) = (None, None);
         (self.parsed, self.sort, self.detail) = (None, None, None);
         self.closing_detail = None;
         self.hidden.clear();
@@ -4169,10 +4217,7 @@ impl Console {
                 Cmd::CloseTab => self.close_active_tab(cx),
                 Cmd::ReopenTab => self.reopen_closed_tab(cx),
                 Cmd::History => self.show_history(window, cx),
-                Cmd::ToggleTree => {
-                    self.sidebar_open = !self.sidebar_open;
-                    cx.notify();
-                }
+                Cmd::ToggleTree => self.toggle_tree(window, cx),
                 Cmd::ToggleReadonly => self.toggle_readonly(cx),
                 Cmd::Settings => self.show_settings(window, cx),
                 Cmd::Shortcuts => self.show_help(window, cx),
@@ -5392,6 +5437,7 @@ impl Console {
                 // The spinner is the icon, not `loading`: a loading button ignores clicks, and
                 // this one has to stay clickable to stop.
                 .icon(Spinner::new().xsmall())
+                .w(RUN_SLOT_WIDTH)
                 .label(t!("app.console.request.stop").to_string())
                 .tooltip(t!("app.console.request.stop_tooltip").to_string())
                 .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)));
@@ -5399,6 +5445,7 @@ impl Console {
         } else {
             let run = Button::new("send-row")
                 .icon(IconName::Play)
+                .w(RUN_SLOT_WIDTH)
                 .label(t!("app.console.request.send").to_string())
                 .disabled(!usable)
                 .tooltip(
@@ -5440,14 +5487,43 @@ impl Console {
             .accessibility_label(profile_tip.clone())
             .tooltip(profile_tip)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_profiling(cx)));
+        let (scores_label, scores_tip) = if self.scoring {
+            (
+                t!("app.explain.toggle_label").to_string(),
+                t!("app.explain.toggle_on_tooltip").to_string(),
+            )
+        } else {
+            (
+                t!("app.explain.toggle_label").to_string(),
+                t!("app.explain.toggle_off_tooltip").to_string(),
+            )
+        };
+        let scores = Button::new("explain")
+            .icon(IconName::ListTree)
+            .label(scores_label)
+            .disabled(self.http.is_none())
+            .accessibility_label(scores_tip.clone())
+            .tooltip(scores_tip)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_scoring(cx)));
         let bar = Toolbar::new("request-toolbar")
             .content(run)
-            .content(hollow(format, neutral, on_neutral, usable, cx))
+            .content(hollow(format, neutral, on_neutral, usable, cx));
+        // The two modes sit at the right end of the row, apart from the commands: they change
+        // what Run sends rather than doing anything themselves.
+        let modes = Toolbar::new("request-modes")
             .content(switch_button(
                 profile,
                 warning,
                 on_warning,
                 self.profiling,
+                self.http.is_some(),
+                cx,
+            ))
+            .content(switch_button(
+                scores,
+                warning,
+                on_warning,
+                self.scoring,
                 self.http.is_some(),
                 cx,
             ));
@@ -5459,10 +5535,13 @@ impl Console {
             // after the editor's own 6px of padding.
             .h_7()
             .pl_1p5()
+            .pr_1p5()
             .pb_px()
             .border_b_1()
             .border_color(hairline)
             .child(bar.min_h_0().gap_1())
+            .child(div().flex_1())
+            .child(modes.min_h_0().gap_1())
             .into_any_element()
     }
 
@@ -5497,10 +5576,7 @@ impl Console {
                     .disabled(!connected)
                     .tooltip(t!("app.console.request.toggle_tree").to_string())
                     .accessibility_label(t!("app.console.request.toggle_tree").to_string())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar_open = !this.sidebar_open;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_tree(window, cx))),
             )
             .child(divider())
             .child(
@@ -6040,14 +6116,6 @@ impl Console {
         // Sampled before the theme borrow: the sample needs the app mutably.
         let sample = crate::motion::side_panel("result-detail", self.detail.is_some(), window, cx);
         let theme = cx.theme();
-        let palette = TreePalette {
-            key: crate::paint::color(Token::Key, theme.is_dark()),
-            string: crate::paint::color(Token::String, theme.is_dark()),
-            number: crate::paint::color(Token::Number, theme.is_dark()),
-            keyword: crate::paint::color(Token::Keyword, theme.is_dark()),
-            muted: theme.muted_foreground,
-            guide: theme.border,
-        };
         let mut views = Vec::new();
         if self.hits.is_some() {
             views.push((
@@ -6056,11 +6124,17 @@ impl Console {
                 IconName::Table2,
             ));
         }
-        if self.tree.is_some() {
+        views.push((
+            View::Json,
+            t!("app.console.result.view_json").to_string(),
+            IconName::Braces,
+        ));
+        // The analysis views follow the data views, so the data stays where it always was.
+        if self.has_scores() {
             views.push((
-                View::Tree,
-                t!("app.console.result.view_tree").to_string(),
-                IconName::ListTree,
+                View::Scores,
+                t!("app.explain.scores_view").to_string(),
+                IconName::Waypoints,
             ));
         }
         if self.profile.is_some() {
@@ -6070,11 +6144,6 @@ impl Console {
                 IconName::ChartLine,
             ));
         }
-        views.push((
-            View::Json,
-            t!("app.console.result.view_json").to_string(),
-            IconName::Braces,
-        ));
         let selected = views
             .iter()
             .position(|(v, ..)| *v == self.view)
@@ -6098,19 +6167,10 @@ impl Console {
                     .aria_label(label.clone())
             }));
         let table = self.hits.as_ref().filter(|_| self.view == View::Table);
-        let outline = self.tree.as_ref().filter(|_| self.view == View::Tree);
         let timings = self.profile.as_ref().filter(|_| self.view == View::Profile);
         let mut actions = div()
             .flex()
             .gap_1()
-            .children((self.view == View::Tree).then(|| {
-                Button::new("copy-path")
-                    .ghost()
-                    .icon(IconName::Copy)
-                    .small()
-                    .label(t!("app.console.result.copy_path").to_string())
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_path(cx)))
-            }))
             .children(table.map(|_| {
                 let columns = self
                     .parsed
@@ -6206,171 +6266,141 @@ impl Console {
         );
         if show_body {
             viewer = viewer.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(match (table, outline, timings) {
-                        (_, _, Some(profile)) => profile.clone().into_any_element(),
-                        (Some(t), _, _) => {
-                            let doc = self
-                                .detail
-                                .and_then(|ix| t.read(cx).delegate().doc(ix))
-                                .map(|d| SharedString::from(d.to_string()));
-                            // During the exit transition the live selection is already gone, so draw
-                            // the document the panel closed with.
-                            let doc = match doc {
-                                Some(doc) => Some(doc),
-                                None if sample.should_render() => self.closing_detail.clone(),
-                                None => None,
-                            };
-                            let border = theme.border;
-                            div()
-                                .size_full()
-                                .flex()
-                                .child(div().flex_1().min_w_0().child(hits_table::view(t)))
-                                .children(doc.map(|doc| {
-                                    let copied = doc.clone();
-                                    div()
-                                        .w(rems(23.75))
-                                        .flex_none()
-                                        .flex()
-                                        .flex_col()
-                                        .border_l_1()
-                                        .border_color(border)
-                                        // Opacity only: animating the width would re-lay out the
-                                        // table on every frame.
-                                        .opacity(sample.progress)
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .px_2()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(
-                                                            t!("app.console.result.document")
-                                                                .to_string(),
-                                                        ),
-                                                )
-                                                .child(
-                                                    Button::new("result-detail-copy")
-                                                        .ghost()
-                                                        .small()
-                                                        .icon(IconName::Copy)
-                                                        .tooltip(
-                                                            t!("app.console.result.copy_document")
-                                                                .to_string(),
+                div().flex_1().min_h_0().child(match (table, timings) {
+                    _ if self.view == View::Scores && self.scores.is_some() => match &self.scores {
+                        Some(view) => view.clone().into_any_element(),
+                        None => div().into_any_element(),
+                    },
+                    (_, Some(profile)) => profile.clone().into_any_element(),
+                    (Some(t), _) => {
+                        let doc = self
+                            .detail
+                            .and_then(|ix| t.read(cx).delegate().doc(ix))
+                            .map(|d| SharedString::from(d.to_string()));
+                        // During the exit transition the live selection is already gone, so draw
+                        // the document the panel closed with.
+                        let doc = match doc {
+                            Some(doc) => Some(doc),
+                            None if sample.should_render() => self.closing_detail.clone(),
+                            None => None,
+                        };
+                        let border = theme.border;
+                        div()
+                            .size_full()
+                            .flex()
+                            .child(div().flex_1().min_w_0().child(hits_table::view(t)))
+                            .children(doc.map(|doc| {
+                                let copied = doc.clone();
+                                let score_tree = es_client::explain::parse_hit_explanation(&doc);
+                                div()
+                                    .w(rems(23.75))
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .border_l_1()
+                                    .border_color(border)
+                                    // Opacity only: animating the width would re-lay out the
+                                    // table on every frame.
+                                    .opacity(sample.progress)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .px_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(
+                                                        t!("app.console.result.document")
+                                                            .to_string(),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("result-detail-copy")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::Copy)
+                                                    .tooltip(
+                                                        t!("app.console.result.copy_document")
+                                                            .to_string(),
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                copied.to_string(),
+                                                            ),
                                                         )
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    copied.to_string(),
-                                                                ),
-                                                            )
-                                                        }),
-                                                )
-                                                .child(
-                                                    Button::new("result-detail-close")
-                                                        .ghost()
-                                                        .small()
-                                                        .icon(IconName::Close)
-                                                        .tooltip(
-                                                            t!("app.console.result.close")
-                                                                .to_string(),
-                                                        )
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.close_detail(cx);
-                                                        })),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("result-detail")
-                                                .test_support()
-                                                .flex_1()
-                                                .min_h_0()
-                                                .child(
-                                                    Editor::new(&self.detail_view)
-                                                        .bordered(false)
-                                                        .readonly(true)
-                                                        .h_full(),
-                                                ),
-                                        )
-                                }))
-                                .into_any_element()
-                        }
-                        (None, Some(t), None) => tree(t, move |_, entry, selected, _, _| {
-                            let chevron = if !entry.is_folder() {
-                                None
-                            } else if entry.is_expanded() {
-                                Some(IconName::ChevronDown)
-                            } else {
-                                Some(IconName::ChevronRight)
-                            };
-                            let label = entry.item().label.to_string();
-                            // shortcut: a key containing ": " is split early, only its colors are off.
-                            let (key, value) = match label.split_once(": ") {
-                                Some((k, v)) => (Some(k.to_string()), v.to_string()),
-                                None => (None, label),
-                            };
-                            let (kind, value_color) = match value.as_bytes().first() {
-                                Some(b'"') => (IconName::Quote, palette.string),
-                                Some(b'{') => (IconName::Braces, palette.muted),
-                                Some(b'[') => (IconName::Brackets, palette.muted),
-                                _ if value == "null" => (IconName::CircleDot, palette.keyword),
-                                _ if value == "true" || value == "false" => {
-                                    (IconName::ToggleLeft, palette.keyword)
-                                }
-                                _ => (IconName::Hash, palette.number),
-                            };
-                            ListItem::new(SharedString::from(entry.item().id.to_string()))
-                                .selected(selected)
-                                .text_sm()
-                                .p_0()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .h(rems(1.75))
-                                        .gap_1()
-                                        // One guide line per ancestor level, like an IDE's indent guides.
-                                        .children((0..entry.depth()).map(|_| {
-                                            div()
-                                                .w(rems(1.))
-                                                .h_full()
-                                                .border_l_1()
-                                                .border_color(palette.guide)
-                                        }))
-                                        .child(div().w_1())
-                                        .child(match chevron {
-                                            Some(i) => Icon::new(i)
-                                                .size_3()
-                                                .text_color(palette.muted)
-                                                .into_any_element(),
-                                            None => div().size_3().into_any_element(),
-                                        })
-                                        .child(Icon::new(kind).size_3().text_color(value_color))
-                                        .children(key.map(|k| {
-                                            div()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette.key)
-                                                .child(format!("{k}:"))
-                                        }))
-                                        .child(div().text_color(value_color).child(value)),
-                                )
-                        })
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("result-detail-close")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::Close)
+                                                    .tooltip(
+                                                        t!("app.console.result.close").to_string(),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.close_detail(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("result-detail")
+                                            .test_support()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .child(
+                                                Editor::new(&self.detail_view)
+                                                    .bordered(false)
+                                                    .readonly(true)
+                                                    .h_full(),
+                                            ),
+                                    )
+                                    .children(score_tree.map(|root| {
+                                        // Under the document, with its own scroll, so a long
+                                        // explanation never pushes the document out of view.
+                                        div()
+                                            .id("result-explanation")
+                                            .test_support()
+                                            .flex_none()
+                                            .max_h(rems(16.))
+                                            .flex()
+                                            .flex_col()
+                                            .border_t_1()
+                                            .border_color(border)
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .pt_2()
+                                                    .flex_none()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(t!("app.explain.heading").to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("result-explanation-rows")
+                                                    .flex_1()
+                                                    .min_h_0()
+                                                    .overflow_y_scrollbar()
+                                                    .child(explain_view::scores(&root, cx)),
+                                            )
+                                    }))
+                            }))
+                            .into_any_element()
+                    }
+                    (None, None) => Editor::new(&self.response)
+                        .bordered(false)
+                        .readonly(true)
+                        .h_full()
+                        .context_menu(editor_menu(self.response.clone(), false))
                         .into_any_element(),
-                        (None, None, None) => Editor::new(&self.response)
-                            .bordered(false)
-                            .readonly(true)
-                            .h_full()
-                            .context_menu(editor_menu(self.response.clone(), false))
-                            .into_any_element(),
-                    }),
+                }),
             );
         }
         viewer
@@ -6632,12 +6662,10 @@ impl Render for Console {
                     this.reopen_closed_tab(cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleTree, _, cx| {
-                this.sidebar_open = !this.sidebar_open;
-                cx.notify();
-            }))
+            .on_action(cx.listener(|this, _: &ToggleTree, window, cx| this.toggle_tree(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleReadonly, _, cx| this.toggle_readonly(cx)))
             .on_action(cx.listener(|this, _: &ToggleProfile, _, cx| this.toggle_profiling(cx)))
+            .on_action(cx.listener(|this, _: &ToggleExplain, _, cx| this.toggle_scoring(cx)))
             .on_action(
                 cx.listener(|this, _: &ShowHistory, window, cx| this.show_history(window, cx)),
             )
@@ -11140,6 +11168,47 @@ mod tests {
         }
     }
 
+    /// Hiding the tree while the focus is inside it must not leave the window without a focused
+    /// node: key bindings are dispatched from the focused node, so the palette key would be dead.
+    #[gpui_kit::test]
+    fn the_palette_key_still_works_after_the_focused_tree_is_hidden(cx: &mut TestAppContext) {
+        for in_list in [false, true] {
+            let (window, console) = console_window(cx);
+            cx.update(bind_keys);
+            let (filter, list) = cx.update(|cx| {
+                let this = console.read(cx);
+                (this.tree_filter.clone(), this.targets.clone())
+            });
+            cx.update_window(window, |_, window, cx| {
+                window.activate_window();
+                if in_list {
+                    list.update(cx, |state, cx| state.focus(window, cx));
+                } else {
+                    filter.update(cx, |state, cx| state.focus(window, cx));
+                }
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.update_window(window, |_, window, cx| {
+                window.click("toggle-tree", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            cx.update(|cx| assert!(!console.read(cx).sidebar_open));
+            cx.simulate_keystrokes(window, PALETTE_KEY);
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window.try_find_by_label("Turn readonly on").is_some(),
+                    "the palette opens although the tree that had the focus is gone \
+                     (list focused: {in_list})"
+                );
+            })
+            .unwrap();
+        }
+    }
+
     /// The palette opens from its key, lists the commands by their names, narrows as the query is
     /// typed, and runs the confirmed one through the console, closing itself first.
     #[gpui_kit::test]
@@ -11422,6 +11491,7 @@ mod tests {
                 "Show full documentation",
                 "Readonly",
                 "Profile",
+                "Explain",
             ],
             &[
                 "Command palette…",
@@ -12548,8 +12618,8 @@ mod tests {
                     hidden: HashSet::new(),
                     sort: None,
                     detail: None,
-                    tree: None,
                     profile: None,
+                    scores: None,
                     full_body: Some("x".repeat(1024)),
                     view: View::Json,
                     shown: String::new(),
@@ -12655,6 +12725,8 @@ mod tests {
 
         // Off: the request goes out as written, and the timings in a response are still offered.
         click(cx, "send-row");
+        // The request leaves on the client's runtime, so wait for it before counting.
+        wait_for(cx, || plain.calls() >= 1);
         assert_eq!(
             plain.calls(),
             1,
@@ -12671,6 +12743,7 @@ mod tests {
         click(cx, "profile");
         cx.update(|cx| assert!(console.read(cx).profiling));
         click(cx, "send-row");
+        wait_for(cx, || profiled.calls() + plain.calls() >= 2);
         assert_eq!(profiled.calls(), 1, "the sent search carries profile: true");
         let (view, has_profile) = view_after(cx, 2);
         assert!(has_profile);
@@ -12735,6 +12808,161 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(any.calls(), 0, "nothing is sent");
         cx.update(|cx| assert!(matches!(console.read(cx).run, Run::Idle)));
+    }
+
+    /// The Explain switch adds `explain: true` to what Run sends for a search, leaves the editor
+    /// alone, and the explanation arrives inside the hit the detail panel shows.
+    #[gpui_kit::test]
+    fn the_explain_switch_asks_for_score_explanations(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let scored = server.mock(|when, then| {
+            when.method(POST)
+                .path("/logs/_search")
+                .body_includes("\"explain\": true");
+            then.status(200).body(
+                r#"{"hits": {"total": {"value": 1}, "hits": [{"_index": "logs", "_id": "1",
+                    "_score": 1.0, "_source": {"a": 1},
+                    "_explanation": {"value": 3.0, "description": "sum of:", "details": [
+                        {"value": 2.25, "description": "weight(a:1) [PerFieldSimilarity], result of:",
+                         "details": []},
+                        {"value": 0.75, "description": "weight(b:2) [PerFieldSimilarity], result of:",
+                         "details": []}]}}]}}"#,
+            );
+        });
+        let plain = server.mock(|when, then| {
+            when.method(POST)
+                .path("/logs/_search")
+                .body_excludes("explain");
+            then.status(200).body("{}");
+        });
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+        let text = "POST logs/_search\n{\n  \"query\": {\"match_all\": {}}\n}\n";
+        place_request(cx, window, &console, text);
+        let click = |cx: &mut TestAppContext, id: &'static str| {
+            cx.update_window(window, |_, window, cx| {
+                window.click(id, cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        click(cx, "send-row");
+        wait_for(cx, || plain.calls() == 1);
+        assert_eq!(scored.calls(), 0, "off: sent as written");
+
+        click(cx, "explain");
+        cx.update(|cx| assert!(console.read(cx).scoring));
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if cx.update(|cx| matches!(console.read(cx).run, Run::Done { .. })) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        click(cx, "send-row");
+        wait_for(cx, || scored.calls() == 1);
+        for _ in 0..500 {
+            cx.run_until_parked();
+            let has = cx.update(|cx| console.read(cx).parsed.is_some());
+            if has {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.update(|cx| {
+            let this = console.read(cx);
+            assert_eq!(this.editor.read(cx).value().to_string(), text);
+            let hits = this.parsed.as_ref().expect("the hits are parsed");
+            assert!(hits.docs[0].contains("_explanation"));
+            assert_eq!(this.view, View::Scores, "the answer opens on the scores");
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("score-explanation").is_some());
+            assert!(window.try_find(("score-hit", 0usize)).is_some());
+            // The tree is open to the parts, each named and with its share of the sum.
+            assert!(
+                window
+                    .try_find_by_label("weight(a:1), 2.25, 75% of its parent")
+                    .is_some(),
+                "the strongest clause is a row with its share"
+            );
+            assert!(
+                window
+                    .try_find_by_label("weight(b:2), 0.75, 25% of its parent")
+                    .is_some()
+            );
+        })
+        .unwrap();
+
+        // Opening the row draws the explanation as its own list under the document.
+        cx.update(|cx| console.update(cx, |this, _| this.view = View::Table));
+        cx.update(|cx| {
+            let table = console.read(cx).hits.clone().expect("the table is built");
+            table.update(cx, |_, cx| cx.emit(TableEvent::SelectRow(0)));
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("result-explanation").is_some(),
+                "the explanation panel is drawn"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Run and Stop take turns in one slot; the buttons after it must not move when they swap.
+    #[gpui_kit::test]
+    fn the_toolbar_does_not_shift_when_run_becomes_stop(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new("http://127.0.0.1:1")).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+        place_request(cx, window, &console, "GET _cluster/health\n");
+        let spot = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let at = |id: &'static str| {
+                    let b = window.try_find(id).expect(id).bounds();
+                    (b.origin.x.as_f32(), b.size.width.as_f32())
+                };
+                (at("send-row"), at("format"), at("explain"))
+            })
+            .unwrap()
+        };
+        let idle = spot(cx);
+        cx.update(|cx| console.update(cx, |this, _| this.run = Run::Sending));
+        let sending = spot(cx);
+        assert_eq!(
+            idle.0.1, sending.0.1,
+            "Run and Stop are as wide as each other"
+        );
+        assert_eq!(idle.1, sending.1, "Format stays where it was");
+        assert_eq!(idle.2, sending.2, "so does Explain");
+    }
+
+    /// Profile and Explain are at the right end of the request row, apart from Run and Format,
+    /// and each is there once.
+    #[gpui_kit::test]
+    fn the_mode_switches_are_at_the_right_end_of_the_toolbar(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new("http://127.0.0.1:1")).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+        place_request(cx, window, &console, "GET _cluster/health\n");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let x = |id: &'static str| window.try_find(id).expect(id).bounds();
+            let (run, format) = (x("send-row"), x("format"));
+            let (profile, explain) = (x("profile"), x("explain"));
+            assert!(profile.origin.x > format.right() + px(100.), "{profile:?}");
+            assert!(explain.origin.x > profile.origin.x);
+            assert!(window.try_find("profile-active").is_none());
+            assert!(window.try_find("explain-active").is_none());
+            assert!(format.origin.x > run.origin.x);
+        })
+        .unwrap();
     }
 
     /// Runs the test app until `done` holds, allowing a real HTTP response to arrive from the

@@ -267,7 +267,7 @@ impl ProfileView {
                         ListItem::new(SharedString::from(entry.item().id.to_string()))
                             .selected(selected)
                             .accessibility_label(label.clone())
-                            .text_sm()
+                            .text_xs()
                             .p_0()
                             .child(
                                 div()
@@ -391,7 +391,7 @@ impl ProfileView {
                         ListItem::new(SharedString::from(id.to_string()))
                             .selected(selected)
                             .accessibility_label(described)
-                            .text_sm()
+                            .text_xs()
                             .p_0()
                             .child(
                                 div()
@@ -547,7 +547,7 @@ impl ProfileView {
         let Some(node) = self.selected_node() else {
             return panel
                 .p_3()
-                .text_sm()
+                .text_xs()
                 .text_color(muted)
                 .child(t!("app.profile.select_node").to_string());
         };
@@ -589,7 +589,7 @@ impl ProfileView {
                         .flex_col()
                         .gap_2()
                         .p_3()
-                        .text_sm()
+                        .text_xs()
                         .child(
                             div()
                                 // Room for the collapse button in the corner.

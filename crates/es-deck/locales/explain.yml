@@ -1,0 +1,34 @@
+_version: 2
+app:
+  explain:
+    toggle_label:
+      en: 'Explain'
+      zh-CN: '评分解释'
+    menu_toggle:
+      en: 'Explain'
+      zh-CN: '评分解释'
+    toggle_on_tooltip:
+      en: 'Explain is on: _search requests run with explain, and each hit carries the explanation of its score'
+      zh-CN: '评分解释已开启：运行 _search 请求时附带 explain，每条命中都会带上得分的计算过程'
+    toggle_off_tooltip:
+      en: 'Explain is off: turn on to see how each hit got its score'
+      zh-CN: '评分解释已关闭：开启后可查看每条命中得分的计算过程'
+    body_not_json_title:
+      en: 'Request body is not valid JSON'
+      zh-CN: '请求体不是合法的 JSON'
+    body_not_json_detail:
+      en: 'Fix the body so it is one JSON object, then run again.'
+      zh-CN: '请先将请求体修正为一个 JSON 对象，再重新运行。'
+    heading:
+      en: 'Score explanation'
+      zh-CN: '评分解释'
+    more_lines:
+      en: '… %{count} more lines not shown'
+      zh-CN: '…… 另有 %{count} 行未显示'
+    scores_view:
+      en: 'Scores'
+      zh-CN: '评分解释'
+    no_explanation:
+      en: 'This hit has no explanation.'
+      zh-CN: '这条命中没有评分解释。'
+

@@ -64,8 +64,17 @@ pub fn parse_hits(body: &str) -> Option<Hits> {
             }
         }
     }
-    let columns = ["_id", "_index", "_score"]
-        .into_iter()
+    // Present only when the request asked for explanations. The column carries the explained
+    // score: a sorted search reports `_score: null`, and this is then the only score in the table.
+    let explained = list.iter().any(|h| h.get("_explanation").is_some());
+    let meta: &[&str] = if explained {
+        &["_id", "_index", "_score", "_explanation"]
+    } else {
+        &["_id", "_index", "_score"]
+    };
+    let columns = meta
+        .iter()
+        .copied()
         .chain(keys.iter().copied())
         .map(String::from)
         .collect();
@@ -73,9 +82,9 @@ pub fn parse_hits(body: &str) -> Option<Hits> {
         .iter()
         .map(|h| {
             let src = h.get("_source");
-            ["_id", "_index", "_score"]
-                .into_iter()
-                .map(|k| h.get(k))
+            meta.iter()
+                .copied()
+                .map(|k| meta_value(h, k))
                 .chain(keys.iter().map(|k| src.and_then(|s| s.get(*k))))
                 .map(|v| (cell(v), kind(v)))
                 .unzip::<_, _, Vec<_>, Vec<_>>()
@@ -94,6 +103,14 @@ pub fn parse_hits(body: &str) -> Option<Hits> {
     })
 }
 
+/// A metadata column of a hit. `_explanation` is shown as its root value.
+fn meta_value<'a>(hit: &'a Value, key: &str) -> Option<&'a Value> {
+    match key {
+        "_explanation" => hit.get("_explanation").and_then(|e| e.get("value")),
+        key => hit.get(key),
+    }
+}
+
 /// The full value of `column` in one hit, from the hit's pretty-printed JSON. The metadata
 /// columns `_id`, `_index` and `_score` come from the hit itself; every other column is a
 /// top-level field of `_source`. `None` when the hit or the field is absent.
@@ -101,6 +118,7 @@ pub fn cell_value(hit: &str, column: &str) -> Option<Value> {
     let hit: Value = serde_json::from_str(hit).ok()?;
     match column {
         "_id" | "_index" | "_score" => hit.get(column).cloned(),
+        "_explanation" => meta_value(&hit, column).cloned(),
         field => hit.get("_source")?.get(field).cloned(),
     }
 }
@@ -162,6 +180,23 @@ fn cell(v: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explained_hits_get_a_score_column_even_when_sorted() {
+        let body = r#"{"hits":{"hits":[
+            {"_index":"a","_id":"1","_score":null,"sort":[5],"_source":{"x":1},
+             "_explanation":{"value":2.5,"description":"sum of:","details":[]}}]}}"#;
+        let h = parse_hits(body).unwrap();
+        assert_eq!(h.columns[..4], ["_id", "_index", "_score", "_explanation"]);
+        assert_eq!(h.rows[0][2], "null");
+        assert_eq!(h.rows[0][3], "2.5");
+        assert_eq!(
+            cell_value(&h.docs[0], "_explanation"),
+            Some(serde_json::json!(2.5))
+        );
+        let plain = parse_hits(r#"{"hits":{"hits":[{"_id":"1","_source":{"x":1}}]}}"#).unwrap();
+        assert!(!plain.columns.contains(&"_explanation".to_string()));
+    }
 
     #[test]
     fn builds_columns_from_the_union_of_source_keys() {
