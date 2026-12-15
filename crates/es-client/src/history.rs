@@ -19,6 +19,10 @@ pub struct Entry {
     /// Includes the query string, as typed.
     pub path: String,
     pub body: Option<String>,
+    /// The console the request was sent from, by name. Files written before it was recorded have
+    /// none, and so does a request sent from somewhere that is not a console.
+    #[serde(default)]
+    pub console: Option<String>,
     /// Unix seconds of the latest send.
     pub at: u64,
     /// How many times this request was sent. Files written before the count existed read as 1.
@@ -32,7 +36,7 @@ fn one() -> u32 {
 
 /// Appends `entry` (newest last). An earlier send of the same request on the same connection is
 /// folded into it: the older entry is dropped and its count carried over, so each request appears
-/// once, at the position of its latest send. Returns false when it was not recorded: a request
+/// once, at the position of its latest send, and under the console of its latest send. Returns false when it was not recorded: a request
 /// whose body may hold credentials.
 pub fn record(entries: &mut Vec<Entry>, mut entry: Entry) -> bool {
     let sensitive = entry
@@ -77,6 +81,7 @@ mod tests {
             method: "GET".into(),
             path: path.into(),
             body: None,
+            console: None,
             at: 0,
             count: 1,
         }
@@ -117,6 +122,7 @@ mod tests {
         let text = r#"{"connection":"c","method":"GET","path":"a","body":null,"at":5}"#;
         let e: Entry = serde_json::from_str(text).unwrap();
         assert_eq!(e.count, 1);
+        assert_eq!(e.console, None, "and from no console");
     }
 
     #[test]

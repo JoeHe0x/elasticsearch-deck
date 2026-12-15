@@ -238,6 +238,7 @@ mod tests {
             method: "GET".into(),
             path: path.into(),
             body: None,
+            console: None,
             at: 0,
             count: 1,
         }

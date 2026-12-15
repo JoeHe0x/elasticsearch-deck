@@ -1506,7 +1506,7 @@ impl Console {
                             Folder::Indices | Folder::Aliases | Folder::DataStreams => {
                                 this.open_browser(label, cx)
                             }
-                            _ => this.append_request(text, None, cx),
+                            _ => this.append_request(text, None, false, cx),
                         }
                     }
                 }
@@ -1548,9 +1548,18 @@ impl Console {
             if let ListEvent::Confirm(ix) = ev {
                 let entry = list.read(cx).delegate().entry(*ix).cloned();
                 if let Some(e) = entry {
-                    let body = e.body.unwrap_or_default();
+                    let body = e.body.clone().unwrap_or_default();
                     let dialog = this.history_dialog;
-                    this.append_request(format!("{} {}\n{body}", e.method, e.path), dialog, cx);
+                    // Back to the console it was sent from; without one, the current console.
+                    if let Some(name) = e.console.as_deref() {
+                        this.show_named_console(name.to_string(), cx);
+                    }
+                    this.append_request(
+                        format!("{} {}\n{body}", e.method, e.path),
+                        dialog,
+                        true,
+                        cx,
+                    );
                 }
             }
         })
@@ -3258,10 +3267,12 @@ impl Console {
     /// `dialog` is the dialog the request was picked from, closed by id once the append runs. A
     /// Data Browser or the Dashboard in front of the editor gives way to the console first;
     /// appending to a hidden console would look like nothing happened.
+    /// With `reuse`, a request the console already holds is not added again: the caret goes to it.
     fn append_request(
         &mut self,
         request: String,
         dialog: Option<DialogId>,
+        reuse: bool,
         cx: &mut Context<Self>,
     ) {
         if self.browsers.contains_key(&self.active) {
@@ -3287,6 +3298,15 @@ impl Console {
                 });
                 editor.update(cx, |state, cx| {
                     let mut text = state.value().to_string();
+                    let held = reuse
+                        .then(|| es_client::Request::at(&request, 0))
+                        .flatten()
+                        .and_then(|wanted| wanted.position_in(&text));
+                    if let Some(at) = held {
+                        state.set_selected_range(at..at, cx);
+                        state.focus(window, cx);
+                        return;
+                    }
                     if !text.is_empty() && !text.ends_with("\n\n") {
                         text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
                     }
@@ -3304,6 +3324,26 @@ impl Console {
             let _ = this.update(cx, |this, cx| this.lint(cx));
         })
         .detach();
+    }
+
+    /// Brings the console called `name` to the editor: its tab when one is open, otherwise the
+    /// saved console opened in a new tab, and when it no longer exists, an empty one under the same
+    /// name. The console already shown is left alone, so its unsaved text is not reloaded.
+    fn show_named_console(&mut self, name: String, cx: &mut Context<Self>) {
+        // Consoles belong to a connection; without one there is nothing to open.
+        if self.summary.is_none() || self.browsers.contains_key(&name) || self.active == name {
+            return;
+        }
+        if let Some(ix) = self.tabs.iter().position(|t| *t == name) {
+            self.select_tab(ix, cx);
+            return;
+        }
+        let text = self
+            .library
+            .read(cx)
+            .console(&self.connection_name(), &name)
+            .unwrap_or_default();
+        self.open_console(name, text, cx);
     }
 
     /// Leaves the Data Browser for the last console tab, so the editor is visible again. A tab
@@ -3351,6 +3391,9 @@ impl Console {
             method: req.method.clone(),
             path: req.path.clone(),
             body: req.body.clone(),
+            // A Data Browser is not a console: its requests have none to return to.
+            console: (!self.browsers.contains_key(&self.active) && !self.active.is_empty())
+                .then(|| self.active.clone()),
             at,
             count: 1,
         };
@@ -3448,7 +3491,7 @@ impl Console {
             ConsoleOp::OpenConsole => self.open_named(name, cx),
             ConsoleOp::ToggleFields(folder) => self.toggle_fields(folder, &name, window, cx),
             ConsoleOp::ShowSettings => {
-                self.append_request(format!("GET {name}/_settings\n"), None, cx)
+                self.append_request(format!("GET {name}/_settings\n"), None, false, cx)
             }
             ConsoleOp::AddAlias => self.add_alias_dialog(name, window, cx),
             ConsoleOp::RemoveAlias(alias) => self.confirm_remove_alias(name, alias, window, cx),
@@ -12123,6 +12166,7 @@ mod tests {
             method: "GET".into(),
             path: "_cat/health".into(),
             body: None,
+            console: None,
             at: 1_700_000_000,
             count: 1,
         };
@@ -12171,6 +12215,105 @@ mod tests {
         .unwrap();
     }
 
+    /// A request goes back to the console it was sent from: that console's tab when it is open,
+    /// and a new one under its name when it no longer exists. Neither takes the current console's
+    /// text.
+    #[gpui_kit::test]
+    fn a_history_pick_returns_to_the_console_it_was_sent_from(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        let library = cx.update(|cx| console.read(cx).library.clone());
+        let entry = Entry {
+            connection: "c1".into(),
+            method: "GET".into(),
+            path: "_cat/health".into(),
+            body: None,
+            console: Some("Old".into()),
+            at: 1_700_000_002,
+            count: 1,
+        };
+        cx.update(|cx| library.update(cx, |library, cx| library.record(entry.clone(), cx)));
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                this.open_console("Other".into(), "GET other\n".into(), cx)
+            })
+        });
+        cx.run_until_parked();
+        let key = format!("{}{}{}{:?}", entry.at, entry.method, entry.path, entry.body);
+        let row = ("history-row", row_id(&key));
+        let pick = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+                window.click("rail-history", cx);
+                window.render_frame(cx);
+                window.click(row, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let state = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let console = console.read(cx);
+                (
+                    console.active.clone(),
+                    console.tabs.iter().filter(|t| *t == "Old").count(),
+                    console.editor.read(cx).value().to_string(),
+                )
+            })
+        };
+
+        // The console is gone: it is created again, and the request lands in it, not in Other.
+        pick(cx);
+        let (active, olds, text) = state(cx);
+        assert_eq!((active.as_str(), olds), ("Old", 1));
+        assert!(text.contains("GET _cat/health"), "{text:?}");
+        assert!(!text.contains("GET other"), "{text:?}");
+
+        // Its tab is open but another is in front: back to the tab, without a second one.
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                this.open_console("Other".into(), "GET other\n".into(), cx)
+            })
+        });
+        cx.run_until_parked();
+        pick(cx);
+        let (active, olds, text) = state(cx);
+        assert_eq!((active.as_str(), olds), ("Old", 1));
+        assert!(!text.contains("GET other"), "{text:?}");
+        assert_eq!(
+            text.matches("GET _cat/health").count(),
+            1,
+            "a request the console already holds is found, not added again: {text:?}"
+        );
+    }
+
+    /// A request sent from a console you opened is recorded under that console, not the default.
+    #[gpui_kit::test]
+    fn a_request_is_recorded_under_the_console_that_sent_it(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.update(|cx| console.update(cx, |this, cx| this.new_console(cx)));
+        cx.run_until_parked();
+        let req = Request {
+            method: "GET".into(),
+            path: "a/_search".into(),
+            body: None,
+        };
+        cx.update(|cx| {
+            console.update(cx, |this, cx| {
+                assert_eq!(this.active, "Console 1");
+                this.remember(&req, cx);
+            })
+        });
+        let library = cx.update(|cx| console.read(cx).library.clone());
+        let recorded = cx.update(|cx| library.read(cx).history("c1"));
+        assert_eq!(
+            recorded.last().and_then(|e| e.console.as_deref()),
+            Some("Console 1")
+        );
+    }
+
     /// A pick from History is appended by a queued task. If another dialog is opened before that
     /// task runs, only History may close; closing the topmost dialog would take the newer one.
     #[gpui_kit::test]
@@ -12182,6 +12325,7 @@ mod tests {
             method: "GET".into(),
             path: "_cat/health".into(),
             body: None,
+            console: None,
             at: 1_700_000_001,
             count: 1,
         };

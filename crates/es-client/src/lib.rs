@@ -171,6 +171,31 @@ impl Request {
     }
 }
 
+impl Request {
+    /// Where in `text` a request like this one already stands: the byte offset of the start of its
+    /// request line, the last one when it appears more than once. A `pretty` parameter that the
+    /// console adds when sending is not part of the comparison, since the text never had it.
+    pub fn position_in(&self, text: &str) -> Option<usize> {
+        let same = |a: &Request| {
+            a.method == self.method
+                && without_pretty(&a.path) == without_pretty(&self.path)
+                && a.body == self.body
+        };
+        es_dsl_core::split_blocks(text)
+            .iter()
+            .rev()
+            .find(|block| Request::at(text, block.line.start).is_some_and(|r| same(&r)))
+            .map(|block| block.line.start)
+    }
+}
+
+/// `path` without the trailing `pretty` parameter the console appends when it sends.
+fn without_pretty(path: &str) -> &str {
+    path.strip_suffix("?pretty")
+        .or_else(|| path.strip_suffix("&pretty"))
+        .unwrap_or(path)
+}
+
 /// Non-2xx statuses are not errors: Elasticsearch explains failures in the body, which the console shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
@@ -368,6 +393,48 @@ async fn execute(http: &reqwest::Client, auth: &Auth, url: &str, req: Request) -
 
 #[cfg(test)]
 mod tests {
+    /// A request sent from the console carries a `pretty` parameter the text never had; finding it
+    /// again must not depend on it, nor on the other requests around it.
+    #[test]
+    fn a_sent_request_is_found_in_the_text_it_came_from() {
+        let text = "GET a/_search\n{\"q\": 1}\n\nGET _cluster/health\n\nGET _cluster/health?x=1\n";
+        let sent = |method: &str, path: &str, body: Option<&str>| Request {
+            method: method.into(),
+            path: path.into(),
+            body: body.map(|b| format!("{b}\n")),
+        };
+        let at = |r: Request| r.position_in(text);
+        assert_eq!(
+            at(sent("GET", "_cluster/health?pretty", None)),
+            Some(text.find("GET _cluster/health\n").unwrap())
+        );
+        assert_eq!(
+            at(sent("GET", "a/_search?pretty", Some("{\"q\": 1}"))),
+            Some(0)
+        );
+        assert_eq!(
+            at(sent("GET", "_cluster/health?x=1&pretty", None)),
+            Some(text.find("GET _cluster/health?x=1").unwrap())
+        );
+        assert_eq!(
+            at(sent("GET", "a/_search?pretty", Some("{\"q\": 2}"))),
+            None,
+            "another body"
+        );
+        assert_eq!(
+            at(sent("POST", "a/_search?pretty", Some("{\"q\": 1}"))),
+            None,
+            "another method"
+        );
+        let twice = format!("{text}\nGET _cluster/health\n");
+        let last = sent("GET", "_cluster/health", None).position_in(&twice);
+        assert_eq!(
+            last,
+            Some(twice.rfind("GET _cluster/health").unwrap()),
+            "the last one"
+        );
+    }
+
     use super::*;
     use httpmock::prelude::*;
 
