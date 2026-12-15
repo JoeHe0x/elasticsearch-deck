@@ -17,7 +17,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::input::RopeExt as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::TitleBar;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandState};
 use gpui_kit::component::dialog::{AlertDialog, DialogFooter, DialogId};
 use gpui_kit::component::input::{
@@ -805,6 +805,9 @@ fn status_region(run: &Run, notice: Option<&SharedString>) -> LiveRegion {
 
 /// The notification id of a request that was stopped before it ran; see [`Console::fail`].
 struct FailureNote;
+
+/// The corner radius of the request toolbar's buttons: soft, but well short of a full capsule.
+const TOOLBAR_RADIUS: ButtonRounded = ButtonRounded::Size(gpui_kit::px(8.));
 
 /// The notification id of a send that failed with no response. One per window: a later failure
 /// replaces the last toast instead of stacking another.
@@ -5038,46 +5041,92 @@ impl Console {
             })
     }
 
-    /// The commands that act on the request under the caret — send, stop, format — as a fixed row
-    /// above the editor, Send first. The row does not move with the caret: Send acts on whichever
-    /// request the caret is in, and without one it says so in a toast. The same commands are in the
-    /// menus and have key bindings.
+    /// Send, or Stop while a request is in flight, as an icon in the editor's gutter on the first line of the request under the caret,
+    /// where the request's URL starts. [`crate::active_frame`] places it; it is not in the layout.
+    /// The same command is in the menus and has a key binding.
+    fn render_send_lead(&self, cx: &mut Context<Self>) -> AnyElement {
+        let sending = matches!(self.run, Run::Sending);
+        let editor = self.editor.clone();
+        // A bare icon in the gutter, like the line's other gutter marks: no fill, only the color
+        // says it is a command.
+        let (primary, danger) = (cx.theme().primary, cx.theme().danger);
+        div()
+            .flex()
+            .on_mouse_down(MouseButton::Left, no_drag)
+            // The editor decides what is under the pointer from its position alone, not from what
+            // is drawn above it; clear it so the control does not open a token's documentation.
+            .on_mouse_move(move |_, _, cx| {
+                editor.update(cx, |state, cx| state.clear_hover_state(cx));
+                cx.stop_propagation();
+            })
+            .child(if sending {
+                // The same spot stops what it started, so the way out is where the pointer already is.
+                Button::new("send")
+                    .xsmall()
+                    .compact()
+                    .ghost()
+                    .icon(Icon::new(IconName::Square).text_color(danger))
+                    .tooltip(t!("app.console.request.stop_tooltip").to_string())
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+            } else {
+                Button::new("send")
+                    .xsmall()
+                    .compact()
+                    .ghost()
+                    .icon(Icon::new(IconName::Play).text_color(primary))
+                    .disabled(self.http.is_none())
+                    .tooltip(
+                        t!("app.console.request.send_tooltip", shortcut = SEND_SHORTCUT)
+                            .to_string(),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+            })
+            .into_any_element()
+    }
+
+    /// Send (Stop while a request is in flight) and Format as a fixed row above the editor, for a
+    /// command that is always in the same place; [`Self::render_send_lead`] is the one at the request. The row does not move with
+    /// the caret. The same commands are in the menus and have key bindings.
     fn render_request_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let sending = matches!(self.run, Run::Sending);
         let connected = self.http.is_some();
         let border = cx.theme().border;
-        // Send leads and is the one filled control. Stop only exists while there is something to
-        // stop, so the row is as short as the situation allows.
+        // Softer than the card's own edges: the row is a quiet shelf for the commands, not a panel.
+        let hairline = border.opacity(0.6);
+        // One slot for Send and Stop: while a request is in flight the same button stops it, so
+        // the row never gains a control or shifts the ones after it.
         let bar = Toolbar::new("request-toolbar")
-            .content(
-                Button::new("send")
+            .content(if sending {
+                Button::new("send-row")
                     .xsmall()
+                    .rounded(TOOLBAR_RADIUS)
+                    .danger()
+                    // The spinner is the icon, not `loading`: a loading button ignores clicks, and
+                    // this one has to stay clickable to stop.
+                    .icon(Spinner::new().xsmall())
+                    .label(t!("app.console.request.stop").to_string())
+                    .tooltip(t!("app.console.request.stop_tooltip").to_string())
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+            } else {
+                Button::new("send-row")
+                    .xsmall()
+                    .rounded(TOOLBAR_RADIUS)
+                    .primary()
                     .icon(IconName::Play)
                     .label(t!("app.console.request.send").to_string())
-                    .primary()
-                    .loading(sending)
                     .disabled(!connected)
                     .tooltip(
                         t!("app.console.request.send_tooltip", shortcut = SEND_SHORTCUT)
                             .to_string(),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-            )
-            .when(sending, |bar| {
-                bar.content(
-                    Button::new("cancel")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Square)
-                        .label(t!("app.console.request.stop").to_string())
-                        .tooltip(t!("app.console.request.stop_tooltip").to_string())
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                )
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
             })
+            .content(bar_divider(border).mx_1().h_3p5())
             .content(
                 Button::new("format")
                     .ghost()
                     .xsmall()
+                    .rounded(TOOLBAR_RADIUS)
                     .icon(IconName::Braces)
                     .label(t!("app.console.request.format").to_string())
                     .disabled(!connected)
@@ -5094,16 +5143,20 @@ impl Console {
             .flex_none()
             .flex()
             .items_center()
-            .h_6()
+            // The left padding lines the first button up with the gutter below it, which starts
+            // after the editor's own 6px of padding.
+            .h_7()
+            .pl_1p5()
+            .pb_px()
             .border_b_1()
-            .border_color(border)
-            .child(bar.min_h_0().gap_px())
+            .border_color(hairline)
+            .child(bar.min_h_0().gap_1())
             .into_any_element()
     }
 
     /// Always-visible commands, in the title bar next to the menus; the same ones are in the menus.
     /// Only window-level commands live here: layout, saving and the safety switch. History is on
-    /// the rail, next to Settings. The request's own commands are a fixed row above the editor, see
+    /// the rail, next to Settings. The request's own commands are a fixed row above the editor and Send in the gutter, see
     /// [`Self::render_request_toolbar`].
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Without a connection there is no editor or tree for these commands to act on; leave
@@ -6400,7 +6453,7 @@ impl Render for Console {
                                                                     // The room the JSON path needs below the last request.
                                                                     .child(div().flex_none().h_5())
                                                                     .child(self.paint.frame_overlay(
-                                                                        None,
+                                                                        Some(self.render_send_lead(cx)),
                                                                         self.render_json_path(surfaces, cx),
                                                                     ))
                                                                     .child(hover_card::overlay(
@@ -8319,10 +8372,11 @@ mod tests {
         );
     }
 
-    /// The request's commands are a fixed row above the editor, Send first, and stay where they
-    /// are when the caret moves to another request or there is none.
+    /// Format is in a fixed row above the editor. Send is an icon in the gutter, left of the first
+    /// line of the request under the caret: it follows the caret to the next request and is absent
+    /// when there is no request.
     #[gpui_kit::test]
-    fn the_request_commands_are_a_fixed_row_above_the_editor(cx: &mut TestAppContext) {
+    fn send_is_in_the_gutter_of_the_request_and_format_in_a_fixed_row(cx: &mut TestAppContext) {
         let (window, console) = console_window(cx);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         cx.update(|cx| {
@@ -8360,45 +8414,73 @@ mod tests {
         };
         place(cx, doc, 0);
         let title = position(cx, "save-console").expect("the window commands are in the title bar");
-        let first = position(cx, "send").expect("send is in the request row");
+        let send = position(cx, "send").expect("send is in the gutter of the first request");
+        let row_send = position(cx, "send-row").expect("send is in the request row too");
         let format = position(cx, "format").expect("format is in the request row");
         assert!(
-            first.1 > title.1,
+            format.1 > title.1,
             "the row is in the editor, not the title bar"
         );
-        assert_eq!(first.1, format.1, "one row");
-        assert!(first.0 < format.0, "send leads");
-        let (card_top, line_top, send_height) = cx
+        assert_eq!(row_send.1, format.1, "one row");
+        assert!(row_send.0 < format.0, "send leads the row");
+        let (card_top, line_top, text_left) = cx
             .update_window(window, |_, window, cx| {
                 use gpui_kit::EntityInputHandler as _;
                 let card = window.find("editor-card").bounds().origin.y.as_f32();
-                let send = window.find("send").bounds().size.height.as_f32();
-                let line = editor.update(cx, |state, cx| {
+                editor.update(cx, |state, cx| {
                     let at = state.text_bounds().unwrap();
                     let b = state.bounds_for_range(0..3, at, window, cx).unwrap();
-                    b.origin.y.as_f32()
-                });
-                (card, line, send)
+                    (card, b.origin.y.as_f32(), b.origin.x.as_f32())
+                })
             })
             .unwrap();
-        assert!(first.1 >= card_top, "the row is inside the card");
+        assert!(format.1 >= card_top, "the row is inside the card");
         assert!(
-            first.1 + send_height <= line_top,
-            "the row ends above line 1 ({} vs {})",
-            first.1 + send_height,
+            send.0 < text_left,
+            "send is left of the URL ({} vs {})",
+            send.0,
+            text_left
+        );
+        let height = cx
+            .update_window(window, |_, window, _| {
+                window.find("send").bounds().size.height.as_f32()
+            })
+            .unwrap();
+        // Centered on the first line: its box overlaps the line's.
+        assert!(
+            send.1 + height > line_top && send.1 < line_top + 24.0,
+            "send is on the first line ({} vs {})",
+            send.1,
             line_top
         );
         place(cx, doc, second);
+        let next = position(cx, "send").expect("send follows the caret to the second request");
+        assert!(next.1 > send.1, "send moved down with the caret");
+        assert_eq!(next.0, send.0, "both requests share the gutter column");
         assert_eq!(
-            position(cx, "send"),
-            Some(first),
+            position(cx, "format"),
+            Some(format),
             "the row does not follow the caret"
         );
+        assert_eq!(position(cx, "send-row"), Some(row_send));
         place(cx, "", 0);
+        assert!(position(cx, "send").is_none(), "no request, no send");
+        // In flight, both spots are Stop and nothing is added to the row.
+        place(cx, doc, 0);
+        cx.update(|cx| console.update(cx, |this, _| this.run = Run::Sending));
+        for _ in 0..2 {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        assert_eq!(position(cx, "send"), Some(send), "stop takes send's place");
         assert_eq!(
-            position(cx, "send"),
-            Some(first),
-            "the row stays without a request"
+            position(cx, "send-row"),
+            Some(row_send),
+            "the row's send stays put"
+        );
+        assert!(
+            position(cx, "cancel").is_none(),
+            "stop is not a second control"
         );
     }
 

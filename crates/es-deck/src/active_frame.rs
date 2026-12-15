@@ -7,10 +7,10 @@
 //! reports itself (`bounds_for_range`, the call that places IME candidates). Asking the editor
 //! keeps the box right under scrolling, folding and resizing without duplicating its layout.
 //!
-//! The request's own commands sit on the same outline: [`overlay`] places a toolbar element above
-//! the box, left edges aligned, so the commands are at the request they act on. The JSON path at
-//! the caret is docked the same way below the box. Both are prepainted in the same pass that
-//! measures the lines, so they follow the box within one frame while scrolling.
+//! The request's run control sits on the same outline: [`overlay`] places a `lead` element in the
+//! editor's gutter icon column, on the request's first line, so the command is at the request it
+//! acts on. The JSON path at the caret is docked below the box. Both are prepainted in the same pass
+//! that measures the lines, so they follow the box within one frame while scrolling.
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -61,10 +61,9 @@ fn hint_width(hints: &HintLabels, line: &Range<usize>, window: &mut Window) -> f
 const PAD_LEFT: f32 = 6.0;
 const PAD_RIGHT: f32 = 10.0;
 
-/// Space between the toolbar's bottom edge and the outline, in logical pixels. Small on purpose: a
-/// request is usually separated from the one above by a single blank line, which is the room the
-/// toolbar has to fit in.
-const DOCK_GAP: f32 = 1.0;
+/// The editor's left padding in code-editor mode, in logical pixels: the gutter starts this far in
+/// from the editor's left edge (the kit's `input_px` for the small size, capped at 6).
+const GUTTER_PAD_LEFT: f32 = 6.0;
 
 /// One line's box in window coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -161,14 +160,16 @@ fn bounding_row(corners: &[(f32, f32)]) -> Row {
     }
 }
 
-/// Where the top-left corner of a toolbar of `tool` (width, height) goes, in window coordinates:
-/// just above the outline, left edges aligned. `view` is the area the overlay may paint in; the
-/// toolbar never leaves it, so the room reserved above the first line is the lowest it can go.
-pub fn dock(frame: Row, tool: (f32, f32), view: Row) -> (f32, f32) {
+/// Where the top-left corner of a `lead` element of `tool` (width, height) goes, in window
+/// coordinates: centered on the gutter's icon column, which the kit lays out as `0.8` line heights
+/// with the icon `0.6` line heights wide against the column's right side, and vertically centered
+/// on `first`, the request's first line. `view` is the area the overlay covers, whose left edge is
+/// the editor's.
+pub fn lead_slot(first: Row, tool: (f32, f32), view: Row) -> (f32, f32) {
     let (w, h) = tool;
-    let x = frame.left.min(view.right - w).max(view.left);
-    let y = (frame.top - DOCK_GAP - h).max(view.top);
-    (x, y)
+    let line = first.bottom - first.top;
+    let center = view.left + GUTTER_PAD_LEFT + line * 0.5;
+    (center - w / 2.0, first.top + (line - h) / 2.0)
 }
 
 /// Where the top-left corner of a footer of `tool` (width, height) goes, in window coordinates:
@@ -186,33 +187,25 @@ pub fn dock_below(frame: Row, tool: (f32, f32), view: Row) -> (f32, f32) {
 /// already placed.
 struct Prepared {
     corners: Vec<(f32, f32)>,
-    toolbar: Option<AnyElement>,
+    lead: Option<AnyElement>,
     footer: Option<AnyElement>,
 }
 
 /// The overlay to place over the request editor, inside a container that is `relative`.
-/// `toolbar`, when there is one, is shown above the outline while the caret is in a request, and
-/// not at all otherwise; a toolbar that is always visible belongs in the layout instead;
+/// `lead`, when there is one, is shown in the gutter on the request's first line while the caret is
+/// in a request and that line is on screen, and not at all otherwise;
 /// `footer` is shown below it on the same terms. The overlay covers the whole container, so the
 /// container decides how far above the first line and below the last line they may go.
 pub fn overlay(
     editor: Entity<EditorState>,
     lines: Lines,
     hints: HintLabels,
-    toolbar: Option<AnyElement>,
+    lead: Option<AnyElement>,
     footer: Option<AnyElement>,
 ) -> impl IntoElement {
     canvas(
         move |bounds, window, cx| {
-            prepare(
-                bounds,
-                &editor,
-                (&lines, &hints),
-                toolbar,
-                footer,
-                window,
-                cx,
-            )
+            prepare(bounds, &editor, (&lines, &hints), lead, footer, window, cx)
         },
         |_, prepared, window, cx| {
             if let Some(prepared) = prepared {
@@ -233,14 +226,15 @@ pub fn to_row(b: Bounds<Pixels>) -> Row {
     }
 }
 
-/// The corners of the outline around the request's visible lines, in window coordinates.
-fn measure(
+/// The request's visible lines in window coordinates, and whether the first of the request's lines
+/// is among them (it is not when it has scrolled out above).
+fn measure_rows(
     editor: &Entity<EditorState>,
     lines: &[Range<usize>],
     hints: &HintLabels,
     window: &mut Window,
     cx: &mut App,
-) -> Option<Vec<(f32, f32)>> {
+) -> (Vec<Row>, bool) {
     let candidates: Vec<(bool, Row)> = editor.update(cx, |state, cx| {
         let Some(at) = state.text_bounds() else {
             return Vec::new();
@@ -258,7 +252,23 @@ fn measure(
             })
             .collect()
     });
-    outline(&visible_run(&candidates))
+    let rows = visible_run(&candidates);
+    let first_visible = match (rows.first(), candidates.first()) {
+        (Some(row), Some((_, first))) => row == first,
+        _ => false,
+    };
+    (rows, first_visible)
+}
+
+/// The corners of the outline around the request's visible lines, in window coordinates.
+fn measure(
+    editor: &Entity<EditorState>,
+    lines: &[Range<usize>],
+    hints: &HintLabels,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Vec<(f32, f32)>> {
+    outline(&measure_rows(editor, lines, hints, window, cx).0)
 }
 
 /// The box around a request's `lines`, in window coordinates, as the outline draws it. `None`
@@ -273,33 +283,38 @@ pub fn request_frame(
     measure(editor, lines, hints, window, cx).map(|corners| bounding_row(&corners))
 }
 
-/// Measures the request's lines and places the toolbar. This runs in prepaint, after the editor's
-/// own prepaint has stored this frame's layout, and before paint, because the toolbar's buttons
-/// register their hit areas while being prepainted.
+/// Measures the request's lines and places the lead and the footer. This runs in prepaint, after
+/// the editor's own prepaint has stored this frame's layout, and before paint, because their
+/// buttons register their hit areas while being prepainted.
 fn prepare(
     view: Bounds<Pixels>,
     editor: &Entity<EditorState>,
     (lines, hints): (&Lines, &HintLabels),
-    mut toolbar: Option<AnyElement>,
+    mut lead: Option<AnyElement>,
     mut footer: Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Prepared> {
     let lines = lines.borrow().clone()?;
-    let corners = measure(editor, &lines, hints, window, cx)?;
+    let (rows, first_visible) = measure_rows(editor, &lines, hints, window, cx);
+    let corners = outline(&rows)?;
     let frame = bounding_row(&corners);
-    if let Some(toolbar) = toolbar.as_mut() {
-        let measured = toolbar.layout_as_root(
-            size(AvailableSpace::MinContent, AvailableSpace::MinContent),
-            window,
-            cx,
-        );
-        let (x, y) = dock(
-            frame,
-            (f32::from(measured.width), f32::from(measured.height)),
-            to_row(view),
-        );
-        toolbar.prepaint_at(point(px(x), px(y)), window, cx);
+    match (lead.as_mut(), rows.first()) {
+        (Some(lead), Some(first)) if first_visible => {
+            let measured = lead.layout_as_root(
+                size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+                window,
+                cx,
+            );
+            let (x, y) = lead_slot(
+                *first,
+                (f32::from(measured.width), f32::from(measured.height)),
+                to_row(view),
+            );
+            lead.prepaint_at(point(px(x), px(y)), window, cx);
+        }
+        // Not placed, so not painted: its hit area would sit at the wrong line.
+        _ => lead = None,
     }
     if let Some(footer) = footer.as_mut() {
         let measured = footer.layout_as_root(
@@ -316,7 +331,7 @@ fn prepare(
     }
     Some(Prepared {
         corners,
-        toolbar,
+        lead,
         footer,
     })
 }
@@ -324,7 +339,7 @@ fn prepare(
 fn paint(prepared: Prepared, window: &mut Window, cx: &mut App) {
     let Prepared {
         corners,
-        toolbar,
+        lead,
         footer,
     } = prepared;
     let color: Hsla = if cx.theme().is_dark() {
@@ -347,8 +362,8 @@ fn paint(prepared: Prepared, window: &mut Window, cx: &mut App) {
             window.paint_path(path, color);
         }
     }
-    if let Some(mut toolbar) = toolbar {
-        toolbar.paint(window, cx);
+    if let Some(mut lead) = lead {
+        lead.paint(window, cx);
     }
     if let Some(mut footer) = footer {
         footer.paint(window, cx);
@@ -440,34 +455,17 @@ mod tests {
     }
 
     #[test]
-    fn the_toolbar_sits_above_the_outline_with_the_left_edges_aligned() {
-        let frame = Row {
+    fn the_lead_is_centered_in_the_icon_column_on_the_first_line() {
+        let first = Row {
             left: 94.0,
             right: 410.0,
             top: 300.0,
-            bottom: 400.0,
+            bottom: 320.0,
         };
-        let (x, y) = dock(frame, (120.0, 28.0), view());
-        assert_eq!(x, 94.0);
-        assert_eq!(y, 300.0 - DOCK_GAP - 28.0);
-    }
-
-    #[test]
-    fn the_toolbar_never_leaves_the_overlay() {
-        // A frame so close to the top that the toolbar would stick out; and one so far right that
-        // it would run off the other side.
-        let near_top = Row {
-            left: 94.0,
-            right: 410.0,
-            top: 110.0,
-            bottom: 200.0,
-        };
-        assert_eq!(dock(near_top, (120.0, 28.0), view()).1, 100.0);
-        let far_right = Row {
-            left: 790.0,
-            ..near_top
-        };
-        assert_eq!(dock(far_right, (120.0, 28.0), view()).0, 800.0 - 120.0);
+        // Column center: 0 + 6 + 0.5 * 20 = 16. A 16 x 16 control is centered on it and on the line.
+        let (x, y) = lead_slot(first, (16.0, 16.0), view());
+        assert_eq!(x, 16.0 - 8.0);
+        assert_eq!(y, 302.0);
     }
 
     #[test]

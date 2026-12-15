@@ -120,19 +120,19 @@ impl Paint {
         self
     }
 
-    /// The outline over the editor, with `toolbar` docked above it and `footer`, when there is
+    /// The outline over the editor, with `lead` in the gutter on its first line and `footer`, when there is
     /// one, below it; place it in a `relative` container with the editor and the room they need
     /// above the first line and below the last.
     pub fn frame_overlay(
         &self,
-        toolbar: Option<AnyElement>,
+        lead: Option<AnyElement>,
         footer: Option<AnyElement>,
     ) -> impl IntoElement + use<> {
         active_frame::overlay(
             self.editor.clone(),
             self.frame.clone(),
             self.hints.clone(),
-            toolbar,
+            lead,
             footer,
         )
     }
