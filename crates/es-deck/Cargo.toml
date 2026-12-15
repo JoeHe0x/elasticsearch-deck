@@ -7,6 +7,12 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Lets a script or an agent drive the real windows of a debug build (input, element queries,
+# screenshots on macOS and Linux). It stays off unless GPUI_KIT_DRIVER is also set, and never runs in
+# release builds.
+driver = ["gpui-kit/driver"]
+
 [dependencies]
 anyhow.workspace = true
 es-client = { path = "../es-client" }
