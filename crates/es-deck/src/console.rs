@@ -129,17 +129,33 @@ actions!(
 /// The product name, as the macOS application menu shows it.
 const APP_NAME: &str = "elasticsearch-deck";
 
+/// What the menus depend on besides their fixed layout: the readonly check mark, and the page the
+/// window shows. Commands that act on the console's tabs, editor or tree are disabled while another
+/// page is up, so the menu never offers something that would act on a hidden page.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MenuState {
+    pub readonly: bool,
+    pub page: Page,
+}
+
+impl MenuState {
+    fn console_shown(self) -> bool {
+        self.page == Page::Console
+    }
+}
+
 /// Where each command lives. A command appears in exactly one menu: the toolbar, the tab strip and
 /// the editor's right-click menu are shortcuts to these, not a second list. The appearance is not
 /// here at all: it is a setting, and Settings is where it is chosen.
 ///
 /// `desktop` adds the items the macOS application menu holds instead: Settings in File and About in
 /// Help, for the platforms where the window draws the only menu bar.
-fn file_menu(desktop: bool) -> Menu {
+fn file_menu(desktop: bool, state: MenuState) -> Menu {
+    let off = !state.console_shown();
     let mut items = vec![
-        MenuItem::action(t!("app.menu.new_console").to_string(), NewConsole),
-        MenuItem::action(t!("app.menu.close_tab").to_string(), CloseTab),
-        MenuItem::action(t!("app.menu.reopen_closed_tab").to_string(), ReopenTab),
+        MenuItem::action(t!("app.menu.new_console").to_string(), NewConsole).disabled(off),
+        MenuItem::action(t!("app.menu.close_tab").to_string(), CloseTab).disabled(off),
+        MenuItem::action(t!("app.menu.reopen_closed_tab").to_string(), ReopenTab).disabled(off),
     ];
     if desktop {
         items.push(MenuItem::separator());
@@ -153,34 +169,40 @@ fn file_menu(desktop: bool) -> Menu {
 
 /// What acts on the request in the editor, and the one switch that decides whether a request may
 /// change the cluster.
-fn request_menu(readonly: bool) -> Menu {
+fn request_menu(state: MenuState) -> Menu {
+    let off = !state.console_shown();
     Menu::new(t!("app.menu.request").to_string()).items([
-        MenuItem::action(t!("app.menu.send").to_string(), Send),
-        MenuItem::action(t!("app.menu.cancel").to_string(), CancelRequest),
-        MenuItem::action(t!("app.menu.format_body").to_string(), Format),
+        MenuItem::action(t!("app.menu.send").to_string(), Send).disabled(off),
+        MenuItem::action(t!("app.menu.cancel").to_string(), CancelRequest).disabled(off),
+        MenuItem::action(t!("app.menu.format_body").to_string(), Format).disabled(off),
         MenuItem::action(
             t!("app.menu.suggest_completions").to_string(),
             ShowCompletions,
-        ),
-        MenuItem::action(t!("app.menu.show_documentation").to_string(), ShowHover),
-        MenuItem::action(t!("app.menu.show_full_documentation").to_string(), OpenDocs),
+        )
+        .disabled(off),
+        MenuItem::action(t!("app.menu.show_documentation").to_string(), ShowHover).disabled(off),
+        MenuItem::action(t!("app.menu.show_full_documentation").to_string(), OpenDocs)
+            .disabled(off),
         MenuItem::separator(),
-        MenuItem::action(t!("app.menu.readonly").to_string(), ToggleReadonly).checked(readonly),
+        // Readonly is a connection-wide switch, so it stays available on every page.
+        MenuItem::action(t!("app.menu.readonly").to_string(), ToggleReadonly)
+            .checked(state.readonly),
     ])
 }
 
 /// What changes what the window shows: panels, folded blocks and which tab is up.
-fn view_menu() -> Menu {
+fn view_menu(state: MenuState) -> Menu {
+    let off = !state.console_shown();
     Menu::new(t!("app.menu.view").to_string()).items([
         MenuItem::action(t!("app.menu.command_palette").to_string(), ShowPalette),
         MenuItem::separator(),
-        MenuItem::action(t!("app.menu.toggle_tree").to_string(), ToggleTree),
+        MenuItem::action(t!("app.menu.toggle_tree").to_string(), ToggleTree).disabled(off),
         MenuItem::separator(),
-        MenuItem::action(t!("app.menu.fold_all").to_string(), FoldAll),
-        MenuItem::action(t!("app.menu.unfold_all").to_string(), UnfoldAll),
+        MenuItem::action(t!("app.menu.fold_all").to_string(), FoldAll).disabled(off),
+        MenuItem::action(t!("app.menu.unfold_all").to_string(), UnfoldAll).disabled(off),
         MenuItem::separator(),
-        MenuItem::action(t!("app.menu.next_tab").to_string(), NextTab),
-        MenuItem::action(t!("app.menu.previous_tab").to_string(), PreviousTab),
+        MenuItem::action(t!("app.menu.next_tab").to_string(), NextTab).disabled(off),
+        MenuItem::action(t!("app.menu.previous_tab").to_string(), PreviousTab).disabled(off),
     ])
 }
 
@@ -219,40 +241,37 @@ fn application_menu() -> Menu {
 
 /// The commands the window's own menu bar draws, used on Windows and Linux where there is no
 /// application menu.
-fn window_menus(readonly: bool) -> Vec<Menu> {
+fn window_menus(state: MenuState) -> Vec<Menu> {
     vec![
-        file_menu(true),
-        request_menu(readonly),
-        view_menu(),
+        file_menu(true, state),
+        request_menu(state),
+        view_menu(state),
         help_menu(true),
     ]
 }
 
 /// The menus the platform shows. On macOS that starts with the application menu, which takes over
 /// Settings and About; elsewhere the window draws the same commands itself.
-fn platform_menus(readonly: bool) -> Vec<Menu> {
+fn platform_menus(state: MenuState) -> Vec<Menu> {
     #[cfg(target_os = "macos")]
     {
         vec![
             application_menu(),
-            file_menu(false),
-            request_menu(readonly),
-            view_menu(),
+            file_menu(false, state),
+            request_menu(state),
+            view_menu(state),
             help_menu(false),
         ]
     }
     #[cfg(not(target_os = "macos"))]
     {
-        window_menus(readonly)
+        window_menus(state)
     }
 }
 
 /// [`window_menus`] in the form the window's menu bar takes.
-fn owned_window_menus(readonly: bool) -> Vec<OwnedMenu> {
-    window_menus(readonly)
-        .into_iter()
-        .map(|m| m.owned())
-        .collect()
+fn owned_window_menus(state: MenuState) -> Vec<OwnedMenu> {
+    window_menus(state).into_iter().map(|m| m.owned()).collect()
 }
 
 /// The icon in front of a command in the window's menu bar. Every command has one, so the gutter
@@ -288,9 +307,9 @@ fn menu_icon(action: &dyn Action) -> Option<IconName> {
 
 /// Installs the menus in both places they appear: the platform menu bar and the window's own
 /// (`MenuBar`, drawn off macOS). Every toggle that carries a check mark rebuilds them.
-pub fn set_menus(cx: &mut App, readonly: bool) {
-    cx.set_menus(platform_menus(readonly));
-    GlobalState::global_mut(cx).set_app_menus(owned_window_menus(readonly));
+pub fn set_menus(cx: &mut App, state: MenuState) {
+    cx.set_menus(platform_menus(state));
+    GlobalState::global_mut(cx).set_app_menus(owned_window_menus(state));
 }
 
 /// Binds Ctrl/Cmd+Enter to [`Send`] and Ctrl/Cmd+Shift+F to [`Format`] inside editors. It must run
@@ -1522,7 +1541,8 @@ impl Console {
             closed_tabs: Vec::new(),
             paint,
             response_paint,
-            menu_bar: cx.new(|cx| MenuBar::new(owned_window_menus(false), menu_icon, cx)),
+            menu_bar: cx
+                .new(|cx| MenuBar::new(owned_window_menus(MenuState::default()), menu_icon, cx)),
         }
     }
 
@@ -2607,10 +2627,18 @@ impl Console {
         cx.notify();
     }
 
-    /// Rebuilds both menu bars after anything they show as a check mark changes.
+    fn menu_state(&self) -> MenuState {
+        MenuState {
+            readonly: self.readonly,
+            page: self.page,
+        }
+    }
+
+    /// Rebuilds both menu bars after anything they show as a check mark or enabled state changes.
     fn refresh_menus(&self, cx: &mut Context<Self>) {
-        set_menus(cx, self.readonly);
-        let menus = owned_window_menus(self.readonly);
+        let state = self.menu_state();
+        set_menus(cx, state);
+        let menus = owned_window_menus(state);
         self.menu_bar.update(cx, |bar, cx| bar.set_menus(menus, cx));
     }
 
@@ -3840,6 +3868,8 @@ impl Console {
             monitoring.set_client(http, connection, cx);
             monitoring.set_active(page == Page::Monitoring, cx);
         });
+        // Console-only commands are disabled on the other pages.
+        self.refresh_menus(cx);
         window.focus(self.rail_focus.page(page), cx);
         cx.notify();
     }
@@ -9198,7 +9228,7 @@ mod tests {
     fn every_window_menu_command_has_a_bundled_icon() {
         use crate::assets::AppAssets;
         use gpui_kit::AssetSource as _;
-        for menu in owned_window_menus(false) {
+        for menu in owned_window_menus(MenuState::default()) {
             for item in menu.items {
                 if let gpui_kit::OwnedMenuItem::Action { name, action, .. } = item {
                     let icon =
@@ -10973,7 +11003,7 @@ mod tests {
     /// them, and the appearance, which Settings owns, is in none.
     #[test]
     fn each_command_has_one_menu() {
-        let menus = window_menus(false);
+        let menus = window_menus(MenuState::default());
         let titles: Vec<_> = menus.iter().map(|menu| menu.name.to_string()).collect();
         assert_eq!(titles, ["File", "Request", "View", "Help"]);
 
@@ -11014,13 +11044,60 @@ mod tests {
         );
     }
 
+    /// The names of the disabled commands in `menus`.
+    fn disabled_commands(menus: &[Menu]) -> Vec<String> {
+        menus
+            .iter()
+            .flat_map(|menu| menu.items.iter())
+            .filter_map(|item| match item {
+                MenuItem::Action { name, disabled, .. } if *disabled => Some(name.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// On the Dashboard the console's commands (tabs, request, tree, folding) are disabled; the
+    /// ones that are not about the console stay enabled. On the console nothing is disabled.
+    #[test]
+    fn the_dashboard_disables_the_consoles_commands() {
+        let console = MenuState::default();
+        assert!(disabled_commands(&window_menus(console)).is_empty());
+
+        let dashboard = MenuState {
+            page: Page::Monitoring,
+            ..console
+        };
+        let off = disabled_commands(&window_menus(dashboard));
+        for name in [
+            "New console",
+            "Close tab",
+            "Reopen closed tab",
+            "Send",
+            "Cancel",
+            "Format body",
+            "Suggest completions",
+            "Show documentation",
+            "Show full documentation",
+            "Toggle tree",
+            "Fold all",
+            "Unfold all",
+            "Next tab",
+            "Previous tab",
+        ] {
+            assert!(off.iter().any(|n| n == name), "{name} should be disabled");
+        }
+        for name in ["Settings…", "Readonly", "Command palette…", "Shortcuts"] {
+            assert!(!off.iter().any(|n| n == name), "{name} should stay enabled");
+        }
+    }
+
     /// The native menu starts with the application menu, so the command menus keep their titles.
     /// Settings and About live in the application menu; a second copy in File or Help would
     /// duplicate them.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_macos_menu_bar_starts_with_the_application_menu() {
-        let menus = platform_menus(false);
+        let menus = platform_menus(MenuState::default());
         let names: Vec<_> = menus.iter().map(|menu| menu.name.to_string()).collect();
         assert_eq!(names, [APP_NAME, "File", "Request", "View", "Help"]);
         let app = menu_actions(&menus[0]);
@@ -11046,8 +11123,14 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn off_macos_the_platform_menus_are_the_window_menus() {
-        let platform: Vec<_> = platform_menus(false).iter().map(menu_actions).collect();
-        let window: Vec<_> = window_menus(false).iter().map(menu_actions).collect();
+        let platform: Vec<_> = platform_menus(MenuState::default())
+            .iter()
+            .map(menu_actions)
+            .collect();
+        let window: Vec<_> = window_menus(MenuState::default())
+            .iter()
+            .map(menu_actions)
+            .collect();
         assert_eq!(platform, window);
     }
 

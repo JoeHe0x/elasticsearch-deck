@@ -89,7 +89,7 @@ fn main() -> Result<()> {
             cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
             console::bind_keys(cx);
             // Bindings first, then menus; `AppMenuBar` (Windows and Linux) reads them from the global state.
-            console::set_menus(cx, false);
+            console::set_menus(cx, console::MenuState::default());
             // The default window fills the display or more; ask for a fixed size, centered, that
             // the platform clamps to the screen.
             let options = WindowOptions {
