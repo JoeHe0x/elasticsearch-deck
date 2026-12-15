@@ -53,8 +53,9 @@ use gpui_kit::{
     Action, Anchor, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity,
     Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
     KeyDownEvent, Keystroke, Menu, MenuItem, MouseButton, MouseDownEvent, OwnedMenu,
-    ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, TestSupportExt as _, Window, actions, div, rems,
+    ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, actions, div,
+    rems,
 };
 use rust_i18n::t;
 
