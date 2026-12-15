@@ -21,8 +21,9 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandState};
 use gpui_kit::component::dialog::{AlertDialog, DialogFooter, DialogId};
 use gpui_kit::component::input::{
-    Copy as CopyText, Cut as CutText, Editor, EditorState, Enter, Input, InputEditsEvent,
-    InputEvent, InputState, Paste as PasteText, SelectAll, ShowCompletions, ShowHover,
+    Copy as CopyText, Cut as CutText, Editor, EditorState, Enter, GutterStyle, Input,
+    InputEditsEvent, InputEvent, InputState, Paste as PasteText, SelectAll, ShowCompletions,
+    ShowHover,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::list::ListItem;
@@ -5037,17 +5038,16 @@ impl Console {
             })
     }
 
-    /// The commands that act on one request — send, stop, format — as a small bar docked above the
-    /// outline of the request under the caret, left edges aligned (see [`crate::active_frame`]).
-    /// They are not in the title bar: a command that acts on a request belongs at that request.
-    /// The same commands are in the menus and have key bindings.
-    fn render_request_toolbar(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> AnyElement {
+    /// The commands that act on the request under the caret — send, stop, format — as a fixed row
+    /// above the editor, Send first. The row does not move with the caret: Send acts on whichever
+    /// request the caret is in, and without one it says so in a toast. The same commands are in the
+    /// menus and have key bindings.
+    fn render_request_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let sending = matches!(self.run, Run::Sending);
         let connected = self.http.is_some();
-        let theme = cx.theme();
-        let (border, radius) = (theme.border, theme.radius);
+        let border = cx.theme().border;
         // Send leads and is the one filled control. Stop only exists while there is something to
-        // stop, so the bar is as short as the situation allows.
+        // stop, so the row is as short as the situation allows.
         let bar = Toolbar::new("request-toolbar")
             .content(
                 Button::new("send")
@@ -5090,35 +5090,20 @@ impl Console {
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.format(window, cx))),
             );
-        let editor = self.editor.clone();
         div()
+            .flex_none()
             .flex()
-            .on_mouse_down(MouseButton::Left, no_drag)
-            // The editor decides what is under the pointer from its position alone, not from what
-            // is drawn above it. Over the bar it would read the pointer as sitting on the text
-            // below and open that token's documentation behind the buttons.
-            .on_mouse_move(move |_, _, cx| {
-                editor.update(cx, |state, cx| state.clear_hover_state(cx));
-                cx.stop_propagation();
-            })
-            .child(
-                // The height is the room the editor card reserves above its first line
-                // (`h_5` in the editor card, plus the editor's own top padding), so it stays small.
-                bar.min_h_0()
-                    .p_px()
-                    .gap_px()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(border)
-                    .bg(surfaces.elevated)
-                    .shadow_sm(),
-            )
+            .items_center()
+            .h_6()
+            .border_b_1()
+            .border_color(border)
+            .child(bar.min_h_0().gap_px())
             .into_any_element()
     }
 
     /// Always-visible commands, in the title bar next to the menus; the same ones are in the menus.
     /// Only window-level commands live here: layout, saving and the safety switch. History is on
-    /// the rail, next to Settings. The request's own commands are docked above the request, see
+    /// the rail, next to Settings. The request's own commands are a fixed row above the editor, see
     /// [`Self::render_request_toolbar`].
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Without a connection there is no editor or tree for these commands to act on; leave
@@ -6368,18 +6353,13 @@ impl Render for Console {
                                                             .size_full()
                                                             .id("editor-card")
                                                             .test_support()
-                                                            .px_2()
+                                                            .px_1()
                                                             .pb_2()
                                                             .child(
-                                                                // The overlay is a sibling after the
-                                                                // editor, so it paints over this frame's
-                                                                // layout, not the last one's. It covers
-                                                                // the strip above the editor too, which takes the place of the
-                                                                // card's top padding:
-                                                                // the request toolbar docks to the
-                                                                // outline from above, and the first
-                                                                // request has nothing above it but
-                                                                // this strip.
+                                                                // The request toolbar is a fixed row above
+                                                                // the editor. The overlay is a sibling after
+                                                                // the editor, so it paints over this frame's
+                                                                // layout, not the last one's.
                                                                 div()
                                                                     .relative()
                                                                     .size_full()
@@ -6398,7 +6378,7 @@ impl Render for Console {
                                                                             });
                                                                         }
                                                                     })
-                                                                    .child(div().flex_none().h_5())
+                                                                    .child(self.render_request_toolbar(cx))
                                                                     .child(
                                                                         div()
                                                                             .flex_1()
@@ -6406,6 +6386,10 @@ impl Render for Console {
                                                                             .child(
                                                                                 Editor::new(&self.editor)
                                                                                     .bordered(false)
+                                                                                    .gutter_style(
+                                                                                        GutterStyle::default()
+                                                                                            .with_gap(gpui_kit::px(3.)),
+                                                                                    )
                                                                                     .h_full()
                                                                                     .context_menu(editor_menu(
                                                                                         self.editor.clone(),
@@ -6416,7 +6400,7 @@ impl Render for Console {
                                                                     // The room the JSON path needs below the last request.
                                                                     .child(div().flex_none().h_5())
                                                                     .child(self.paint.frame_overlay(
-                                                                        self.render_request_toolbar(surfaces, cx),
+                                                                        None,
                                                                         self.render_json_path(surfaces, cx),
                                                                     ))
                                                                     .child(hover_card::overlay(
@@ -7929,11 +7913,7 @@ mod tests {
             let path = path.bounds();
             assert!(
                 path.origin.y > toolbar.origin.y,
-                "the path is below the request, the toolbar above it"
-            );
-            assert_eq!(
-                path.origin.x, toolbar.origin.x,
-                "the path and the toolbar share the request's left edge"
+                "the path is below the request, the toolbar row above the editor"
             );
             assert!(
                 path.origin.y + path.size.height <= editor_card.origin.y + editor_card.size.height,
@@ -8339,11 +8319,10 @@ mod tests {
         );
     }
 
-    /// The request's commands are docked above the outline of the request under the caret, with
-    /// their left edge on the outline's, and not in the title bar. They follow the caret to the
-    /// next request and are absent when there is no request to act on.
+    /// The request's commands are a fixed row above the editor, Send first, and stay where they
+    /// are when the caret moves to another request or there is none.
     #[gpui_kit::test]
-    fn the_request_commands_are_docked_above_the_request_under_the_caret(cx: &mut TestAppContext) {
+    fn the_request_commands_are_a_fixed_row_above_the_editor(cx: &mut TestAppContext) {
         let (window, console) = console_window(cx);
         let editor = cx.update(|cx| console.read(cx).editor.clone());
         cx.update(|cx| {
@@ -8365,7 +8344,6 @@ mod tests {
             })
             .unwrap();
             cx.run_until_parked();
-            // The first frame stores the editor's layout; the second places the toolbar from it.
             for _ in 0..2 {
                 cx.update_window(window, |_, window, cx| window.render_frame(cx))
                     .unwrap();
@@ -8382,17 +8360,14 @@ mod tests {
         };
         place(cx, doc, 0);
         let title = position(cx, "save-console").expect("the window commands are in the title bar");
-        let first = position(cx, "send").expect("send is docked to the first request");
-        let format = position(cx, "format").expect("format is docked to the first request");
+        let first = position(cx, "send").expect("send is in the request row");
+        let format = position(cx, "format").expect("format is in the request row");
         assert!(
             first.1 > title.1,
-            "the bar is in the editor, not the title bar"
+            "the row is in the editor, not the title bar"
         );
         assert_eq!(first.1, format.1, "one row");
         assert!(first.0 < format.0, "send leads");
-        // The first request has only the reserved strip above it. The bar has to fit inside the
-        // editor card and end above line 1, and the strip must not grow past what the bar needs:
-        // that gap was the first thing seen when the strip was a whole toolbar taller.
         let (card_top, line_top, send_height) = cx
             .update_window(window, |_, window, cx| {
                 use gpui_kit::EntityInputHandler as _;
@@ -8406,25 +8381,25 @@ mod tests {
                 (card, line, send)
             })
             .unwrap();
-        assert!(first.1 >= card_top, "the bar is inside the card");
+        assert!(first.1 >= card_top, "the row is inside the card");
         assert!(
             first.1 + send_height <= line_top,
-            "the bar ends above line 1 ({} vs {})",
+            "the row ends above line 1 ({} vs {})",
             first.1 + send_height,
             line_top
         );
-        assert!(
-            line_top - card_top <= 32.0,
-            "the gap above line 1 stays small ({})",
-            line_top - card_top
-        );
         place(cx, doc, second);
-        let next = position(cx, "send").expect("send follows the caret to the second request");
-        assert!(next.1 > first.1, "the bar moved down with the caret");
-        assert_eq!(next.0, first.0, "both requests start in the same column");
-        // Nothing to send: no bar rather than a command with no target.
+        assert_eq!(
+            position(cx, "send"),
+            Some(first),
+            "the row does not follow the caret"
+        );
         place(cx, "", 0);
-        assert!(position(cx, "send").is_none());
+        assert_eq!(
+            position(cx, "send"),
+            Some(first),
+            "the row stays without a request"
+        );
     }
 
     fn console_window(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<Console>) {

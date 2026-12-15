@@ -125,7 +125,7 @@ impl Paint {
     /// above the first line and below the last.
     pub fn frame_overlay(
         &self,
-        toolbar: AnyElement,
+        toolbar: Option<AnyElement>,
         footer: Option<AnyElement>,
     ) -> impl IntoElement + use<> {
         active_frame::overlay(

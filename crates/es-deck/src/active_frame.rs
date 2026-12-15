@@ -186,19 +186,20 @@ pub fn dock_below(frame: Row, tool: (f32, f32), view: Row) -> (f32, f32) {
 /// already placed.
 struct Prepared {
     corners: Vec<(f32, f32)>,
-    toolbar: AnyElement,
+    toolbar: Option<AnyElement>,
     footer: Option<AnyElement>,
 }
 
 /// The overlay to place over the request editor, inside a container that is `relative`.
-/// `toolbar` is shown above the outline while the caret is in a request, and not at all otherwise;
+/// `toolbar`, when there is one, is shown above the outline while the caret is in a request, and
+/// not at all otherwise; a toolbar that is always visible belongs in the layout instead;
 /// `footer` is shown below it on the same terms. The overlay covers the whole container, so the
 /// container decides how far above the first line and below the last line they may go.
 pub fn overlay(
     editor: Entity<EditorState>,
     lines: Lines,
     hints: HintLabels,
-    toolbar: AnyElement,
+    toolbar: Option<AnyElement>,
     footer: Option<AnyElement>,
 ) -> impl IntoElement {
     canvas(
@@ -279,25 +280,27 @@ fn prepare(
     view: Bounds<Pixels>,
     editor: &Entity<EditorState>,
     (lines, hints): (&Lines, &HintLabels),
-    mut toolbar: AnyElement,
+    mut toolbar: Option<AnyElement>,
     mut footer: Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Prepared> {
     let lines = lines.borrow().clone()?;
     let corners = measure(editor, &lines, hints, window, cx)?;
-    let measured = toolbar.layout_as_root(
-        size(AvailableSpace::MinContent, AvailableSpace::MinContent),
-        window,
-        cx,
-    );
     let frame = bounding_row(&corners);
-    let (x, y) = dock(
-        frame,
-        (f32::from(measured.width), f32::from(measured.height)),
-        to_row(view),
-    );
-    toolbar.prepaint_at(point(px(x), px(y)), window, cx);
+    if let Some(toolbar) = toolbar.as_mut() {
+        let measured = toolbar.layout_as_root(
+            size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+            window,
+            cx,
+        );
+        let (x, y) = dock(
+            frame,
+            (f32::from(measured.width), f32::from(measured.height)),
+            to_row(view),
+        );
+        toolbar.prepaint_at(point(px(x), px(y)), window, cx);
+    }
     if let Some(footer) = footer.as_mut() {
         let measured = footer.layout_as_root(
             size(AvailableSpace::MinContent, AvailableSpace::MinContent),
@@ -321,7 +324,7 @@ fn prepare(
 fn paint(prepared: Prepared, window: &mut Window, cx: &mut App) {
     let Prepared {
         corners,
-        mut toolbar,
+        toolbar,
         footer,
     } = prepared;
     let color: Hsla = if cx.theme().is_dark() {
@@ -344,7 +347,9 @@ fn paint(prepared: Prepared, window: &mut Window, cx: &mut App) {
             window.paint_path(path, color);
         }
     }
-    toolbar.paint(window, cx);
+    if let Some(mut toolbar) = toolbar {
+        toolbar.paint(window, cx);
+    }
     if let Some(mut footer) = footer {
         footer.paint(window, cx);
     }
