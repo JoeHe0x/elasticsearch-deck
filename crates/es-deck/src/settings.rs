@@ -3,11 +3,17 @@
 //! through the console, so a change here is the same change the menu bar makes.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::setting::{
     SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
-use gpui_kit::{App, ParentElement as _, SharedString, Styled as _, WeakEntity, Window, div, rems};
+use gpui_kit::{
+    Anchor, App, InteractiveElement as _, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, rems,
+};
 use rust_i18n::t;
 
 use crate::appearance::Pref;
@@ -105,29 +111,81 @@ fn appearance_page(console: WeakEntity<Console>, cx: &App) -> SettingPage {
                 .item(
                     SettingItem::new(
                         t!("app.settings.theme").to_string(),
-                        SettingField::dropdown(
-                            options,
-                            move |cx: &App| {
-                                read.read_with(cx, |console, _| {
-                                    console.color_theme().cloned().unwrap_or_else(|| {
-                                        SharedString::from(console.appearance().key())
-                                    })
-                                })
-                                .unwrap_or_else(|_| SharedString::from(Pref::default().key()))
-                            },
-                            move |value: SharedString, cx: &mut App| {
-                                let _ =
-                                    write.update(cx, |console, cx| match Pref::from_key(&value) {
-                                        Some(pref) => console.set_theme(pref, None, cx),
-                                        None => console.set_color_theme(value, None, cx),
-                                    });
-                            },
-                        )
-                        .default_value(Pref::System.key()),
+                        theme_field(options, read, write),
                     )
                     .description(t!("app.settings.theme_description").to_string()),
                 ),
         )
+}
+
+/// The Theme dropdown. The kit's own dropdown has no hover hook, so this builds the same button
+/// and menu with a row per theme that previews the theme under the pointer. Nothing is remembered
+/// until a row is clicked; closing the menu puts the chosen theme back.
+fn theme_field(
+    options: Vec<(SharedString, SharedString)>,
+    read: WeakEntity<Console>,
+    write: WeakEntity<Console>,
+) -> SettingField<SharedString> {
+    SettingField::render(move |render_options, _window, cx| {
+        let current = read
+            .read_with(cx, |console, _| {
+                console
+                    .color_theme()
+                    .cloned()
+                    .unwrap_or_else(|| SharedString::from(console.appearance().key()))
+            })
+            .unwrap_or_else(|_| SharedString::from(Pref::default().key()));
+        let label = options
+            .iter()
+            .find(|(value, _)| *value == current)
+            .map_or_else(|| current.clone(), |(_, label)| label.clone());
+        let title = t!("app.settings.theme").to_string();
+        let items = options.clone();
+        let (select, preview, restore) = (write.clone(), read.clone(), read.clone());
+        Button::new("btn")
+            .accessibility_label(format!("{title}: {label}"))
+            .label(label)
+            .dropdown_caret(true)
+            .outline()
+            .with_size(render_options.size())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                items.iter().fold(menu, |menu, (value, label)| {
+                    let (key, text) = (value.clone(), label.clone());
+                    let (hover_key, hover) = (value.clone(), preview.clone());
+                    let (pick_key, pick) = (value.clone(), select.clone());
+                    menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            let (key, hover) = (hover_key.clone(), hover.clone());
+                            div()
+                                .id(SharedString::from(format!("theme-{text}")))
+                                .w_full()
+                                .child(text.clone())
+                                .on_hover(move |hovered, _, cx| {
+                                    if *hovered {
+                                        let _ = hover.update(cx, |console, cx| {
+                                            console.preview_theme(&key, cx)
+                                        });
+                                    }
+                                })
+                        })
+                        .accessibility_label(label.clone())
+                        .checked(key == current)
+                        .on_click(move |_, _, cx| {
+                            let _ =
+                                pick.update(cx, |console, cx| match Pref::from_key(&pick_key) {
+                                    Some(pref) => console.set_theme(pref, None, cx),
+                                    None => console.set_color_theme(pick_key.clone(), None, cx),
+                                });
+                        }),
+                    )
+                })
+            })
+            .on_open_change(move |open, _, cx| {
+                if !*open {
+                    let _ = restore.update(cx, |console, cx| console.restore_theme(cx));
+                }
+            })
+    })
 }
 
 /// The mode entries as the current language names them. The stored key stays [`Pref::key`].

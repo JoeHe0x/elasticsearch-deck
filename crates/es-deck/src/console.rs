@@ -2659,6 +2659,27 @@ impl Console {
         cx.notify();
     }
 
+    /// Shows the theme `key` (a [`Pref`] key or a bundled theme name) without remembering it, for
+    /// the Settings dropdown's hover preview. [`Self::restore_theme`] undoes it.
+    pub(crate) fn preview_theme(&self, key: &str, cx: &mut Context<Self>) {
+        match Pref::from_key(key) {
+            Some(pref) => appearance::apply(pref, None, None, cx),
+            None => appearance::apply(
+                self.theme,
+                Some(&SharedString::from(key.to_owned())),
+                None,
+                cx,
+            ),
+        }
+        cx.refresh_windows();
+    }
+
+    /// Puts back the theme the console has chosen, after a preview.
+    pub(crate) fn restore_theme(&self, cx: &mut Context<Self>) {
+        appearance::apply(self.theme, self.color_theme.as_ref(), None, cx);
+        cx.refresh_windows();
+    }
+
     /// The bundled color theme currently applied, if any; the Settings page shows it.
     pub(crate) fn color_theme(&self) -> Option<&SharedString> {
         self.color_theme.as_ref()
@@ -10644,6 +10665,24 @@ mod tests {
         cx.update(|cx| {
             assert_eq!(cx.theme().theme_name().as_ref(), "Default Dark");
             assert!(console.read(cx).color_theme().is_none());
+        });
+    }
+
+    /// Previewing a theme shows it without remembering it, and restoring brings back the chosen one.
+    #[gpui_kit::test]
+    fn previewing_a_theme_changes_nothing_that_is_remembered(cx: &mut TestAppContext) {
+        let (_window, console) = console_window_at(
+            cx,
+            std::env::temp_dir()
+                .join(format!("esdeck-theme-preview-{}", std::process::id()))
+                .join("connections.json"),
+        );
+        cx.update(|cx| {
+            console.update(cx, |this, cx| this.preview_theme("Tokyo Night", cx));
+            assert_eq!(cx.theme().theme_name().as_ref(), "Tokyo Night");
+            assert!(console.read(cx).color_theme().is_none());
+            console.update(cx, |this, cx| this.restore_theme(cx));
+            assert_eq!(cx.theme().theme_name().as_ref(), "Default Light");
         });
     }
 
