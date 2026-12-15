@@ -101,12 +101,6 @@ app:
       found:
         en: '%{count} hits'
         zh-CN: '%{count} 条命中'
-      first_2mb:
-        en: ', showing the first 2 MB'
-        zh-CN: '，仅显示前 2 MB'
-      showing_first_2mb:
-        en: 'Showing the first 2 MB'
-        zh-CN: '仅显示前 2 MB'
       cancelled:
         en: 'The request was cancelled.'
         zh-CN: '请求已取消。'

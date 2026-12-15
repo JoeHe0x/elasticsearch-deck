@@ -99,9 +99,6 @@ const LINT_DELAY: Duration = Duration::from_millis(400);
 /// regardless of elapsed time, so a whole typing session undoes as one.
 const UNDO_GROUP_INTERVAL: Duration = Duration::from_millis(300);
 
-/// The response viewer shows at most this much; the status line says when it cut the body.
-const MAX_SHOWN: usize = 2 * 1024 * 1024;
-
 actions!(
     console,
     [
@@ -535,7 +532,6 @@ enum Run {
         status: u16,
         took: Duration,
         bytes: usize,
-        cut: bool,
         /// e.g. `50 of 10000+ hits`, for a search response.
         found: Option<String>,
     },
@@ -760,7 +756,6 @@ fn announcement(run: &Run, notice: Option<&SharedString>) -> (SharedString, bool
             status,
             took,
             bytes,
-            cut,
             found,
         } => {
             let mut text = t!(
@@ -773,9 +768,6 @@ fn announcement(run: &Run, notice: Option<&SharedString>) -> (SharedString, bool
             if let Some(found) = found {
                 text.push_str(", ");
                 text.push_str(found);
-            }
-            if *cut {
-                text.push_str(&t!("app.console.status.first_2mb"));
             }
             (text.into(), false)
         }
@@ -2003,15 +1995,7 @@ impl Console {
                 match result {
                     Ok(resp) => {
                         let bytes = resp.body.len();
-                        let mut shown = resp.body.clone();
-                        let cut = bytes > MAX_SHOWN;
-                        if cut {
-                            let mut end = MAX_SHOWN;
-                            while !shown.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            shown.truncate(end);
-                        }
+                        let shown = resp.body.clone();
                         this.full_body = Some(resp.body);
                         this.response
                             .update(cx, |state, cx| state.set_value(shown.clone(), window, cx));
@@ -2052,7 +2036,6 @@ impl Console {
                             status: resp.status,
                             took,
                             bytes,
-                            cut,
                             found,
                         };
                     }
@@ -5650,11 +5633,10 @@ impl Console {
                 status,
                 took,
                 bytes,
-                cut,
                 found,
             } => {
-                // The figures are separate pieces rather than one string: the status class and a
-                // truncated body warning have to stand out, the numbers only need to be readable.
+                // The figures are separate pieces rather than one string: the status class has to
+                // stand out, the numbers only need to be readable.
                 let mut line = div()
                     .flex()
                     .flex_none()
@@ -5675,18 +5657,6 @@ impl Console {
                 line = line.child(div().text_color(muted).child(human_size(*bytes)));
                 if let Some(found) = found {
                     line = line.child(div().text_color(muted).child(found.clone()));
-                }
-                if *cut {
-                    line = line.child(
-                        div()
-                            .font_family(theme.font_family.clone())
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_color(warning)
-                            .child(Icon::new(IconName::TriangleAlert).xsmall())
-                            .child(t!("app.console.status.showing_first_2mb").to_string()),
-                    );
                 }
                 Some(line.into_any_element())
             }
@@ -10448,7 +10418,6 @@ mod tests {
                     status: 200,
                     took: Duration::from_millis(1),
                     bytes: doc.len(),
-                    cut: false,
                     found: None,
                 };
             });
@@ -10648,11 +10617,10 @@ mod tests {
     /// What the status region says for each state of the last request, and which are urgent.
     #[test]
     fn the_status_region_says_what_the_last_request_did() {
-        let done = |found: Option<&str>, cut| Run::Done {
+        let done = |found: Option<&str>| Run::Done {
             status: 200,
             took: Duration::from_millis(45),
             bytes: 1536,
-            cut,
             found: found.map(String::from),
         };
         let blocked: SharedString = "Readonly is on. This request would change the cluster.".into();
@@ -10660,21 +10628,15 @@ mod tests {
             (Run::Idle, None, "", false),
             (Run::Sending, None, "Running request", false),
             (
-                done(None, false),
+                done(None),
                 None,
                 "Response 200, 45 ms, 1.5 KB",
                 false,
             ),
             (
-                done(Some("50 of 10000+ hits"), false),
+                done(Some("50 of 10000+ hits")),
                 None,
                 "Response 200, 45 ms, 1.5 KB, 50 of 10000+ hits",
-                false,
-            ),
-            (
-                done(None, true),
-                None,
-                "Response 200, 45 ms, 1.5 KB, showing the first 2 MB",
                 false,
             ),
             (
@@ -10684,7 +10646,7 @@ mod tests {
                 true,
             ),
             // A send stopped before it ran is what the user just did, so it outranks an old run.
-            (done(None, false), Some(&blocked), blocked.as_ref(), true),
+            (done(None), Some(&blocked), blocked.as_ref(), true),
             (Run::Idle, Some(&blocked), blocked.as_ref(), true),
         ];
         for (run, notice, text, urgent) in cases {
@@ -10754,7 +10716,6 @@ mod tests {
                         status: 200,
                         took: Duration::from_millis(3),
                         bytes: 2,
-                        cut: false,
                         found: None,
                     };
                     this.response
@@ -11643,7 +11604,6 @@ mod tests {
                     status: 200,
                     took: Duration::from_millis(3),
                     bytes: HITS.len(),
-                    cut: false,
                     found: None,
                 };
                 this.parsed = es_client::parse_hits(HITS);
@@ -11755,7 +11715,6 @@ mod tests {
                     status: 200,
                     took: Duration::from_millis(3),
                     bytes: HITS.len(),
-                    cut: false,
                     found: None,
                 };
                 this.parsed = es_client::parse_hits(HITS);
@@ -11837,7 +11796,6 @@ mod tests {
                     status: 200,
                     took: Duration::from_millis(1),
                     bytes: hits.len(),
-                    cut: false,
                     found: None,
                 };
                 this.parsed = es_client::parse_hits(&hits);
@@ -11889,7 +11847,6 @@ mod tests {
                     status: 200,
                     took: Duration::from_millis(3),
                     bytes: HITS.len(),
-                    cut: false,
                     found: None,
                 };
                 this.parsed = es_client::parse_hits(HITS);
