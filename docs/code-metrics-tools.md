@@ -2,12 +2,12 @@
 
 日期:2026-12-14
 状态:调研,尚未在仓库中运行或引入任何工具
-配套文档:[`code-quality-report.md`](./code-quality-report.md)(一次性评估)、[`m0-findings.md`](./m0-findings.md)(研究结论汇总)
+配套文档:[`code-quality-report.md`](./code-quality-report.md)(一次性评估)、[`research-log.md`](./research-log.md)(研究结论汇总)
 
 ## 1. 范围与可信度
 
 - 工具信息来自搜索结果摘要(docs.rs、GitHub、技术雷达),**没有**读源码、没有试跑。
-- 许可证、近期维护状态、体积均**未核实**;按 CLAUDE.md 的"调研优先"规则,引入任何一项前先补全这三项并记入 `m0-findings.md`。
+- 许可证、近期维护状态、体积均**未核实**;按 CLAUDE.md 的"调研优先"规则,引入任何一项前先补全这三项并记入 `research-log.md`。
 - 工具自带的性能宣称(如"快 10–100 倍")是项目自述,未经验证,不要引用为事实。
 
 ## 2. 指标分类

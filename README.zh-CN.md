@@ -258,7 +258,7 @@ GPUI Kit 无头编辑器测试。
 ## 文档
 
 - [`docs/PRD.md`](docs/PRD.md) — 产品需求（中文）
-- [`docs/m0-findings.md`](docs/m0-findings.md) — 原型验证结论、已验证的 API 和已知缺口（中文）
+- [`docs/research-log.md`](docs/research-log.md) — 原型验证结论、已验证的 API 和已知缺口（中文）
 - [`docs/data-browser.md`](docs/data-browser.md) — Data Browser 设计；首版已实现，尚未达到产品水准（中文）
 - [`docs/dashboard.md`](docs/dashboard.md) — Monitoring 页面设计（中文）
 - [`docs/explain-profile.md`](docs/explain-profile.md) — Profile 与 Explain 设计（中文）
@@ -268,7 +268,7 @@ GPUI Kit 无头编辑器测试。
 ## 平台状态
 
 macOS 是当前的开发平台。Windows 和 Linux 构建是目标，但尚未端到端验证。编辑器的中文输入法行为
-（预编辑和候选窗定位）尚未验证；见 [`docs/m0-findings.md`](docs/m0-findings.md)。
+（预编辑和候选窗定位）尚未验证；见 [`docs/research-log.md`](docs/research-log.md)。
 
 ## 许可证与商标
 

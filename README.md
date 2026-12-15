@@ -303,7 +303,7 @@ prefixes, in-memory LSP end-to-end tests and GPUI Kit headless editor tests.
 ## Documentation
 
 - [`docs/PRD.md`](docs/PRD.md) — product requirements (Chinese)
-- [`docs/m0-findings.md`](docs/m0-findings.md) — prototype findings, verified APIs and known gaps
+- [`docs/research-log.md`](docs/research-log.md) — prototype findings, verified APIs and known gaps
   (Chinese)
 - [`docs/data-browser.md`](docs/data-browser.md) — Data Browser design; first version implemented, not yet production-grade
   (Chinese)
@@ -316,7 +316,7 @@ prefixes, in-memory LSP end-to-end tests and GPUI Kit headless editor tests.
 
 macOS is the current development platform. Windows and Linux builds are intended but not yet
 verified end to end. Chinese IME behavior in the editor (preedit and candidate-window positioning)
-has not been verified yet; see [`docs/m0-findings.md`](docs/m0-findings.md).
+has not been verified yet; see [`docs/research-log.md`](docs/research-log.md).
 
 ## License and trademark
 

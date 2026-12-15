@@ -1,6 +1,6 @@
-# M0 Findings
+# Research Log
 
-Conclusions from M0 prototype validation. Only record what was actually checked.
+Research, survey and verification notes, started during the M0 prototype. Only record what was actually checked.
 
 ## Schema source: elasticsearch-specification
 
