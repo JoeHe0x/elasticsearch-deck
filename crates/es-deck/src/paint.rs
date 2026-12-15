@@ -9,13 +9,15 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{EditorState, TextDecoration, TextDecorationCollection};
 use gpui_kit::{AnyElement, App, Entity, FontWeight, HighlightStyle, Hsla, IntoElement, rgb};
 
-use crate::active_frame::{self, Lines};
+use crate::active_frame::{self, HintLabels, Lines};
 
 pub struct Paint {
     colors: TextDecorationCollection,
     editor: Entity<EditorState>,
     /// The lines of the request the cursor is in, for [`crate::active_frame::overlay`].
     frame: Lines,
+    /// The inlay hint labels the outline has to leave room for.
+    hints: HintLabels,
     /// A response body: plain JSON, with no request lines.
     json_only: bool,
     /// Keys the user chose, from the last schema-aware pass; they lag edits until the next one.
@@ -108,7 +110,14 @@ impl Paint {
             colors: state.create_decorations_collection(Vec::new(), cx),
             editor: editor.clone(),
             frame: Lines::default(),
+            hints: HintLabels::default(),
         })
+    }
+
+    /// Shares the labels of the editor's inlay hints, which the outline measures.
+    pub fn with_hints(mut self, hints: HintLabels) -> Self {
+        self.hints = hints;
+        self
     }
 
     /// The outline over the editor, with `toolbar` docked above it and `footer`, when there is
@@ -119,7 +128,13 @@ impl Paint {
         toolbar: AnyElement,
         footer: Option<AnyElement>,
     ) -> impl IntoElement + use<> {
-        active_frame::overlay(self.editor.clone(), self.frame.clone(), toolbar, footer)
+        active_frame::overlay(
+            self.editor.clone(),
+            self.frame.clone(),
+            self.hints.clone(),
+            toolbar,
+            footer,
+        )
     }
 
     /// Records the schema's classes of keys and repaints.

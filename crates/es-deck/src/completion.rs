@@ -16,6 +16,7 @@ use lsp_types::{
     CompletionContext, CompletionItem, CompletionResponse, CompletionTriggerKind, InlayHint,
 };
 
+use crate::active_frame::HintLabels;
 use crate::hover_card::{HoverCard, markdown_of, request_lines};
 use crate::lsp_client::LspClient;
 
@@ -87,7 +88,7 @@ pub struct FieldCompletion(pub Rc<dyn Fn() -> Arc<[Field]>>);
 
 /// The kit's inlay hint provider: the engine's field-type and allowed-value annotations, fetched
 /// from the same in-process server as completion.
-pub struct LspInlayHints(pub Arc<LspClient>);
+pub struct LspInlayHints(pub Arc<LspClient>, pub HintLabels);
 
 impl InlayHintProvider for LspInlayHints {
     fn inlay_hints(
@@ -98,11 +99,42 @@ impl InlayHintProvider for LspInlayHints {
         cx: &mut App,
     ) -> Task<Result<Vec<InlayHint>>> {
         // The server reads the whole document anyway, and the editor asks for all of it.
+        let text_rope = text.clone();
         let text = text.to_string();
         let client = self.0.clone();
         // Like completion, the client blocks on the server's answer; keep it off the UI thread.
-        cx.background_spawn(async move { client.inlay_hints(text) })
+        let answer = cx.background_spawn(async move { client.inlay_hints(text) });
+        // The outline around a request needs the labels' widths, so they are noted on the way to
+        // the editor, before it draws the hints.
+        let (rope, labels) = (text_rope, self.1.clone());
+        cx.spawn(async move |_| {
+            let hints = answer.await?;
+            *labels.borrow_mut() = hints
+                .iter()
+                .map(|h| {
+                    let bytes = rope.position_to_offset(&h.position);
+                    (rope.offset_to_offset_utf16(bytes), label_text(h).into())
+                })
+                .collect();
+            Ok(hints)
+        })
     }
+}
+
+/// The text the editor draws for a hint: its label, with the padding the hint asks for.
+fn label_text(hint: &InlayHint) -> String {
+    let label = match &hint.label {
+        lsp_types::InlayHintLabel::String(s) => s.clone(),
+        lsp_types::InlayHintLabel::LabelParts(parts) => {
+            parts.iter().map(|p| p.value.as_str()).collect()
+        }
+    };
+    let pad = |on: Option<bool>| if on == Some(true) { " " } else { "" };
+    format!(
+        "{}{label}{}",
+        pad(hint.padding_left),
+        pad(hint.padding_right)
+    )
 }
 
 /// Start of the field-name word that ends at `offset`, or `None` when the caret is in a value

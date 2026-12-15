@@ -20,12 +20,41 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::EditorState;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, Entity, EntityInputHandler as _, Hsla, IntoElement,
-    PathBuilder, Pixels, Styled as _, Window, canvas, point, px, rgb, size,
+    PathBuilder, Pixels, SharedString, Styled as _, Window, canvas, point, px, rgb, size,
 };
 
 /// The request's lines as UTF-16 ranges, which is what the editor's position queries take. Shared
 /// between [`crate::paint::Paint`], which sets it, and the overlay, which reads it each frame.
 pub type Lines = Rc<RefCell<Option<Vec<Range<usize>>>>>;
+
+/// The labels of the editor's inlay hints, as (UTF-16 offset, label). The editor draws a hint past
+/// the end of its line's text and does not count it in the line's measured bounds, so the outline
+/// adds the labels' widths itself or the hint would stick out of the box.
+pub type HintLabels = Rc<RefCell<Vec<(usize, SharedString)>>>;
+
+/// How far the hints placed within `line` (a UTF-16 range) extend the line's drawn width.
+fn hint_width(hints: &HintLabels, line: &Range<usize>, window: &mut Window) -> f32 {
+    let hints = hints.borrow();
+    let mut inside = hints
+        .iter()
+        .filter(|(at, _)| line.contains(at) || *at == line.end)
+        .peekable();
+    if inside.peek().is_none() {
+        return 0.0;
+    }
+    // The editor shapes its hints in the window's text style at the editor's font size.
+    let style = window.text_style();
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    inside
+        .map(|(_, label)| {
+            let run = style.to_run(label.len());
+            let shaped = window
+                .text_system()
+                .shape_line(label.clone(), font_size, &[run], None);
+            f32::from(shaped.width)
+        })
+        .sum()
+}
 
 /// Room between the text and the outline, in logical pixels. The right side is wider because the
 /// text ends ragged there; on the left the text starts at a fixed column.
@@ -168,11 +197,22 @@ struct Prepared {
 pub fn overlay(
     editor: Entity<EditorState>,
     lines: Lines,
+    hints: HintLabels,
     toolbar: AnyElement,
     footer: Option<AnyElement>,
 ) -> impl IntoElement {
     canvas(
-        move |bounds, window, cx| prepare(bounds, &editor, &lines, toolbar, footer, window, cx),
+        move |bounds, window, cx| {
+            prepare(
+                bounds,
+                &editor,
+                (&lines, &hints),
+                toolbar,
+                footer,
+                window,
+                cx,
+            )
+        },
         |_, prepared, window, cx| {
             if let Some(prepared) = prepared {
                 paint(prepared, window, cx);
@@ -196,6 +236,7 @@ pub fn to_row(b: Bounds<Pixels>) -> Row {
 fn measure(
     editor: &Entity<EditorState>,
     lines: &[Range<usize>],
+    hints: &HintLabels,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Vec<(f32, f32)>> {
@@ -207,7 +248,12 @@ fn measure(
             .iter()
             .filter_map(|range| {
                 let b = state.bounds_for_range(range.clone(), at, window, cx)?;
-                Some((range.is_empty(), to_row(b)))
+                let mut row = to_row(b);
+                // A fallback row is recognised by its width, so only a real one is widened.
+                if row.right - row.left > 1.5 {
+                    row.right += hint_width(hints, range, window);
+                }
+                Some((range.is_empty(), row))
             })
             .collect()
     });
@@ -219,10 +265,11 @@ fn measure(
 pub fn request_frame(
     editor: &Entity<EditorState>,
     lines: &[Range<usize>],
+    hints: &HintLabels,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Row> {
-    measure(editor, lines, window, cx).map(|corners| bounding_row(&corners))
+    measure(editor, lines, hints, window, cx).map(|corners| bounding_row(&corners))
 }
 
 /// Measures the request's lines and places the toolbar. This runs in prepaint, after the editor's
@@ -231,14 +278,14 @@ pub fn request_frame(
 fn prepare(
     view: Bounds<Pixels>,
     editor: &Entity<EditorState>,
-    lines: &Lines,
+    (lines, hints): (&Lines, &HintLabels),
     mut toolbar: AnyElement,
     mut footer: Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Prepared> {
     let lines = lines.borrow().clone()?;
-    let corners = measure(editor, &lines, window, cx)?;
+    let corners = measure(editor, &lines, hints, window, cx)?;
     let measured = toolbar.layout_as_root(
         size(AvailableSpace::MinContent, AvailableSpace::MinContent),
         window,

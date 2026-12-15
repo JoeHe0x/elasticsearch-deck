@@ -55,6 +55,7 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 
+use crate::active_frame::HintLabels;
 use crate::appearance::{self, Pref};
 use crate::completion::{LspCompletion, LspHover, LspInlayHints};
 use crate::connect::{ConnectPanel, Connected, NeedsSecret, row_id};
@@ -1153,7 +1154,12 @@ impl Console {
                 .soft_wrap(false)
                 .undo_group_interval(UNDO_GROUP_INTERVAL)
                 .default_value(text.to_string());
-            install(&mut state, &client, &hover_card);
+            install(
+                &mut state,
+                &client,
+                &hover_card,
+                hover_card.read(cx).hints(),
+            );
             state
         });
         // The card is a child of this view's render, so it repaints when the card opens or closes.
@@ -1193,7 +1199,7 @@ impl Console {
             .detach();
         })
         .detach();
-        let paint = Paint::new(&editor, false, cx);
+        let paint = Paint::new(&editor, false, cx).with_hints(hover_card.read(cx).hints());
         paint.refresh(text, cx);
         // The collection lives as long as the editor, so its handle is not kept.
         let flagged = FlaggedLines::default();
@@ -4225,8 +4231,9 @@ impl Console {
         self.client = client.clone();
         self.cluster_version = Some(version);
         let card = self.hover_card.clone();
+        let hints = card.read(cx).hints();
         self.editor
-            .update(cx, |state, _| install(state, &client, &card));
+            .update(cx, |state, _| install(state, &client, &card, hints));
         self.lint(cx);
     }
 
@@ -4312,8 +4319,9 @@ impl Console {
             self.active = saved::AUTO_CONSOLE.into();
         }
         let card = self.hover_card.clone();
+        let hints = card.read(cx).hints();
         self.editor
-            .update(cx, |state, _| install(state, &client, &card));
+            .update(cx, |state, _| install(state, &client, &card, hints));
         self.lint(cx);
         let (dir, version, fields) = (self.config_dir.clone(), done.version, done.meta.clone());
         self.schema_load = Some(cx.spawn(async move |this, cx| {
@@ -4683,14 +4691,19 @@ fn no_drag(_: &MouseDownEvent, window: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 
-fn install(state: &mut EditorState, client: &Arc<LspClient>, card: &Entity<HoverCard>) {
+fn install(
+    state: &mut EditorState,
+    client: &Arc<LspClient>,
+    card: &Entity<HoverCard>,
+    hints: HintLabels,
+) {
     let lsp = state.lsp_mut();
     lsp.completion_provider = Some(Rc::new(LspCompletion(client.clone())));
     lsp.hover_provider = Some(Rc::new(LspHover {
         client: client.clone(),
         card: card.clone(),
     }));
-    lsp.inlay_hint_provider = Some(Rc::new(LspInlayHints(client.clone())));
+    lsp.inlay_hint_provider = Some(Rc::new(LspInlayHints(client.clone(), hints)));
     lsp.set_completion_highlighter(Rc::new(crate::completion::highlight_subsequence));
 }
 

@@ -30,7 +30,7 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 
-use crate::active_frame::{self, Row, to_row};
+use crate::active_frame::{self, HintLabels, Row, to_row};
 use crate::docs_page;
 
 /// Where the card is on the way from the summary to the whole page.
@@ -71,6 +71,8 @@ pub struct HoverCard {
     /// Made when the first page is wanted: it owns a runtime thread.
     site: Option<Arc<es_client::Client>>,
     loading: Option<Task<()>>,
+    /// The editor's inlay hint labels, which the card keeps clear of when it sits by a request.
+    hints: HintLabels,
 }
 
 /// The address behind the `Open documentation` line an engine summary ends with.
@@ -97,7 +99,13 @@ impl HoverCard {
             dir,
             site: None,
             loading: None,
+            hints: HintLabels::default(),
         }
+    }
+
+    /// The inlay hint labels shared with the editor's provider and the request outline.
+    pub fn hints(&self) -> HintLabels {
+        self.hints.clone()
     }
 
     /// Whether the card is open for the token `offset` is in. The provider uses it to leave a
@@ -367,7 +375,8 @@ fn prepare(
     .with_priority(gpui_kit::base::POPUP_PRIORITY)
     .into_any_element();
     let size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
-    let frame = active_frame::request_frame(editor, &open.request, window, cx);
+    let hints = card.read(cx).hints();
+    let frame = active_frame::request_frame(editor, &open.request, &hints, window, cx);
     let (x, y) = place(
         to_row(trigger),
         frame,
