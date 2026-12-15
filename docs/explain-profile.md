@@ -1,6 +1,6 @@
 # Explain 与 Profile 设计
 
-日期:2026-12-03。状态:**设计已定(§10 的决定均已确认)。Profile 已按 §10 第 10 条的入口实现(2026-12-15);Explain 未实现**。范围已由产品确认纳入(2026-12-03),PRD 5.10 已同步。
+日期:2026-12-03。状态:**设计已定(§10 的决定均已确认)。Profile 已按 §10 第 10 条的入口实现(2026-12-15);Explain 的打分解释已按 §10 第 11 条实现(2026-12-15);Explain 的重写(`_validate`)与粘贴 profile 未实现**。范围已由产品确认纳入(2026-12-03),PRD 5.10 已同步。
 依据:Elasticsearch 官方文档(链接见 §3)、Kibana Search Profiler 文档、本仓库 `console.rs` / `es-client` / `safety.rs` 的现有代码,GPUI Kit 按 `=0.12.0` 源码核对。凡标【未验证】的条目没有对照真实集群或源码确认,实现前先核实。
 
 ## 1. 目标与非目标
@@ -17,7 +17,7 @@
 
 ## 2. 现状(读代码得出,未运行)
 
-- `console.rs` `send()`:解析光标下的 `Request`(`es_client::Request::at`)→ 只读拦截(`es_dsl_core::is_write`)→ 危险确认(`es_dsl_core::danger`)→ `dispatch()`。`dispatch()` 追加 `?pretty`,在后台线程解析 `parse_hits` 与 `json_tree`,再回到 UI 线程更新响应编辑器、树和命中表。
+- `console.rs` `send()`:解析光标下的 `Request`(`es_client::Request::at`)→ 只读拦截(`es_dsl_core::is_write`)→ 危险确认(`es_dsl_core::danger`)→ `dispatch()`。`dispatch()` 追加 `?pretty`,在后台线程解析 `parse_hits` 等,再回到 UI 线程更新响应编辑器和命中表(响应区的 Tree 视图已于 2026-12-15 移除)。
 - 响应视图 `View::{Table, Json, Tree}`(`console.rs:308`),`render_response` 里按"有没有命中表/树"决定页签,新增视图有现成落点。
 - 命中表的行详情面板展示每个命中的完整 JSON(`Hits.docs`),`Hits` 目前不带 `_explanation`。
 - `safety.rs` 的 `READS` 已包含 `_search`、`_validate`、`_explain`,所以三类请求在只读模式下都能放行,无需改动。
@@ -191,7 +191,7 @@ Profile 的语义(官方 `search-profile` 页):
 
 ### 5.3 不阻塞 UI
 
-- 解析放进现有 `dispatch()` 里的 `cx.background_spawn`(与 `parse_hits`、`json_tree` 同一处),完成后一并回到 UI 线程。
+- 解析放进现有 `dispatch()` 里的 `cx.background_spawn`(与 `parse_hits` 同一处),完成后一并回到 UI 线程。
 - 大 profile(几十个分片、深树)按需展开:树节点只在展开时才创建 UI 项。
 
 ## 6. 界面落点(`es-deck`)
@@ -275,3 +275,4 @@ Profile 的语义(官方 `search-profile` 页):
 ## 13. 实现状态
 
 未开始。上面所有条目都是设计,没有代码、没有测试、没有渲染过。
+11. **Explain 实现为开关,只做打分解释**(2026-12-15,产品提出):工具条上与 Profile 同形态的 `Explain` 开关(中文「评分解释」),按下后每次 Run 对 `_search` 加 `"explain": true` 发送;只改发出的副本,不是 `_search` 照常发送,body 不是 JSON 对象时不发送并提示;按会话保存,启动时关闭;同命令在 Request 菜单里带勾选。命中表多一列 `_explanation`(解释根值,带 `sort` 时 `_score` 为 null,这一列就是得分);响应区多一个 `Scores` 页签(左命中列表、右评分树),开关打开时自动选中;行详情面板里也有评分树。页签顺序:Table / Tree / JSON 在前,Scores、Profile 在后。**重写(`_validate/query`)不做**:本条原先的 `Validate` 按钮是未经产品要求加的,已移除;§4.2 的设计仍保留,有需求再做。
