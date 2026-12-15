@@ -10833,12 +10833,11 @@ mod tests {
                 window.try_find_by_label("Theme: Follow system").is_some(),
                 "the field shows the console's choice"
             );
-            // The first field is Theme; the color theme dropdown below it has a button of its own.
             window.within("item-0").click("btn", cx);
         })
         .unwrap();
         cx.run_until_parked();
-        // System, Light, Dark: the third item is Dark.
+        // System, Default Light, Default Dark: the third item is Default Dark.
         cx.simulate_keystrokes(window, "down down down enter");
         cx.run_until_parked();
         cx.update(|cx| {
@@ -10848,7 +10847,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
-                window.try_find_by_label("Theme: Dark").is_some(),
+                window.try_find_by_label("Theme: Default Dark").is_some(),
                 "the dialog follows the change it made"
             );
         })

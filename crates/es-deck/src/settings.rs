@@ -15,9 +15,6 @@ use crate::console::Console;
 use crate::language::Language;
 use crate::themes;
 
-/// The dropdown value that means no bundled theme.
-const DEFAULT_COLOR_THEME: &str = "default";
-
 /// Opens Settings as a dialog. The console owns the values; the console is behind a weak handle
 /// because the dialog can outlive it while it closes.
 pub fn show(console: WeakEntity<Console>, window: &mut Window, cx: &mut App) {
@@ -78,18 +75,23 @@ fn language_page(console: WeakEntity<Console>) -> SettingPage {
         )
 }
 
+/// One Theme field, as in Zed and VS Code's single theme picker: "Follow system", the kit's
+/// default light and dark, then the bundled themes. A theme carries its own light or dark mode, so
+/// there is no separate mode field to contradict it.
 fn appearance_page(console: WeakEntity<Console>, cx: &App) -> SettingPage {
     let read = console.clone();
-    let write = console.clone();
-    let color_read = console.clone();
-    let color_write = console;
-    // The default entry first, then the bundled themes. Its key cannot clash: the bundled themes'
-    // names are never "default".
-    let mut color_options = vec![(
-        SharedString::from(DEFAULT_COLOR_THEME),
-        SharedString::from(t!("app.settings.color_theme_default").to_string()),
-    )];
-    color_options.extend(
+    let write = console;
+    // The three mode keys cannot clash with a bundled theme: their names are capitalised.
+    let mut options: Vec<(SharedString, SharedString)> = [Pref::System, Pref::Light, Pref::Dark]
+        .into_iter()
+        .map(|pref| {
+            (
+                SharedString::from(pref.key()),
+                SharedString::from(theme_label(pref)),
+            )
+        })
+        .collect();
+    options.extend(
         themes::choices(cx)
             .into_iter()
             .map(|(name, _)| (name.clone(), name)),
@@ -104,64 +106,31 @@ fn appearance_page(console: WeakEntity<Console>, cx: &App) -> SettingPage {
                     SettingItem::new(
                         t!("app.settings.theme").to_string(),
                         SettingField::dropdown(
-                            [Pref::System, Pref::Light, Pref::Dark]
-                                .into_iter()
-                                .map(|pref| {
-                                    (
-                                        SharedString::from(pref.key()),
-                                        SharedString::from(theme_label(pref)),
-                                    )
-                                })
-                                .collect(),
+                            options,
                             move |cx: &App| {
-                                let key = read
-                                    .read_with(cx, |console, _| console.appearance().key())
-                                    .unwrap_or_else(|_| Pref::default().key());
-                                SharedString::from(key)
+                                read.read_with(cx, |console, _| {
+                                    console.color_theme().cloned().unwrap_or_else(|| {
+                                        SharedString::from(console.appearance().key())
+                                    })
+                                })
+                                .unwrap_or_else(|_| SharedString::from(Pref::default().key()))
                             },
                             move |value: SharedString, cx: &mut App| {
-                                let Some(pref) = Pref::from_key(&value) else {
-                                    return;
-                                };
-                                let _ = write
-                                    .update(cx, |console, cx| console.set_theme(pref, None, cx));
+                                let _ =
+                                    write.update(cx, |console, cx| match Pref::from_key(&value) {
+                                        Some(pref) => console.set_theme(pref, None, cx),
+                                        None => console.set_color_theme(value, None, cx),
+                                    });
                             },
                         )
                         .default_value(Pref::System.key()),
                     )
                     .description(t!("app.settings.theme_description").to_string()),
-                )
-                .item(
-                    SettingItem::new(
-                        t!("app.settings.color_theme").to_string(),
-                        SettingField::dropdown(
-                            color_options,
-                            move |cx: &App| {
-                                color_read
-                                    .read_with(cx, |console, _| console.color_theme().cloned())
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or_else(|| SharedString::from(DEFAULT_COLOR_THEME))
-                            },
-                            move |value: SharedString, cx: &mut App| {
-                                let _ = color_write.update(cx, |console, cx| {
-                                    if value == DEFAULT_COLOR_THEME {
-                                        let pref = console.appearance();
-                                        console.set_theme(pref, None, cx);
-                                    } else {
-                                        console.set_color_theme(value, None, cx);
-                                    }
-                                });
-                            },
-                        )
-                        .default_value(DEFAULT_COLOR_THEME),
-                    )
-                    .description(t!("app.settings.color_theme_description").to_string()),
                 ),
         )
 }
 
-/// The theme choice as the current language names it. The stored key stays [`Pref::key`].
+/// The mode entries as the current language names them. The stored key stays [`Pref::key`].
 fn theme_label(pref: Pref) -> String {
     let label = match pref {
         Pref::System => t!("app.settings.theme_system"),

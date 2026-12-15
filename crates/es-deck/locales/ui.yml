@@ -24,26 +24,17 @@ app:
       en: Theme
       zh-CN: 主题
     theme_description:
-      en: Follow system changes with the operating system appearance.
-      zh-CN: 随操作系统的外观设置自动切换。
+      en: Follow system switches between the default light and dark themes with the operating system. Any other theme stays as chosen.
+      zh-CN: “跟随系统”会随操作系统在默认浅色和深色主题间切换；选择其他主题则保持不变。
     theme_system:
       en: Follow system
       zh-CN: 跟随系统
     theme_light:
-      en: Light
-      zh-CN: 浅色
+      en: Default Light
+      zh-CN: 默认浅色
     theme_dark:
-      en: Dark
-      zh-CN: 深色
-    color_theme:
-      en: Color theme
-      zh-CN: 配色方案
-    color_theme_default:
-      en: Default
-      zh-CN: 默认
-    color_theme_description:
-      en: Choosing a color theme also switches to its light or dark mode.
-      zh-CN: 选择配色方案会同时切换到它对应的浅色或深色模式。
+      en: Default Dark
+      zh-CN: 默认深色
     language:
       en: Language
       zh-CN: 语言
