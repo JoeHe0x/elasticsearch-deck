@@ -1,6 +1,6 @@
 # Explain 与 Profile 设计
 
-日期:2026-12-03。状态:**设计已定(§10 的决定均已确认)。Profile 已按 §10 第 10 条的入口实现(2026-12-15);Explain 的打分解释已按 §10 第 11 条实现(2026-12-15);Explain 的重写(`_validate`)与粘贴 profile 未实现**。范围已由产品确认纳入(2026-12-03),PRD 5.10 已同步。
+日期:2026-12-03。状态:**设计已定(§10 的决定均已确认)。Profile 已按 §10 第 10 条的入口实现(2026-12-15);Explain 的打分解释已按 §10 第 11 条实现(2026-12-15);Explain 的重写(`_validate`,PRD X1)已取消(§10 第 12 条),粘贴 profile 未实现**。范围已由产品确认纳入(2026-12-03),PRD 5.10 已同步。
 依据:Elasticsearch 官方文档(链接见 §3)、Kibana Search Profiler 文档、本仓库 `console.rs` / `es-client` / `safety.rs` 的现有代码,GPUI Kit 按 `=0.12.0` 源码核对。凡标【未验证】的条目没有对照真实集群或源码确认,实现前先核实。
 
 ## 1. 目标与非目标
@@ -276,3 +276,4 @@ Profile 的语义(官方 `search-profile` 页):
 
 未开始。上面所有条目都是设计,没有代码、没有测试、没有渲染过。
 11. **Explain 实现为开关,只做打分解释**(2026-12-15,产品提出):工具条上与 Profile 同形态的 `Explain` 开关(中文「评分解释」),按下后每次 Run 对 `_search` 加 `"explain": true` 发送;只改发出的副本,不是 `_search` 照常发送,body 不是 JSON 对象时不发送并提示;按会话保存,启动时关闭;同命令在 Request 菜单里带勾选。命中表多一列 `_explanation`(解释根值,带 `sort` 时 `_score` 为 null,这一列就是得分);响应区多一个 `Scores` 页签(左命中列表、右评分树),开关打开时自动选中;行详情面板里也有评分树。页签顺序:Table / Tree / JSON 在前,Scores、Profile 在后。**重写(`_validate/query`)不做**:本条原先的 `Validate` 按钮是未经产品要求加的,已移除;§4.2 的设计仍保留,有需求再做。
+12. **取消 Explain 重写(`_validate/query`)**(2026-12-15,产品决定):PRD X1 不做。上文 §4.2、§5 的重写视图与按钮、`parse_validate` 和对应集成测试均作废,不再实现;Explain 只保留第 11 条的打分解释。

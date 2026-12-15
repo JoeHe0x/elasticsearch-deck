@@ -98,7 +98,7 @@ M0 原型的主体已完成,项目处于 **M1–M3 功能并行推进**(状态�
 3. 10 万行表格滚动性能。
 4. 中文界面的实际渲染、macOS 原生菜单切换语言后的表现。
 
-尚未开始:M4 的安装包与签名(只有调研,见 `m0-findings.md` "Installer packaging")、Explain 的重写(`_validate`)与粘贴 profile。
+尚未开始:M4 的安装包与签名(只有调研,见 `m0-findings.md` "Installer packaging")、粘贴 profile(Explain 的 `_validate` 重写已按产品决定取消)。
 
 若第 1 项或框架稳定性验证失败,按 PRD 3.3 节切换备选方案(Tauri + Monaco),并保留 `es-dsl-core`、`es-dsl-lsp` 复用。
 
