@@ -1,0 +1,39 @@
+_version: 2
+app:
+  aggs:
+    view:
+      en: 'Aggregations'
+      zh-CN: '聚合'
+    chart_bar:
+      en: 'Bar chart'
+      zh-CN: '柱状图'
+    chart_line:
+      en: 'Line chart'
+      zh-CN: '折线图'
+    chart_pie:
+      en: 'Pie chart'
+      zh-CN: '饼图'
+    measure_count:
+      en: 'Count'
+      zh-CN: '文档数'
+    docs:
+      en: '%{count} docs'
+      zh-CN: '%{count} 条文档'
+    other:
+      en: 'Other'
+      zh-CN: '其他'
+    show_all:
+      en: 'Show all %{count}'
+      zh-CN: '显示全部 %{count} 项'
+    show_fewer:
+      en: 'Show fewer'
+      zh-CN: '收起'
+    capped:
+      en: 'Chart shows the first %{shown} of %{count} buckets'
+      zh-CN: '图表仅显示 %{count} 个分桶中的前 %{shown} 个'
+    no_value:
+      en: 'No value'
+      zh-CN: '无值'
+    in_bucket:
+      en: 'In %{key}'
+      zh-CN: '分桶 %{key} 内'

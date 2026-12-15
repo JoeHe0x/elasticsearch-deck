@@ -11,6 +11,7 @@ icon_assets!(
         Bookmark,
         Boxes,
         Braces,
+        ChartColumn,
         ChartLine,
         CircleQuestionMark,
         CircleSmall,

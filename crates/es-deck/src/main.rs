@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod active_frame;
+mod aggs_view;
 mod appearance;
 mod assets;
 mod completion;

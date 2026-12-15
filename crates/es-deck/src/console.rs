@@ -59,6 +59,7 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use crate::active_frame::HintLabels;
+use crate::aggs_view;
 use crate::appearance::{self, Pref};
 use crate::completion::{LspCompletion, LspHover, LspInlayHints};
 use crate::connect::{ConnectPanel, Connected, NeedsSecret, row_id};
@@ -491,6 +492,8 @@ enum View {
     Profile,
     /// Each hit with the explanation of its score; offered when the hits carry `_explanation`.
     Scores,
+    /// The aggregations as charts; offered whenever the response has `aggregations`.
+    Aggs,
 }
 
 /// How the editor and the response share their height. Collapsed keeps the response's header
@@ -921,6 +924,7 @@ struct Pane {
     detail: Option<usize>,
     profile: Option<Entity<ProfileView>>,
     scores: Option<Entity<explain_view::ScoresView>>,
+    aggs: Option<Entity<aggs_view::AggsView>>,
     full_body: Option<String>,
     view: View,
     /// The text of the response editor.
@@ -1097,6 +1101,7 @@ pub struct Console {
     profile: Option<Entity<ProfileView>>,
     /// The score explanations in the last response; `None` when its hits have none.
     scores: Option<Entity<explain_view::ScoresView>>,
+    aggs: Option<Entity<aggs_view::AggsView>>,
     /// The whole last response body, for Save; the viewers may show less.
     full_body: Option<String>,
     targets: Entity<ListState<Targets>>,
@@ -1595,6 +1600,7 @@ impl Console {
             closing_detail: None,
             profile: None,
             scores: None,
+            aggs: None,
             full_body: None,
             targets,
             tree_filter,
@@ -1977,18 +1983,19 @@ impl Console {
         self.sending = Some(cx.spawn_in(window, async move |this, cx| {
             let result = call.await;
             let took = started.elapsed();
-            let (parsed, timings) = match &result {
+            let (parsed, timings, charts) = match &result {
                 Ok(resp) => {
                     let body = resp.body.clone();
                     cx.background_spawn(async move {
                         (
                             es_client::parse_hits(&body),
                             es_client::profile::parse_profile(&body),
+                            es_client::aggs::parse_aggs(&body),
                         )
                     })
                     .await
                 }
-                Err(_) => (None, None),
+                Err(_) => (None, None, None),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sending = None;
@@ -2023,10 +2030,18 @@ impl Console {
                         // that has them without the switch (a hand-written `profile: true`) keeps
                         // its usual first view and offers the tab.
                         this.scores = this.build_scores(cx);
+                        this.aggs = charts.map(|aggs| cx.new(|_| aggs_view::AggsView::new(aggs)));
+                        // A search that returns no hits (`size: 0`) is asked for its aggregations
+                        // alone, so they are what the answer opens on. With hits, the hits stay
+                        // first and the charts are one tab away.
+                        let only_aggs = this.aggs.is_some()
+                            && this.parsed.as_ref().is_none_or(|h| h.rows.is_empty());
                         this.view = if this.profile.is_some() && profiled {
                             View::Profile
                         } else if scored && this.has_scores() {
                             View::Scores
+                        } else if only_aggs {
+                            View::Aggs
                         } else if this.hits.is_some() {
                             View::Table
                         } else {
@@ -2463,6 +2478,7 @@ impl Console {
             detail: self.detail.take(),
             profile: self.profile.take(),
             scores: self.scores.take(),
+            aggs: self.aggs.take(),
             full_body: self.full_body.take(),
             view: self.view,
             shown: self.response.read(cx).value().to_string(),
@@ -2477,6 +2493,7 @@ impl Console {
         };
         (self.run, self.hits) = (next.run, next.hits);
         (self.profile, self.scores) = (next.profile, next.scores);
+        self.aggs = next.aggs;
         (self.parsed, self.sort, self.detail) = (next.parsed, next.sort, next.detail);
         self.hidden = next.hidden;
         (self.full_body, self.view) = (next.full_body, next.view);
@@ -6107,6 +6124,13 @@ impl Console {
                 IconName::Waypoints,
             ));
         }
+        if self.aggs.is_some() {
+            views.push((
+                View::Aggs,
+                t!("app.aggs.view").to_string(),
+                IconName::ChartPie,
+            ));
+        }
         if self.profile.is_some() {
             views.push((
                 View::Profile,
@@ -6238,6 +6262,10 @@ impl Console {
             viewer = viewer.child(
                 div().flex_1().min_h_0().child(match (table, timings) {
                     _ if self.view == View::Scores && self.scores.is_some() => match &self.scores {
+                        Some(view) => view.clone().into_any_element(),
+                        None => div().into_any_element(),
+                    },
+                    _ if self.view == View::Aggs && self.aggs.is_some() => match &self.aggs {
                         Some(view) => view.clone().into_any_element(),
                         None => div().into_any_element(),
                     },
@@ -10627,12 +10655,7 @@ mod tests {
         let cases: Vec<(Run, Option<&SharedString>, &str, bool)> = vec![
             (Run::Idle, None, "", false),
             (Run::Sending, None, "Running request", false),
-            (
-                done(None),
-                None,
-                "Response 200, 45 ms, 1.5 KB",
-                false,
-            ),
+            (done(None), None, "Response 200, 45 ms, 1.5 KB", false),
             (
                 done(Some("50 of 10000+ hits")),
                 None,
@@ -12577,6 +12600,7 @@ mod tests {
                     detail: None,
                     profile: None,
                     scores: None,
+                    aggs: None,
                     full_body: Some("x".repeat(1024)),
                     view: View::Json,
                     shown: String::new(),
@@ -12869,6 +12893,103 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// A search with aggregations and no hits opens on the Aggregations tab: metrics as figures,
+    /// a bucket aggregation as a card with a chart and a row per bucket, and a bucket with
+    /// sub-aggregations opens them below the list.
+    #[gpui_kit::test]
+    fn aggregations_open_as_charts(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let search = server.mock(|when, then| {
+            when.method(POST).path("/logs/_search");
+            then.status(200).body(
+                r#"{"hits": {"total": {"value": 15}, "hits": []},
+                    "aggregations": {
+                      "avg_price": {"value": 12.5},
+                      "by_tag": {"doc_count_error_upper_bound": 0, "sum_other_doc_count": 0,
+                        "buckets": [
+                          {"key": "a", "doc_count": 10,
+                           "by_day": {"buckets": [
+                             {"key_as_string": "2024-01-01", "key": 1704067200000,
+                              "doc_count": 4}]}},
+                          {"key": "b", "doc_count": 5}]}}}"#,
+            );
+        });
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+        place_request(
+            cx,
+            window,
+            &console,
+            "POST logs/_search\n{\n  \"size\": 0\n}\n",
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.click("send-row", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        wait_for(cx, || search.calls() == 1);
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if cx.update(|cx| console.read(cx).aggs.is_some()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.update(|cx| {
+            assert_eq!(
+                console.read(cx).view,
+                View::Aggs,
+                "no hits: the charts come first"
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("aggs-view").is_some());
+            assert!(
+                window.try_find("agg-figure-avg_price").is_some(),
+                "a metric is a figure"
+            );
+            assert!(
+                window.try_find("agg-card-by_tag").is_some(),
+                "buckets are a card"
+            );
+            assert!(window.try_find("agg-chart-by_tag").is_some());
+            assert!(
+                window.try_find("agg-row-by_tag-1").is_some(),
+                "a row per bucket"
+            );
+            assert!(
+                window.try_find("agg-inside-by_tag").is_none(),
+                "nothing is open yet"
+            );
+            window.click("agg-row-by_tag-0", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("agg-card-by_tag/0/by_day").is_some(),
+                "the bucket's own aggregation opens below the list"
+            );
+        })
+        .unwrap();
+
+        // Every shape draws, for a ranking and for a time series alike.
+        let view = cx.update(|cx| console.read(cx).aggs.clone().expect("the charts"));
+        for shape in ["Pie chart", "Line chart", "Bar chart"] {
+            for path in ["by_tag", "by_tag/0/by_day"] {
+                cx.update(|cx| view.update(cx, |v, cx| v.pick_shape(path, shape, cx)));
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    assert!(
+                        window.try_find(format!("agg-chart-{path}")).is_some(),
+                        "{shape} of {path}"
+                    );
+                })
+                .unwrap();
+            }
+        }
     }
 
     /// Run and Stop take turns in one slot; the buttons after it must not move when they swap.
