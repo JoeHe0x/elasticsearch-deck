@@ -91,6 +91,7 @@ fn auth_label(kind: AuthKind) -> String {
 struct FormErrors {
     name: Option<SharedString>,
     url: Option<SharedString>,
+    timeout: Option<SharedString>,
 }
 
 /// Why a URL cannot be connected to, as a message key, or `None` when it looks usable. Only the
@@ -102,6 +103,15 @@ fn url_problem(url: &str) -> Option<&'static str> {
         Some("app.connect.url_invalid")
     } else {
         None
+    }
+}
+
+/// Why a timeout cannot be used, as a message key. An empty field means the client's default.
+fn timeout_problem(text: &str) -> Option<&'static str> {
+    if text.is_empty() || text.parse::<u64>().is_ok_and(|secs| secs > 0) {
+        None
+    } else {
+        Some("app.connect.timeout_invalid")
     }
 }
 
@@ -178,6 +188,12 @@ impl ConnectPanel {
         .detach();
         cx.subscribe(&panel.url, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) && this.errors.url.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&panel.timeout, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) && this.errors.timeout.take().is_some() {
                 cx.notify();
             }
         })
@@ -291,16 +307,23 @@ impl ConnectPanel {
             .is_empty()
             .then(|| t!("app.connect.name_required").into());
         self.errors.url = url_problem(&conn.url).map(|key| t!(key).into());
-        if self.errors.name.is_some() || self.errors.url.is_some() {
+        self.errors.timeout = self.timeout_error(cx);
+        if self.errors.name.is_some() || self.errors.url.is_some() || self.errors.timeout.is_some()
+        {
             self.announce_invalid(cx);
             return;
         }
         self.start(conn, typed, false, window, cx);
     }
 
+    fn timeout_error(&self, cx: &Context<Self>) -> Option<SharedString> {
+        let text = self.timeout.read(cx).value().trim().to_string();
+        timeout_problem(&text).map(|key| t!(key).into())
+    }
+
     /// Keeps the field messages for the live region: an inline error alone is not announced.
     fn announce_invalid(&mut self, cx: &mut Context<Self>) {
-        let messages: Vec<&str> = [&self.errors.name, &self.errors.url]
+        let messages: Vec<&str> = [&self.errors.name, &self.errors.url, &self.errors.timeout]
             .into_iter()
             .flatten()
             .map(|m| m.as_ref())
@@ -419,8 +442,12 @@ impl ConnectPanel {
             self.secret_warning,
         ) = (None, None, None, None);
         self.errors = FormErrors::default();
-        if conn.name.is_empty() {
-            self.errors.name = Some(t!("app.connect.name_required").into());
+        self.errors.name = conn
+            .name
+            .is_empty()
+            .then(|| t!("app.connect.name_required").into());
+        self.errors.timeout = self.timeout_error(cx);
+        if self.errors.name.is_some() || self.errors.timeout.is_some() {
             self.announce_invalid(cx);
             return;
         }
@@ -743,7 +770,7 @@ impl ConnectPanel {
             .child(Self::field(
                 t!("app.connect.timeout"),
                 Input::new(&self.timeout).aria_label(t!("app.connect.timeout_aria")),
-                None,
+                self.errors.timeout.clone(),
             ))
             .child(
                 Checkbox::new("insecure")
@@ -1121,6 +1148,20 @@ mod tests {
         assert_eq!(url_problem("https://es.example.com"), None);
     }
 
+    #[test]
+    fn a_timeout_is_empty_or_a_positive_whole_number() {
+        for ok in ["", "1", "30", "600"] {
+            assert_eq!(timeout_problem(ok), None, "{ok:?}");
+        }
+        for bad in ["0", "abc", "1.5", "-5", "30s"] {
+            assert_eq!(
+                timeout_problem(bad),
+                Some("app.connect.timeout_invalid"),
+                "{bad:?}"
+            );
+        }
+    }
+
     #[gpui_kit::test]
     fn an_invalid_form_shows_field_errors_until_the_field_is_edited(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -1165,5 +1206,31 @@ mod tests {
         });
         assert_eq!(name, None, "editing the name clears its message");
         assert!(url.is_some(), "the other field keeps its message");
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel
+                    .url
+                    .update(cx, |s, cx| s.insert("https://localhost:9200", window, cx));
+                panel
+                    .timeout
+                    .update(cx, |s, cx| s.insert("abc", window, cx));
+            });
+        })
+        .unwrap();
+        // A separate update: the edit's change event is delivered when the first one ends.
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.connect(window, cx));
+        })
+        .unwrap();
+        let (url, timeout, busy) = cx.update(|cx| {
+            let p = panel.read(cx);
+            (p.errors.url.clone(), p.errors.timeout.clone(), p.busy)
+        });
+        assert_eq!(url, None);
+        assert!(
+            timeout.is_some(),
+            "a timeout that is not a number is refused"
+        );
+        assert!(!busy);
     }
 }

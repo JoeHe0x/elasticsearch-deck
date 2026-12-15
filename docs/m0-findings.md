@@ -511,8 +511,9 @@ Adopted in this repo:
   or does not start with `http://` / `https://` now show under their field, and the live region repeats them. Before,
   a missing name was a toast and a bad URL surfaced as a client error after the attempt. A message clears when its
   field is edited (`InputEvent::Change`; `set_value` does not emit it, so filling the form from a saved connection
-  clears them explicitly). Headless tests cover the URL rule and the show / clear cycle. The timeout field still keeps
-  the default for anything that is not a whole number; turning that into an error is a product decision. The form's
+  clears them explicitly). The timeout field follows the same rule: empty keeps the default, anything that is not a
+  positive whole number of seconds is an error and blocks Connect and Save (decided with the product owner; it used
+  to fall back to the default silently). Headless tests cover the URL and timeout rules and the show / clear cycle. The form's
   labels now use `Field`'s own label style instead of the earlier muted `text_sm`, which was not looked at on screen.
 - **`driver` feature** on `es-deck` (`driver = ["gpui-kit/driver"]`, off by default). With
   `cargo build -p es-deck --features driver` and `GPUI_KIT_DRIVER=stdin`, a debug build takes one command per line
@@ -530,8 +531,8 @@ Looked at and not adopted:
   tree, so nothing loads lazily there.
 - `TextareaState::undo_history(false)`: the console panes are `EditorState` / `InputState`, not `TextareaState`;
   1.0 already clears history for a readonly input.
-- `EditorState::set_initial_folded_lines`: default folding of large responses changes what the user sees first and is
-  a product decision.
+- `EditorState::set_initial_folded_lines`: decided against default folding of large responses; the View menu's fold
+  commands stay the way to fold.
 - `TextView::on_selection_change` / `is_parsing`: nothing in the app needs the selection or the parsing state yet.
 
 Available but not relevant: whole-word search toggle (this app has no custom search UI), `Button::active`,

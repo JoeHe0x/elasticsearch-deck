@@ -478,6 +478,9 @@ app:
     url_invalid:
       en: The URL must start with http:// or https://.
       zh-CN: URL 必须以 http:// 或 https:// 开头。
+    timeout_invalid:
+      en: Enter a whole number of seconds, or leave it empty for the default.
+      zh-CN: 请输入整数秒数,或留空使用默认值。
     saved:
       en: Saved.
       zh-CN: 已保存。
