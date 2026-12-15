@@ -88,11 +88,17 @@ cargo run -p es-deck-schema -- <schema.json> <index.json>   # 从 elasticsearch-
 7. 完成后汇报:改了什么、跑了哪些命令、结果如何、有哪些未验证项。
 
 ## 当前阶段与优先级
-当前处于 **M0 原型验证**。优先验证并记录结论到 `docs/m0-findings.md`:
-1. 中文输入法(预编辑、候选窗定位)在编辑器中是否可用。
-2. 最小 LSP:仅补全 `_search` 请求里 `query` 下的关键字,打通"编辑器 → LSP → 弹层"。
-3. Windows / macOS / Linux 三平台能否构建并运行。
-4. 10 万行表格滚动性能。
+M0 原型的主体已完成,项目处于 **M1–M3 功能并行推进**(状态截至 2026-12-15,依据提交历史和 `docs/`,里程碑定义见 PRD 第 8 节)。
+
+已实现(详见各设计文档和 `docs/m0-findings.md`):补全/诊断/悬停引擎与 LSP、连接管理与钥匙串、请求执行、危险确认与只读模式、响应的 JSON/表格/Explain/Profile/Aggregations 视图、历史、多标签控制台、Data Browser、侧栏资源树、Dashboard 与 Monitoring、主题、en/zh-CN 国际化。
+
+仍未关闭的 M0 验证项(`m0-findings.md` 中标注 Not verified,没有实测前不要当作已通过):
+1. 中文输入法(预编辑、候选窗定位)在编辑器中的表现。
+2. Windows / macOS / Linux 三平台构建与运行;其中部分平台只做过编译或无头测试。
+3. 10 万行表格滚动性能。
+4. 中文界面的实际渲染、macOS 原生菜单切换语言后的表现。
+
+尚未开始:M4 的安装包与签名(只有调研,见 `m0-findings.md` "Installer packaging")、Explain 的重写(`_validate`)与粘贴 profile。
 
 若第 1 项或框架稳定性验证失败,按 PRD 3.3 节切换备选方案(Tauri + Monaco),并保留 `es-dsl-core`、`es-dsl-lsp` 复用。
 
