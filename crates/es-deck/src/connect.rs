@@ -12,7 +12,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{AlertDialog, DialogId};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::form::field;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::radio::{Radio, RadioGroup};
@@ -84,6 +85,26 @@ fn auth_label(kind: AuthKind) -> String {
     }
 }
 
+/// Per-field validation messages shown under the form fields. A message stays until the field is
+/// edited, so it never describes a value that has already changed.
+#[derive(Default)]
+struct FormErrors {
+    name: Option<SharedString>,
+    url: Option<SharedString>,
+}
+
+/// Why a URL cannot be connected to, as a message key, or `None` when it looks usable. Only the
+/// scheme is checked here; the client still rejects anything else it cannot parse.
+fn url_problem(url: &str) -> Option<&'static str> {
+    if url.is_empty() {
+        Some("app.connect.url_required")
+    } else if !(url.starts_with("http://") || url.starts_with("https://")) {
+        Some("app.connect.url_invalid")
+    } else {
+        None
+    }
+}
+
 pub struct ConnectPanel {
     path: PathBuf,
     name: Entity<InputState>,
@@ -94,6 +115,7 @@ pub struct ConnectPanel {
     timeout: Entity<InputState>,
     insecure: bool,
     auth: AuthKind,
+    errors: FormErrors,
     /// A connections file that could not be read, shown with the form; action failures are
     /// reported as toasts.
     load_warning: Option<SharedString>,
@@ -132,6 +154,7 @@ impl ConnectPanel {
             timeout: input("30", window, cx),
             insecure: false,
             auth: AuthKind::None,
+            errors: FormErrors::default(),
             load_warning: None,
             announcement: None,
             notice: None,
@@ -147,6 +170,18 @@ impl ConnectPanel {
             None => panel.fill(&blank(), window, cx),
         }
         panel.load_warning = unreadable;
+        cx.subscribe(&panel.name, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) && this.errors.name.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&panel.url, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) && this.errors.url.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         panel
     }
 
@@ -178,6 +213,7 @@ impl ConnectPanel {
             self.load_warning,
             self.secret_warning,
         ) = (c.auth, c.insecure, None, None);
+        self.errors = FormErrors::default();
         self.editing = self
             .saved
             .iter()
@@ -250,7 +286,27 @@ impl ConnectPanel {
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (conn, typed) = self.read_form(cx);
+        self.errors.name = conn
+            .name
+            .is_empty()
+            .then(|| t!("app.connect.name_required").into());
+        self.errors.url = url_problem(&conn.url).map(|key| t!(key).into());
+        if self.errors.name.is_some() || self.errors.url.is_some() {
+            self.announce_invalid(cx);
+            return;
+        }
         self.start(conn, typed, false, window, cx);
+    }
+
+    /// Keeps the field messages for the live region: an inline error alone is not announced.
+    fn announce_invalid(&mut self, cx: &mut Context<Self>) {
+        let messages: Vec<&str> = [&self.errors.name, &self.errors.url]
+            .into_iter()
+            .flatten()
+            .map(|m| m.as_ref())
+            .collect();
+        self.announcement = Some(messages.join(" ").into());
+        cx.notify();
     }
 
     /// Reports a form action's failure as a toast. `announcement` keeps it for the live region:
@@ -362,13 +418,10 @@ impl ConnectPanel {
             self.notice,
             self.secret_warning,
         ) = (None, None, None, None);
+        self.errors = FormErrors::default();
         if conn.name.is_empty() {
-            self.report_failure(
-                window,
-                &t!("app.connect.could_not_save"),
-                t!("app.connect.name_required"),
-                cx,
-            );
+            self.errors.name = Some(t!("app.connect.name_required").into());
+            self.announce_invalid(cx);
             return;
         }
         let path = self.path.clone();
@@ -528,19 +581,12 @@ impl ConnectPanel {
     fn field(
         label: impl Into<SharedString>,
         input: impl IntoElement,
-        cx: &Context<Self>,
+        error: Option<SharedString>,
     ) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label.into()),
-            )
+        field()
+            .label(label.into())
             .child(input)
+            .when_some(error, |field, error| field.error(error))
             .into_any_element()
     }
 
@@ -654,12 +700,12 @@ impl ConnectPanel {
             .child(Self::field(
                 t!("app.connect.name"),
                 Input::new(&self.name).aria_label(t!("app.connect.name")),
-                cx,
+                self.errors.name.clone(),
             ))
             .child(Self::field(
                 t!("app.connect.url"),
                 Input::new(&self.url).aria_label(t!("app.connect.url")),
-                cx,
+                self.errors.url.clone(),
             ))
             .child(Self::field(
                 t!("app.connect.authentication"),
@@ -671,13 +717,13 @@ impl ConnectPanel {
                     )
                     .selected_index(auth_ix)
                     .on_click(on_auth),
-                cx,
+                None,
             ))
             .children((self.auth == AuthKind::Basic).then(|| {
                 Self::field(
                     t!("app.connect.user"),
                     Input::new(&self.user).aria_label(t!("app.connect.user")),
-                    cx,
+                    None,
                 )
             }))
             .children((self.auth != AuthKind::None).then(|| {
@@ -686,18 +732,18 @@ impl ConnectPanel {
                     Input::new(&self.secret)
                         .aria_label(secret_label)
                         .mask_toggle(),
-                    cx,
+                    None,
                 )
             }))
             .child(Self::field(
                 t!("app.connect.ca_certificate"),
                 Input::new(&self.ca_file).aria_label(t!("app.connect.ca_certificate")),
-                cx,
+                None,
             ))
             .child(Self::field(
                 t!("app.connect.timeout"),
                 Input::new(&self.timeout).aria_label(t!("app.connect.timeout_aria")),
-                cx,
+                None,
             ))
             .child(
                 Checkbox::new("insecure")
@@ -1061,5 +1107,63 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cx.update(|cx| panel.read(cx).secret_warning.clone()), None);
+    }
+
+    #[test]
+    fn a_url_needs_an_http_scheme() {
+        assert_eq!(url_problem(""), Some("app.connect.url_required"));
+        assert_eq!(
+            url_problem("localhost:9200"),
+            Some("app.connect.url_invalid")
+        );
+        assert_eq!(url_problem("ftp://host"), Some("app.connect.url_invalid"));
+        assert_eq!(url_problem("http://localhost:9200"), None);
+        assert_eq!(url_problem("https://es.example.com"), None);
+    }
+
+    #[gpui_kit::test]
+    fn an_invalid_form_shows_field_errors_until_the_field_is_edited(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, panel) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| ConnectPanel::new(PathBuf::from("unused.json"), window, cx))
+                })
+            })
+            .wait(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.fill(&blank(), window, cx);
+                panel.url.update(cx, |s, cx| s.set_value("", window, cx));
+                panel.connect(window, cx);
+            });
+        })
+        .unwrap();
+        let (name, url, announced, busy) = cx.update(|cx| {
+            let p = panel.read(cx);
+            (
+                p.errors.name.clone(),
+                p.errors.url.clone(),
+                p.announcement.clone(),
+                p.busy,
+            )
+        });
+        assert!(name.is_some() && url.is_some(), "{name:?} {url:?}");
+        assert!(announced.is_some(), "the live region must hear the errors");
+        assert!(!busy, "an invalid form must not start a connection");
+
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.name.update(cx, |s, cx| s.insert("local", window, cx));
+            });
+        })
+        .unwrap();
+        let (name, url) = cx.update(|cx| {
+            let p = panel.read(cx);
+            (p.errors.name.clone(), p.errors.url.clone())
+        });
+        assert_eq!(name, None, "editing the name clears its message");
+        assert!(url.is_some(), "the other field keeps its message");
     }
 }

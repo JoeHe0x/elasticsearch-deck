@@ -472,6 +472,12 @@ app:
     name_required:
       en: A name is required.
       zh-CN: 名称不能为空。
+    url_required:
+      en: A URL is required.
+      zh-CN: URL 不能为空。
+    url_invalid:
+      en: The URL must start with http:// or https://.
+      zh-CN: URL 必须以 http:// 或 https:// 开头。
     saved:
       en: Saved.
       zh-CN: 已保存。
