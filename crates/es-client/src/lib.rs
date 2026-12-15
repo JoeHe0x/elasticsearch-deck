@@ -4,6 +4,7 @@
 //! a [`Task`]; dropping it or calling [`Task::abort`] cancels the in-flight request.
 #![forbid(unsafe_code)]
 
+pub mod aggs;
 pub mod browse;
 pub mod catalog;
 pub mod connection;
