@@ -25,6 +25,7 @@ mod motion;
 mod navigation;
 mod paint;
 mod palette;
+mod profile_view;
 mod schema_source;
 mod settings;
 mod surface;

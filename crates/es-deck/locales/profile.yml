@@ -1,0 +1,114 @@
+_version: 2
+app:
+  profile:
+    toggle_on_tooltip:
+      en: 'Profile is on: _search requests run with profile and show where the time went'
+      zh-CN: '性能分析已开启：运行 _search 请求时附带 profile，并展示各环节的耗时'
+    toggle_off_tooltip:
+      en: 'Profile is off: turn on to time each part of a _search request'
+      zh-CN: '性能分析已关闭：开启后可查看 _search 请求各环节的耗时'
+    toggle_label:
+      en: 'Profile'
+      zh-CN: '性能分析'
+    view:
+      en: 'Profile'
+      zh-CN: '性能分析'
+    badge:
+      en: 'Profiled'
+      zh-CN: '已分析'
+    took:
+      en: 'Took %{value} ms'
+      zh-CN: '服务端耗时 %{value} 毫秒'
+    shards:
+      en: '%{count} shards'
+      zh-CN: '%{count} 个分片'
+    cumulative:
+      en: 'Query %{value} (cumulative)'
+      zh-CN: '查询累计耗时 %{value}'
+    rewrite:
+      en: 'Rewrite %{value}'
+      zh-CN: '查询重写 %{value}'
+    notice:
+      en: 'Profiling adds overhead, so these times are not comparable with a request run without it. Network, queueing, coordinating-node merge and aggregation reduce are not counted, and shard times are cumulative, not wall-clock.'
+      zh-CN: '性能分析本身会带来明显开销，所得耗时不宜与未开启时的请求直接比较。网络传输、排队、协调节点合并以及聚合 reduce 均不计入；分片耗时是各分片的累计值，并非实际经过的时间。'
+    help:
+      en: 'About these timings'
+      zh-CN: '关于这些耗时'
+    no_timings:
+      en: 'The response has no timings, so only the structure is shown.'
+      zh-CN: '响应中不含耗时数据，仅显示结构。'
+    untimed:
+      en: '%{count} nodes reported no time and count as zero.'
+      zh-CN: '有 %{count} 个节点未返回耗时，按 0 计算。'
+    shards_title:
+      en: 'Shards'
+      zh-CN: '分片'
+    section_query:
+      en: 'Query'
+      zh-CN: '查询'
+    section_aggregations:
+      en: 'Aggregations'
+      zh-CN: '聚合'
+    section_collectors:
+      en: 'Collectors'
+      zh-CN: '收集器'
+    section_fetch:
+      en: 'Fetch'
+      zh-CN: '获取'
+    column_node:
+      en: 'Node'
+      zh-CN: '节点'
+    column_self:
+      en: 'Self'
+      zh-CN: '自身'
+    column_share:
+      en: '%'
+      zh-CN: '占比'
+    column_total:
+      en: 'Total'
+      zh-CN: '总计'
+    detail_collapse:
+      en: 'Collapse details'
+      zh-CN: '收起详情'
+    detail_expand:
+      en: 'Show details'
+      zh-CN: '展开详情'
+    select_node:
+      en: 'Select a node to see its breakdown'
+      zh-CN: '选择节点以查看耗时明细'
+    self_time:
+      en: 'Self time'
+      zh-CN: '自身耗时'
+    total_time:
+      en: 'Total time'
+      zh-CN: '总耗时'
+    share:
+      en: 'Share of tree'
+      zh-CN: '占根节点比例'
+    no_timing:
+      en: 'No timing reported'
+      zh-CN: '未返回耗时'
+    breakdown:
+      en: 'Breakdown'
+      zh-CN: '耗时明细'
+    debug:
+      en: 'Debug'
+      zh-CN: '调试信息'
+    calls:
+      en: '×%{count}'
+      zh-CN: '%{count} 次'
+    show_zeros:
+      en: 'Show %{count} more (zero)'
+      zh-CN: '显示其余 %{count} 项（值为 0）'
+    hide_zeros:
+      en: 'Hide zero values'
+      zh-CN: '隐藏值为 0 的项'
+    body_not_json_title:
+      en: 'Request body is not valid JSON'
+      zh-CN: '请求体不是有效的 JSON'
+    body_not_json_detail:
+      en: 'Profile needs a JSON object body. Fix the body, or turn Profile off to send it as it is.'
+      zh-CN: '性能分析要求请求体为 JSON 对象。请修正请求体，或先关闭性能分析再原样发送。'
+    menu_toggle:
+      en: 'Profile'
+      zh-CN: '性能分析'

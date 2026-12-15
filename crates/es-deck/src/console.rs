@@ -78,6 +78,7 @@ use crate::monitoring::Monitoring;
 use crate::navigation::{Page, RailFocus, ShowConsole, ShowMonitoring};
 use crate::paint::{self, Paint};
 use crate::palette;
+use crate::profile_view::ProfileView;
 use crate::schema_source;
 use crate::surface::Surfaces;
 use crate::targets::{
@@ -115,6 +116,7 @@ actions!(
         CancelRequest,
         ToggleTree,
         ToggleReadonly,
+        ToggleProfile,
         ShowHistory,
         ShowShortcuts,
         OpenSettings,
@@ -140,6 +142,7 @@ const APP_NAME: &str = "elasticsearch-deck";
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuState {
     pub readonly: bool,
+    pub profiling: bool,
     pub page: Page,
 }
 
@@ -192,6 +195,11 @@ fn request_menu(state: MenuState) -> Menu {
         // Readonly is a connection-wide switch, so it stays available on every page.
         MenuItem::action(t!("app.menu.readonly").to_string(), ToggleReadonly)
             .checked(state.readonly),
+        // Profile changes what Run sends, so it sits with the request commands and is only
+        // meaningful while the console is up.
+        MenuItem::action(t!("app.profile.menu_toggle").to_string(), ToggleProfile)
+            .checked(state.profiling)
+            .disabled(off),
     ])
 }
 
@@ -294,6 +302,7 @@ fn menu_icon(action: &dyn Action) -> Option<IconName> {
         (ShowHover.name(), IconName::BookOpen),
         (OpenDocs.name(), IconName::Globe),
         (ToggleReadonly.name(), IconName::Lock),
+        (ToggleProfile.name(), IconName::ChartLine),
         (ShowPalette.name(), IconName::Search),
         (ToggleTree.name(), IconName::PanelLeft),
         (ShowHistory.name(), IconName::Clock),
@@ -471,11 +480,14 @@ const PALETTE_KEY: &str = "ctrl-shift-p";
 const QUIT_KEY: &str = "cmd-q";
 
 /// How a search response is shown; other responses are always JSON.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum View {
     Table,
     Tree,
     Json,
+    /// Per-shard timings; offered whenever the response carries a `profile`, however the request
+    /// got its `profile: true`.
+    Profile,
 }
 
 /// How the editor and the response share their height. Collapsed keeps the response's header
@@ -843,6 +855,49 @@ fn hollow(button: Button, tone: Hsla, on_tone: Hsla, enabled: bool, cx: &App) ->
         )
 }
 
+/// A switch in the request row. Off it is a hollow button like its neighbours; on it is filled
+/// with `tone` at rest, the look a hollow button only has under the pointer, so the state reads
+/// the same whether it was set with the mouse, the menu or the keyboard. The fill is the shell's:
+/// the kit's custom variant tints its resting fill to 20%, which looked like "off" until hovered.
+fn switch_button(
+    button: Button,
+    tone: Hsla,
+    on_tone: Hsla,
+    on: bool,
+    enabled: bool,
+    cx: &App,
+) -> Div {
+    if !on {
+        // The same muted outline as Format.
+        let theme = cx.theme();
+        return hollow(
+            button,
+            theme.muted_foreground,
+            theme.background,
+            enabled,
+            cx,
+        );
+    }
+    // The button itself stays transparent; only the foreground and a faint press tint are its own.
+    let variant = ButtonCustomVariant::new(cx)
+        .foreground(on_tone)
+        .hover_foreground(on_tone)
+        .active(on_tone.opacity(0.15));
+    div()
+        .flex_none()
+        .rounded(gpui_kit::px(TOOLBAR_RADIUS))
+        .bg(tone)
+        .border(gpui_kit::px(HOLLOW_BORDER))
+        .border_color(tone)
+        .when(!enabled, |shell| shell.opacity(0.5))
+        .child(
+            button
+                .custom(variant)
+                .xsmall()
+                .rounded(ButtonRounded::Size(gpui_kit::px(TOOLBAR_RADIUS - 1.0))),
+        )
+}
+
 /// The notification id of a send that failed with no response. One per window: a later failure
 /// replaces the last toast instead of stacking another.
 struct SendFailure;
@@ -880,6 +935,7 @@ struct Pane {
     sort: Option<(String, ColumnSort)>,
     detail: Option<usize>,
     tree: Option<Entity<TreeState>>,
+    profile: Option<Entity<ProfileView>>,
     full_body: Option<String>,
     view: View,
     /// The text of the response editor.
@@ -1054,6 +1110,8 @@ pub struct Console {
     closing_detail: Option<SharedString>,
     /// The last response as a collapsible tree; `None` when it was not JSON.
     tree: Option<Entity<TreeState>>,
+    /// The timings in the last response; `None` when it had no `profile`.
+    profile: Option<Entity<ProfileView>>,
     /// The whole last response body, for Save; the viewers may show less.
     full_body: Option<String>,
     targets: Entity<ListState<Targets>>,
@@ -1083,6 +1141,9 @@ pub struct Console {
     split: Entity<ResizableState>,
     /// Blocks every request that would change the cluster; per session, off at start.
     readonly: bool,
+    /// Runs `_search` requests with `profile: true`; per session, off at start. The editor text
+    /// is never changed: the flag is added to the copy that is sent.
+    profiling: bool,
     /// The appearance the user chose; only `System` lets later OS changes through.
     theme: Pref,
     /// Where the choice is remembered, next to the other config files.
@@ -1546,6 +1607,7 @@ impl Console {
             detail: None,
             closing_detail: None,
             tree: None,
+            profile: None,
             full_body: None,
             targets,
             tree_filter,
@@ -1562,6 +1624,7 @@ impl Console {
             tree_split,
             tree_shown: false,
             readonly: false,
+            profiling: false,
             theme,
             appearance_file,
             color_theme,
@@ -1760,7 +1823,7 @@ impl Console {
             return;
         };
         let editor = self.editor.read(cx);
-        let Some(req) = Request::at(&editor.value(), editor.cursor()) else {
+        let Some(mut req) = Request::at(&editor.value(), editor.cursor()) else {
             self.fail(
                 window,
                 t!("app.console.errors.no_request_title").to_string(),
@@ -1777,6 +1840,24 @@ impl Console {
                 cx,
             );
             return;
+        }
+        // Profile is added after the safety checks above, which judge the request as written.
+        // A search stays a read when `profile` is added, so the derived copy needs no second pass.
+        if self.profiling {
+            match es_client::profile::derive_profile(&req) {
+                Ok(profiled) => req = profiled,
+                // Not a search, so there is nothing to time: it runs as written.
+                Err(es_client::profile::Refusal::NotSearch) => {}
+                Err(es_client::profile::Refusal::BodyNotObject) => {
+                    self.fail(
+                        window,
+                        t!("app.profile.body_not_json_title").to_string(),
+                        t!("app.profile.body_not_json_detail").to_string(),
+                        cx,
+                    );
+                    return;
+                }
+            }
         }
         match es_dsl_core::danger(&req.method, &req.path, req.body.as_deref()) {
             Some(danger) => self.confirm(req, danger, window, cx),
@@ -1886,19 +1967,26 @@ impl Console {
         self.result_layout = ResultLayout::Split;
         let started = Instant::now();
         let base = http.base_url().to_string();
+        // The switch as it was when this request went out; flipping it while the request is in
+        // flight must not change which view its answer opens.
+        let profiled = self.profiling;
         let call = http.send(req);
         self.sending = Some(cx.spawn_in(window, async move |this, cx| {
             let result = call.await;
             let took = started.elapsed();
-            let (parsed, nodes) = match &result {
+            let (parsed, nodes, timings) = match &result {
                 Ok(resp) => {
                     let body = resp.body.clone();
                     cx.background_spawn(async move {
-                        (es_client::parse_hits(&body), es_client::json_tree(&body))
+                        (
+                            es_client::parse_hits(&body),
+                            es_client::json_tree(&body),
+                            es_client::profile::parse_profile(&body),
+                        )
                     })
                     .await
                 }
-                Err(_) => (None, None),
+                Err(_) => (None, None, None),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sending = None;
@@ -1942,7 +2030,14 @@ impl Console {
                         this.detail = None;
                         this.closing_detail = None;
                         this.rebuild_hits(window, cx);
-                        this.view = if this.hits.is_some() {
+                        this.profile =
+                            timings.map(|report| cx.new(|cx| ProfileView::new(report, cx)));
+                        // The timings are what was asked for when Profile is on; a response
+                        // that has them without the switch (a hand-written `profile: true`) keeps
+                        // its usual first view and offers the tab.
+                        this.view = if this.profile.is_some() && profiled {
+                            View::Profile
+                        } else if this.hits.is_some() {
                             View::Table
                         } else {
                             View::Json
@@ -2388,6 +2483,7 @@ impl Console {
             sort: self.sort.take(),
             detail: self.detail.take(),
             tree: self.tree.take(),
+            profile: self.profile.take(),
             full_body: self.full_body.take(),
             view: self.view,
             shown: self.response.read(cx).value().to_string(),
@@ -2401,6 +2497,7 @@ impl Console {
             return String::new();
         };
         (self.run, self.hits, self.tree) = (next.run, next.hits, next.tree);
+        self.profile = next.profile;
         (self.parsed, self.sort, self.detail) = (next.parsed, next.sort, next.detail);
         self.hidden = next.hidden;
         (self.full_body, self.view) = (next.full_body, next.view);
@@ -2676,6 +2773,14 @@ impl Console {
         }
     }
 
+    /// The toolbar switch, the menu item and the action all land here. The switch only decides
+    /// what the next Run sends; a response that already has timings keeps its Profile view.
+    fn toggle_profiling(&mut self, cx: &mut Context<Self>) {
+        self.profiling = !self.profiling;
+        self.refresh_menus(cx);
+        cx.notify();
+    }
+
     /// The menu item, the toolbar button and the action all land here, so the mode has a single
     /// way to change and every surface redraws together.
     fn toggle_readonly(&mut self, cx: &mut Context<Self>) {
@@ -2720,6 +2825,7 @@ impl Console {
     fn menu_state(&self) -> MenuState {
         MenuState {
             readonly: self.readonly,
+            profiling: self.profiling,
             page: self.page,
         }
     }
@@ -5278,6 +5384,7 @@ impl Console {
         let (primary, on_primary) = (theme.primary, theme.primary_foreground);
         let (danger, on_danger) = (theme.danger, theme.danger_foreground);
         let (neutral, on_neutral) = (theme.muted_foreground, theme.background);
+        let (warning, on_warning) = (theme.warning, theme.warning_foreground);
         // One slot for Run and Stop: while a request is in flight the same button stops it, so
         // the row never gains a control or shifts the ones after it.
         let run = if sending {
@@ -5312,9 +5419,38 @@ impl Console {
                 .to_string(),
             )
             .on_click(cx.listener(|this, _, window, cx| this.format(window, cx)));
+        // A switch, not a command: it stays pressed while on and only changes what Run sends, so
+        // it is available even with nothing to run yet. Like Readonly it is a mode, and the same
+        // pressed look says so.
+        let (profile_label, profile_tip) = if self.profiling {
+            (
+                t!("app.profile.toggle_label").to_string(),
+                t!("app.profile.toggle_on_tooltip").to_string(),
+            )
+        } else {
+            (
+                t!("app.profile.toggle_label").to_string(),
+                t!("app.profile.toggle_off_tooltip").to_string(),
+            )
+        };
+        let profile = Button::new("profile")
+            .icon(IconName::ChartLine)
+            .label(profile_label)
+            .disabled(self.http.is_none())
+            .accessibility_label(profile_tip.clone())
+            .tooltip(profile_tip)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_profiling(cx)));
         let bar = Toolbar::new("request-toolbar")
             .content(run)
-            .content(hollow(format, neutral, on_neutral, usable, cx));
+            .content(hollow(format, neutral, on_neutral, usable, cx))
+            .content(switch_button(
+                profile,
+                warning,
+                on_warning,
+                self.profiling,
+                self.http.is_some(),
+                cx,
+            ));
         div()
             .flex_none()
             .flex()
@@ -5927,6 +6063,13 @@ impl Console {
                 IconName::ListTree,
             ));
         }
+        if self.profile.is_some() {
+            views.push((
+                View::Profile,
+                t!("app.profile.view").to_string(),
+                IconName::ChartLine,
+            ));
+        }
         views.push((
             View::Json,
             t!("app.console.result.view_json").to_string(),
@@ -5956,6 +6099,7 @@ impl Console {
             }));
         let table = self.hits.as_ref().filter(|_| self.view == View::Table);
         let outline = self.tree.as_ref().filter(|_| self.view == View::Tree);
+        let timings = self.profile.as_ref().filter(|_| self.view == View::Profile);
         let mut actions = div()
             .flex()
             .gap_1()
@@ -6062,166 +6206,171 @@ impl Console {
         );
         if show_body {
             viewer = viewer.child(
-                div().flex_1().min_h_0().child(match (table, outline) {
-                    (Some(t), _) => {
-                        let doc = self
-                            .detail
-                            .and_then(|ix| t.read(cx).delegate().doc(ix))
-                            .map(|d| SharedString::from(d.to_string()));
-                        // During the exit transition the live selection is already gone, so draw
-                        // the document the panel closed with.
-                        let doc = match doc {
-                            Some(doc) => Some(doc),
-                            None if sample.should_render() => self.closing_detail.clone(),
-                            None => None,
-                        };
-                        let border = theme.border;
-                        div()
-                            .size_full()
-                            .flex()
-                            .child(div().flex_1().min_w_0().child(hits_table::view(t)))
-                            .children(doc.map(|doc| {
-                                let copied = doc.clone();
-                                div()
-                                    .w(rems(23.75))
-                                    .flex_none()
-                                    .flex()
-                                    .flex_col()
-                                    .border_l_1()
-                                    .border_color(border)
-                                    // Opacity only: animating the width would re-lay out the
-                                    // table on every frame.
-                                    .opacity(sample.progress)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .px_2()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(
-                                                        t!("app.console.result.document")
-                                                            .to_string(),
-                                                    ),
-                                            )
-                                            .child(
-                                                Button::new("result-detail-copy")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Copy)
-                                                    .tooltip(
-                                                        t!("app.console.result.copy_document")
-                                                            .to_string(),
-                                                    )
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                copied.to_string(),
-                                                            ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(match (table, outline, timings) {
+                        (_, _, Some(profile)) => profile.clone().into_any_element(),
+                        (Some(t), _, _) => {
+                            let doc = self
+                                .detail
+                                .and_then(|ix| t.read(cx).delegate().doc(ix))
+                                .map(|d| SharedString::from(d.to_string()));
+                            // During the exit transition the live selection is already gone, so draw
+                            // the document the panel closed with.
+                            let doc = match doc {
+                                Some(doc) => Some(doc),
+                                None if sample.should_render() => self.closing_detail.clone(),
+                                None => None,
+                            };
+                            let border = theme.border;
+                            div()
+                                .size_full()
+                                .flex()
+                                .child(div().flex_1().min_w_0().child(hits_table::view(t)))
+                                .children(doc.map(|doc| {
+                                    let copied = doc.clone();
+                                    div()
+                                        .w(rems(23.75))
+                                        .flex_none()
+                                        .flex()
+                                        .flex_col()
+                                        .border_l_1()
+                                        .border_color(border)
+                                        // Opacity only: animating the width would re-lay out the
+                                        // table on every frame.
+                                        .opacity(sample.progress)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .px_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(
+                                                            t!("app.console.result.document")
+                                                                .to_string(),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new("result-detail-copy")
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(IconName::Copy)
+                                                        .tooltip(
+                                                            t!("app.console.result.copy_document")
+                                                                .to_string(),
                                                         )
-                                                    }),
-                                            )
-                                            .child(
-                                                Button::new("result-detail-close")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Close)
-                                                    .tooltip(
-                                                        t!("app.console.result.close").to_string(),
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.close_detail(cx);
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("result-detail")
-                                            .test_support()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .child(
-                                                Editor::new(&self.detail_view)
-                                                    .bordered(false)
-                                                    .readonly(true)
-                                                    .h_full(),
-                                            ),
-                                    )
-                            }))
-                            .into_any_element()
-                    }
-                    (None, Some(t)) => tree(t, move |_, entry, selected, _, _| {
-                        let chevron = if !entry.is_folder() {
-                            None
-                        } else if entry.is_expanded() {
-                            Some(IconName::ChevronDown)
-                        } else {
-                            Some(IconName::ChevronRight)
-                        };
-                        let label = entry.item().label.to_string();
-                        // shortcut: a key containing ": " is split early, only its colors are off.
-                        let (key, value) = match label.split_once(": ") {
-                            Some((k, v)) => (Some(k.to_string()), v.to_string()),
-                            None => (None, label),
-                        };
-                        let (kind, value_color) = match value.as_bytes().first() {
-                            Some(b'"') => (IconName::Quote, palette.string),
-                            Some(b'{') => (IconName::Braces, palette.muted),
-                            Some(b'[') => (IconName::Brackets, palette.muted),
-                            _ if value == "null" => (IconName::CircleDot, palette.keyword),
-                            _ if value == "true" || value == "false" => {
-                                (IconName::ToggleLeft, palette.keyword)
-                            }
-                            _ => (IconName::Hash, palette.number),
-                        };
-                        ListItem::new(SharedString::from(entry.item().id.to_string()))
-                            .selected(selected)
-                            .text_sm()
-                            .p_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .h(rems(1.75))
-                                    .gap_1()
-                                    // One guide line per ancestor level, like an IDE's indent guides.
-                                    .children((0..entry.depth()).map(|_| {
-                                        div()
-                                            .w(rems(1.))
-                                            .h_full()
-                                            .border_l_1()
-                                            .border_color(palette.guide)
-                                    }))
-                                    .child(div().w_1())
-                                    .child(match chevron {
-                                        Some(i) => Icon::new(i)
-                                            .size_3()
-                                            .text_color(palette.muted)
-                                            .into_any_element(),
-                                        None => div().size_3().into_any_element(),
-                                    })
-                                    .child(Icon::new(kind).size_3().text_color(value_color))
-                                    .children(key.map(|k| {
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.key)
-                                            .child(format!("{k}:"))
-                                    }))
-                                    .child(div().text_color(value_color).child(value)),
-                            )
-                    })
-                    .into_any_element(),
-                    (None, None) => Editor::new(&self.response)
-                        .bordered(false)
-                        .readonly(true)
-                        .h_full()
-                        .context_menu(editor_menu(self.response.clone(), false))
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    copied.to_string(),
+                                                                ),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    Button::new("result-detail-close")
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(IconName::Close)
+                                                        .tooltip(
+                                                            t!("app.console.result.close")
+                                                                .to_string(),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.close_detail(cx);
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("result-detail")
+                                                .test_support()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .child(
+                                                    Editor::new(&self.detail_view)
+                                                        .bordered(false)
+                                                        .readonly(true)
+                                                        .h_full(),
+                                                ),
+                                        )
+                                }))
+                                .into_any_element()
+                        }
+                        (None, Some(t), None) => tree(t, move |_, entry, selected, _, _| {
+                            let chevron = if !entry.is_folder() {
+                                None
+                            } else if entry.is_expanded() {
+                                Some(IconName::ChevronDown)
+                            } else {
+                                Some(IconName::ChevronRight)
+                            };
+                            let label = entry.item().label.to_string();
+                            // shortcut: a key containing ": " is split early, only its colors are off.
+                            let (key, value) = match label.split_once(": ") {
+                                Some((k, v)) => (Some(k.to_string()), v.to_string()),
+                                None => (None, label),
+                            };
+                            let (kind, value_color) = match value.as_bytes().first() {
+                                Some(b'"') => (IconName::Quote, palette.string),
+                                Some(b'{') => (IconName::Braces, palette.muted),
+                                Some(b'[') => (IconName::Brackets, palette.muted),
+                                _ if value == "null" => (IconName::CircleDot, palette.keyword),
+                                _ if value == "true" || value == "false" => {
+                                    (IconName::ToggleLeft, palette.keyword)
+                                }
+                                _ => (IconName::Hash, palette.number),
+                            };
+                            ListItem::new(SharedString::from(entry.item().id.to_string()))
+                                .selected(selected)
+                                .text_sm()
+                                .p_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .h(rems(1.75))
+                                        .gap_1()
+                                        // One guide line per ancestor level, like an IDE's indent guides.
+                                        .children((0..entry.depth()).map(|_| {
+                                            div()
+                                                .w(rems(1.))
+                                                .h_full()
+                                                .border_l_1()
+                                                .border_color(palette.guide)
+                                        }))
+                                        .child(div().w_1())
+                                        .child(match chevron {
+                                            Some(i) => Icon::new(i)
+                                                .size_3()
+                                                .text_color(palette.muted)
+                                                .into_any_element(),
+                                            None => div().size_3().into_any_element(),
+                                        })
+                                        .child(Icon::new(kind).size_3().text_color(value_color))
+                                        .children(key.map(|k| {
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.key)
+                                                .child(format!("{k}:"))
+                                        }))
+                                        .child(div().text_color(value_color).child(value)),
+                                )
+                        })
                         .into_any_element(),
-                }),
+                        (None, None, None) => Editor::new(&self.response)
+                            .bordered(false)
+                            .readonly(true)
+                            .h_full()
+                            .context_menu(editor_menu(self.response.clone(), false))
+                            .into_any_element(),
+                    }),
             );
         }
         viewer
@@ -6488,6 +6637,7 @@ impl Render for Console {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleReadonly, _, cx| this.toggle_readonly(cx)))
+            .on_action(cx.listener(|this, _: &ToggleProfile, _, cx| this.toggle_profiling(cx)))
             .on_action(
                 cx.listener(|this, _: &ShowHistory, window, cx| this.show_history(window, cx)),
             )
@@ -11271,6 +11421,7 @@ mod tests {
                 "Show documentation",
                 "Show full documentation",
                 "Readonly",
+                "Profile",
             ],
             &[
                 "Command palette…",
@@ -11331,6 +11482,7 @@ mod tests {
             "Suggest completions",
             "Show documentation",
             "Show full documentation",
+            "Profile",
             "Toggle tree",
             "Fold all",
             "Unfold all",
@@ -12397,6 +12549,7 @@ mod tests {
                     sort: None,
                     detail: None,
                     tree: None,
+                    profile: None,
                     full_body: Some("x".repeat(1024)),
                     view: View::Json,
                     shown: String::new(),
@@ -12413,6 +12566,175 @@ mod tests {
                 "the closed tab's response is gone"
             );
         });
+    }
+
+    /// A search response with a `profile`; the numbers are made up.
+    const PROFILED: &str = r#"{"took": 4, "hits": {"total": {"value": 0, "relation": "eq"},
+        "hits": []}, "profile": {"shards": [{"id": "[n][logs][0]", "searches": [{"query": [
+        {"type": "TermQuery", "description": "a:b", "time_in_nanos": 900}],
+        "rewrite_time": 10, "collector": []}], "aggregations": []}]}}"#;
+
+    /// Types `text` into the editor with the caret at its start, as the tests above place it.
+    fn place_request(
+        cx: &mut TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        console: &Entity<Console>,
+        text: &'static str,
+    ) {
+        let editor = cx.update(|cx| console.read(cx).editor.clone());
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            editor.update(cx, |state, cx| {
+                state.set_value(text, window, cx);
+                state.set_selected_range(0..0, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for _ in 0..2 {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+    }
+
+    /// The Profile switch changes what Run sends and nothing else: the flag is in the request on
+    /// the wire, the editor keeps the user's text, a request that is not a search goes out as
+    /// written, and with the switch off a search is not profiled. The timings open on their own
+    /// only when the switch asked for them.
+    #[gpui_kit::test]
+    fn the_profile_switch_profiles_searches_without_touching_the_editor(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let profiled = server.mock(|when, then| {
+            when.method(POST)
+                .path("/logs/_search")
+                .body_includes("\"profile\": true");
+            then.status(200).body(PROFILED);
+        });
+        let plain = server.mock(|when, then| {
+            when.method(POST)
+                .path("/logs/_search")
+                .body_excludes("profile");
+            then.status(200).body(PROFILED);
+        });
+        let cat = server.mock(|when, then| {
+            when.method(GET)
+                .path("/_cat/indices")
+                .body_excludes("profile");
+            then.status(200).body("[]");
+        });
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+        let search = "POST logs/_search\n{\n  \"query\": {\n    \"match_all\": {}\n  }\n}\n";
+        place_request(cx, window, &console, search);
+        let click = |cx: &mut TestAppContext, id: &'static str| {
+            cx.update_window(window, |_, window, cx| {
+                window.click(id, cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        let view_after = |cx: &mut TestAppContext, want: usize| {
+            wait_for(cx, || {
+                profiled.calls() + plain.calls() + cat.calls() >= want
+            });
+            // The answer lands on the UI thread after the mock counted the request.
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if cx.update(|cx| matches!(console.read(cx).run, Run::Done { .. })) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cx.update(|cx| {
+                let this = console.read(cx);
+                (this.view, this.profile.is_some())
+            })
+        };
+
+        // Off: the request goes out as written, and the timings in a response are still offered.
+        click(cx, "send-row");
+        assert_eq!(
+            plain.calls(),
+            1,
+            "a search is not profiled with the switch off"
+        );
+        let (view, has_profile) = view_after(cx, 1);
+        assert!(
+            has_profile,
+            "a response with timings offers the Profile view"
+        );
+        assert_ne!(view, View::Profile, "but it does not take over unasked");
+
+        // On: the flag is added to what is sent, and the timings open.
+        click(cx, "profile");
+        cx.update(|cx| assert!(console.read(cx).profiling));
+        click(cx, "send-row");
+        assert_eq!(profiled.calls(), 1, "the sent search carries profile: true");
+        let (view, has_profile) = view_after(cx, 2);
+        assert!(has_profile);
+        assert_eq!(
+            view,
+            View::Profile,
+            "the answer to a profiled run opens on the timings"
+        );
+        cx.update(|cx| {
+            let this = console.read(cx);
+            assert_eq!(
+                this.editor.read(cx).value().to_string(),
+                search,
+                "the text is untouched"
+            );
+        });
+
+        // The row is drawn and its name carries the numbers the heat bar stands for.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("TermQuery a:b, self 900 ns, total 900 ns, 100%")
+                    .is_some(),
+                "the profile tree shows the node with its timings in its name"
+            );
+        })
+        .unwrap();
+
+        // On, but not a search: nothing to time, so it is sent as written.
+        place_request(cx, window, &console, "GET _cat/indices\n");
+        click(cx, "send-row");
+        wait_for(cx, || cat.calls() == 1);
+    }
+
+    /// A body that is not a JSON object cannot take the flag; with the switch on, Run says so
+    /// instead of sending something other than what the user wrote.
+    #[gpui_kit::test]
+    fn the_profile_switch_does_not_send_a_body_it_cannot_add_the_flag_to(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let any = server.mock(|when, then| {
+            when.any_request();
+            then.status(200).body("{}");
+        });
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        cx.update(|cx| {
+            console.update(cx, |this, _| {
+                this.http = Some(http);
+                this.profiling = true;
+            })
+        });
+        place_request(cx, window, &console, "POST logs/_search\n{\"query\": ");
+        cx.update_window(window, |_, window, cx| {
+            window.click("send-row", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(any.calls(), 0, "nothing is sent");
+        cx.update(|cx| assert!(matches!(console.read(cx).run, Run::Idle)));
     }
 
     /// Runs the test app until `done` holds, allowing a real HTTP response to arrive from the
