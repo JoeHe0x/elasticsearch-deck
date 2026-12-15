@@ -1,5 +1,6 @@
 //! The request editor: a GPUI Kit code editor whose completions come from the in-process LSP.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -55,7 +56,7 @@ use gpui_kit::{
     KeyDownEvent, Keystroke, Menu, MenuItem, MouseButton, MouseDownEvent, OwnedMenu,
     ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, Window, actions, div,
-    rems,
+    point, px, rems,
 };
 use rust_i18n::t;
 
@@ -1167,6 +1168,12 @@ pub struct Console {
     /// Scroll state of the tab strip, so the active tab can be kept in view when the tabs outgrow
     /// the width.
     tab_scroll: ScrollHandle,
+    /// The tab the strip was last scrolled to. The strip follows the active tab only when it
+    /// changes, so scrolling by hand or with the arrows is not undone by the next repaint.
+    tab_scrolled_to: RefCell<String>,
+    /// Whether the last paint showed the scroll arrows. The strip's overflow is only known after
+    /// layout, so a frame later it is compared against this and the console repaints on a change.
+    tab_overflow: Cell<bool>,
     /// Keys of the tabs closed since the connection was opened, the latest last, so a closed tab
     /// can be brought back. Only the key is kept: a console's text lives in the library and a Data
     /// Browser is rebuilt from its target.
@@ -1594,6 +1601,8 @@ impl Console {
             browsers: HashMap::new(),
             tabs: vec![saved::AUTO_CONSOLE.into()],
             tab_scroll: ScrollHandle::new(),
+            tab_scrolled_to: RefCell::new(String::new()),
+            tab_overflow: Cell::new(false),
             closed_tabs: Vec::new(),
             paint,
             response_paint,
@@ -2476,6 +2485,23 @@ impl Console {
         cx.notify();
     }
 
+    /// Pages the tab strip by most of its visible width; `dir` is -1 for left and 1 for right.
+    fn scroll_tabs(&mut self, dir: f32, cx: &mut Context<Self>) {
+        let (offset, max) = (self.tab_scroll.offset(), self.tab_scroll.max_offset());
+        let step = self.tab_scroll.bounds().size.width * 0.8;
+        // The offset runs from 0 (start) down to -max (end).
+        let x = (offset.x - step * dir).clamp(-max.x, px(0.));
+        self.tab_scroll.set_offset(point(x, offset.y));
+        cx.notify();
+    }
+
+    /// Switches to the tab called `name`, from the list of all tabs.
+    fn select_named_tab(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| t == name) {
+            self.select_tab(ix, cx);
+        }
+    }
+
     /// Switches to the tab at `ix`, loading its saved text.
     fn select_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(name) = self.tabs.get(ix).cloned() else {
@@ -2829,16 +2855,36 @@ impl Console {
     /// One tab per console: icon, name and a close button. Right-click renames or deletes a saved
     /// console; the active one uses the inset surface, so the strip reads at a glance without a
     /// coloured border.
-    fn render_tabs(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(
+        &self,
+        surfaces: Surfaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let closable = self.tabs.len() > 1;
         let console = cx.entity();
         let theme = cx.theme();
         let (muted, foreground, radius) = (theme.muted_foreground, theme.foreground, theme.radius);
         // Tabs past the width scroll sideways (wheel or trackpad) and the active one is brought
         // into view, so opening or switching to a tab never leaves it clipped.
-        if let Some(ix) = self.tabs.iter().position(|t| *t == self.active) {
-            self.tab_scroll.scroll_to_item(ix);
+        if *self.tab_scrolled_to.borrow() != self.active {
+            if let Some(ix) = self.tabs.iter().position(|t| *t == self.active) {
+                self.tab_scroll.scroll_to_item(ix);
+            }
+            self.tab_scrolled_to.replace(self.active.clone());
         }
+        // The overflow is measured by the previous layout. A frame after this paint, once the
+        // strip has been laid out with the current tabs, repaint if the answer changed.
+        let overflowing = self.tab_scroll.max_offset().x > px(0.);
+        self.tab_overflow.set(overflowing);
+        let this = cx.entity();
+        window.on_next_frame(move |_, cx| {
+            this.update(cx, |this, cx| {
+                if (this.tab_scroll.max_offset().x > px(0.)) != this.tab_overflow.get() {
+                    cx.notify();
+                }
+            })
+        });
         let strip = div()
             .id("console-tabs")
             .flex()
@@ -2997,13 +3043,66 @@ impl Console {
             )
             .accessibility_label(t!("app.console.tabs.new_console").to_string())
             .on_click(cx.listener(|this, _, _, cx| this.new_console(cx)));
+        // Postman-style overflow controls: arrows that page the strip, and a list of every tab
+        // for jumping straight to one. They exist only while the tabs do not fit.
+        let page = |id: &'static str, icon: IconName, label: String, dir: f32| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .accessibility_label(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.scroll_tabs(dir, cx)))
+        };
+        let tab_list = {
+            let (console, tabs, active) = (console.clone(), self.tabs.clone(), self.active.clone());
+            Button::new("tab-list")
+                .ghost()
+                .small()
+                .icon(IconName::ChevronDown)
+                .tooltip(t!("app.console.tabs.all_tabs").to_string())
+                .accessibility_label(t!("app.console.tabs.all_tabs").to_string())
+                .dropdown_menu(move |menu, _, _| {
+                    tabs.iter().fold(menu, |menu, name| {
+                        let shown = name.strip_prefix(BROWSER_PREFIX).unwrap_or(name);
+                        let item = tab_menu_item(
+                            shown.to_string(),
+                            &console,
+                            name,
+                            false,
+                            Console::select_named_tab,
+                        );
+                        menu.item(if *name == active {
+                            item.icon(IconName::Check)
+                        } else {
+                            item
+                        })
+                    })
+                })
+        };
         div()
             .flex()
             .items_center()
             .gap_1()
             // The strip takes its content width and only shrinks when the tabs run out of room,
             // so the button follows the last tab instead of sitting at the card's far edge.
+            .when(overflowing, |row| {
+                row.child(div().flex_none().child(page(
+                    "tabs-left",
+                    IconName::ChevronLeft,
+                    t!("app.console.tabs.scroll_left").to_string(),
+                    -1.,
+                )))
+            })
             .child(strip.min_w_0())
+            .when(overflowing, |row| {
+                row.child(div().flex_none().child(page(
+                    "tabs-right",
+                    IconName::ChevronRight,
+                    t!("app.console.tabs.scroll_right").to_string(),
+                    1.,
+                )))
+                .child(div().flex_none().child(tab_list))
+            })
             .child(div().flex_none().child(new_console))
     }
 
@@ -6458,7 +6557,7 @@ impl Render for Console {
                                             card()
                                                 .flex_none()
                                                 .p_1()
-                                                .child(self.render_tabs(surfaces, cx)),
+                                                .child(self.render_tabs(surfaces, window, cx)),
                                         )
                                         .child(
                                             div().flex_1().min_h_0().pt_2().child(

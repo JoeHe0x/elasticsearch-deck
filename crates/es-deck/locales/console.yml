@@ -39,6 +39,15 @@ app:
       new_console_shortcut:
         en: 'New console (%{shortcut})'
         zh-CN: '新建控制台（%{shortcut}）'
+      scroll_left:
+        en: 'Scroll tabs left'
+        zh-CN: '向左滚动标签页'
+      scroll_right:
+        en: 'Scroll tabs right'
+        zh-CN: '向右滚动标签页'
+      all_tabs:
+        en: 'All tabs'
+        zh-CN: '所有标签页'
       generated_name:
         en: 'Console %{n}'
         zh-CN: '控制台 %{n}'
