@@ -218,7 +218,7 @@ Tauri + Monaco + JSON Schema。补全引擎保持独立 crate,可复用。
 | X1 | **Explain(重写)**:对光标下的 `_search` / `_count` 请求不执行查询,通过 `_validate/query` 展示重写后的查询;相同的分片结果合并显示 | P1 |
 | X2 | **Explain scores**:对 `_search` 加 `explain: true` 执行,在命中行详情里展示该命中的打分解释树 | P1 |
 | X3 | **Profile**:对 `_search` 加 `profile: true` 执行,按分片、按查询树展示总耗时、自身耗时、占比和 breakdown;响应里有 `profile` 时自动出现该视图 | P1 |
-| X4 | 入口为 Send 的拆分按钮与菜单命令;不改动编辑器文本;沿用只读与危险确认规则 | P1 |
+| X4 | 入口:Explain 为 Send 的拆分按钮与菜单命令;**Profile 为请求工具条上的开关**(2026-12-15 调整,见 `docs/explain-profile.md` §10 第 10 条)。均不改动编辑器文本;沿用只读与危险确认规则 | P1 |
 | X5 | 粘贴已有的 profile JSON 直接渲染(不发请求) | P2 |
 
 - 不含:聚合结果的高级分析面板(V5 不变)、跨请求耗时对比、ES|QL / SQL 的 explain、自动优化建议。
