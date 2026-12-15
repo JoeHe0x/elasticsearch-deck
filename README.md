@@ -7,11 +7,39 @@ schema-driven completion, request execution and result browsing in one place.
 
 Built in Rust on [GPUI Kit](https://gpui-kit.com/).
 
-> **Status:** early development (pre-1.0). The console, completion engine, connection management and
-> response views work, but there are no packaged releases yet and cross-platform behavior is still
-> being verified. Expect breaking changes.
+> **Status:** early development (pre-1.0). Console, completion, response views, Data Browser and
+> Monitoring are implemented, but there are no packaged releases yet and cross-platform behavior is
+> still being verified. Expect breaking changes.
 
-![elasticsearch-deck](docs/images/demo.gif)
+## Highlights
+
+- **Completion generated from the official spec.** Keys, enums and endpoints come from
+  [`elasticsearch-specification`](https://github.com/elastic/elasticsearch-specification), not a
+  hand-written keyword table, and are filtered by the connected cluster's version.
+- **Mapping-aware.** Field names come from the live index mapping and follow clause semantics
+  (`range` offers numeric/date fields, `nested` fields only inside `nested`).
+- **Works on half-typed requests.** Incomplete JSON and unfinished request lines still complete.
+- **One engine, two uses.** The same completion, hover and diagnostics engine runs in the app and as
+  a standalone language server for other editors.
+- **Analyze without leaving the console.** Profile, Explain (score explanations) and Aggregations
+  charts sit next to the response; the switches change only the copy that is sent, never your text.
+- **Hard to hit the wrong button.** Readonly mode judges by endpoint semantics (`POST _search` still
+  runs), destructive requests need confirmation, and Data Browser edits are staged and confirmed
+  before one `_bulk` is sent.
+- **Private by default.** Credentials live only in the OS keychain; no telemetry.
+- **Native desktop app** written in Rust on GPUI Kit, not an Electron wrapper.
+
+## How it compares
+
+| | Kibana Dev Tools | IDE plugins | This app |
+|---|---|---|---|
+| Needs Kibana | Yes | No | No |
+| Standalone, keeps request scripts offline | No | Tied to the host editor | Yes |
+| Completion source | Kibana's own definitions | Varies | Official spec, per cluster version |
+| Profile, Explain and aggregation charts | Separate Kibana apps | Rarely | In the console |
+
+The comparison describes how each kind of tool is generally set up; check the current versions of
+the tools you use.
 
 ## Why another Elasticsearch client?
 
@@ -26,12 +54,13 @@ completion** and **looking at the response**.
 
 - Kibana Console–style documents: `METHOD /path` plus an optional JSON body, with several request
   blocks in one document.
-- Run only the request under the cursor with <kbd>Cmd/Ctrl</kbd>+<kbd>Enter</kbd>; cancel an
-  in-flight request; per-connection timeout.
-- Console tabs within the active connection. The editor draft is autosaved and restored on
-  restart; every console is saved per connection and listed in the sidebar, where it can be renamed
-  or deleted.
-- Body formatting and JSON syntax highlighting.
+- Run only the request under the cursor with <kbd>Cmd/Ctrl</kbd>+<kbd>Enter</kbd> (or the Run button
+  in its gutter); cancel an in-flight request; per-connection timeout.
+- Multiple console tabs. Drafts are autosaved and restored on restart; consoles are saved per
+  connection and listed in the sidebar, where they can be renamed or deleted.
+- Body formatting, JSON syntax highlighting, a command palette and a searchable request history
+  that folds repeated requests, previews each body, and returns a request to the console it was
+  sent from.
 
 ### Completion
 
@@ -64,21 +93,33 @@ hand-written keyword tables, and is filtered by the connected cluster's version.
 ### Responses
 
 - `_search` responses render as a table of `_id`, `_index`, `_score` and the union of `_source`
-  keys.
-- The table sorts on a header click, hides columns from a menu, and opens a row's whole document
-  beside it. Sorting applies to the rows already returned; it never rewrites your request.
-- Any JSON response can also be viewed as a collapsible tree with JSONPath-style paths and
-  **Copy path**, or as raw JSON.
-- **Save…** writes the complete response body, not just the part shown in the viewer, and adds a
-  `.json` extension when you leave one off.
-- The response panel can be collapsed or maximized while reading data.
+  keys. The table sorts on a header click, hides columns from a menu, and opens a row's whole
+  document beside it. Sorting applies to the rows already returned; it never rewrites your request.
+- **Aggregations** tab with bar, area and pie charts whenever a search response has `aggregations`.
+- **Profile** switch on the request toolbar: runs the search with `profile: true` and shows
+  per-shard query trees with timings.
+- **Explain** switch: runs the search with `explain: true` and shows each hit's score explanation.
+  Both switches change only the copy that is sent, never the editor text.
+- The whole response body is available as JSON. **Save…** writes the complete body, not just the
+  part shown in the viewer.
 
-### Cluster sidebar
+### Sidebar and Data Browser
 
-- Consoles, indices, aliases, nodes, index templates, running tasks and ingest pipelines.
-- Filter, refresh and disconnect; double-clicking an index or alias opens (or creates) its console.
+- Consoles, indices (with health, document count and size), aliases, data streams, nodes, index
+  templates, running tasks and ingest pipelines. Filter, refresh and disconnect; index and alias
+  rows have a context menu (show mapping, manage aliases).
+- Opening an index or alias gives a **Data Browser** tab: a table with paging, header sorting and a
+  `query_string` filter box. Rows can be added, edited and deleted; every change is staged and needs
+  a confirmation before one `_bulk` request is sent.
 
-### Safety
+### Monitoring
+
+A read-only, live cluster overview: health, node and shard counts, CPU, JVM heap, disk and
+indexing/search rates, a node table and an index table with drill-down pages and local history. It
+reads `_cluster/health`, `_nodes/stats` and `_stats`, and a failing endpoint degrades only its own
+panel.
+
+### Safety and interface
 
 - Credentials (password, API key, bearer token) are stored **only in the OS keychain**, never in
   config files, logs or history.
@@ -86,7 +127,8 @@ hand-written keyword tables, and is filtered by the connected cluster's version.
 - Destructive requests (`DELETE`, `_delete_by_query`, `_update_by_query`, `_close`, `_forcemerge`,
   a `_bulk` containing `delete`) require confirmation.
 - No telemetry, no data uploaded anywhere except the cluster you connect to.
-- Light, dark and follow-system themes.
+- Light, dark and follow-system modes plus bundled color themes; English and Simplified Chinese
+  interface.
 
 ## Getting started
 
@@ -174,7 +216,7 @@ consoles; other request bodies are stored as typed.
 
 ```text
 ┌──────────────────────── es-deck (GPUI Kit UI) ────────────────────────┐
-│ console tabs · request editor · response views · cluster sidebar      │
+│ console tabs · request editor · response views · sidebar · monitoring │
 └───────────┬───────────────────────────────┬───────────────────────────┘
             │ in-process LSP                │ HTTP + cluster metadata
    ┌────────▼─────────┐             ┌───────▼────────┐
@@ -199,7 +241,7 @@ Live index mappings reach the engine through the `Fields` trait; `es-dsl-core` p
 |---|---|
 | [`es-dsl-core`](crates/es-dsl-core) | UI- and network-free engine: request splitting, tolerant JSON paths, schema index, completion, hover, diagnostics, safety classification |
 | [`es-dsl-lsp`](crates/es-dsl-lsp) | LSP adapter over stdio; also used in-process by the app |
-| [`es-client`](crates/es-client) | Raw HTTP requests, auth, TLS, timeouts, cancellation, cluster metadata cache, hits/tree parsing, history storage |
+| [`es-client`](crates/es-client) | Raw HTTP requests, auth, TLS, timeouts, cancellation, cluster metadata cache, hits/aggregation/profile parsing, monitoring, history storage |
 | [`es-deck-schema`](crates/es-deck-schema) | Converts the official `schema.json` into the compact per-version index |
 | [`es-deck`](crates/es-deck) | GPUI Kit UI and application state |
 
@@ -265,13 +307,16 @@ prefixes, in-memory LSP end-to-end tests and GPUI Kit headless editor tests.
   (Chinese)
 - [`docs/data-browser.md`](docs/data-browser.md) — Data Browser design; first version implemented, not yet production-grade
   (Chinese)
+- [`docs/dashboard.md`](docs/dashboard.md) — Monitoring page design (Chinese)
+- [`docs/explain-profile.md`](docs/explain-profile.md) — Profile and Explain design (Chinese)
+- [`docs/aggs-view.md`](docs/aggs-view.md) — Aggregations view
 - [`docs/gpui-kit.md`](docs/gpui-kit.md) — GPUI Kit development rules (Chinese)
 
 ## Platform status
 
 macOS is the current development platform. Windows and Linux builds are intended but not yet
 verified end to end. Chinese IME behavior in the editor (preedit and candidate-window positioning)
-is still an open M0 validation item; see [`docs/m0-findings.md`](docs/m0-findings.md).
+has not been verified yet; see [`docs/m0-findings.md`](docs/m0-findings.md).
 
 ## License and trademark
 
