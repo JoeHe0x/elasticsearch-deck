@@ -575,7 +575,7 @@ fn editor_menu_entries(request: bool) -> Vec<Option<MenuEntry>> {
     let mut entries = Vec::new();
     if request {
         entries.extend([
-            MenuEntry::new("Send request", IconName::Play, SEND_KEY, Send),
+            MenuEntry::new("Run request", IconName::Play, SEND_KEY, Send),
             MenuEntry::new("Format body", IconName::TextAlignStart, FORMAT_KEY, Format),
             MenuEntry::new(
                 "Suggest completions",
@@ -658,7 +658,7 @@ pub(crate) fn editor_menu_icons() -> Vec<IconName> {
 /// column, as [`menu_look::labelled`] does for a static label.
 fn menu_entry_label(label: &'static str, keys: &str) -> SharedString {
     let translated = match label {
-        "Send request" => t!("app.console.menu.send_request").to_string(),
+        "Run request" => t!("app.console.menu.send_request").to_string(),
         "Format body" => t!("app.console.menu.format_body").to_string(),
         "Suggest completions" => t!("app.console.menu.suggest_completions").to_string(),
         "Show documentation" => t!("app.console.menu.show_documentation").to_string(),
@@ -10045,7 +10045,7 @@ mod tests {
         assert_eq!(
             shown(true),
             vec![
-                Some(("Send request", Send.name())),
+                Some(("Run request", Send.name())),
                 Some(("Format body", Format.name())),
                 Some(("Suggest completions", ShowCompletions.name())),
                 Some(("Show documentation", ShowHover.name())),
@@ -10368,7 +10368,7 @@ mod tests {
         let blocked: SharedString = "Readonly is on. This request would change the cluster.".into();
         let cases: Vec<(Run, Option<&SharedString>, &str, bool)> = vec![
             (Run::Idle, None, "", false),
-            (Run::Sending, None, "Sending request", false),
+            (Run::Sending, None, "Running request", false),
             (
                 done(None, false),
                 None,
@@ -10417,7 +10417,7 @@ mod tests {
         let sending = status_region(&Run::Sending, None);
         assert_eq!(sending.a11y_role(), Some(Role::Status));
         let sending = node(&sending);
-        assert_eq!(sending.label(), Some("Sending request"));
+        assert_eq!(sending.label(), Some("Running request"));
         assert_eq!(sending.live(), Some(Live::Polite));
 
         let failed = node(&status_region(&Run::Failed("Request failed.".into()), None));
@@ -10984,7 +10984,7 @@ mod tests {
                 "console commands are left out on the Dashboard"
             );
             assert!(
-                window.try_find_by_label("Send request").is_none(),
+                window.try_find_by_label("Run request").is_none(),
                 "there is no request to send from the Dashboard"
             );
         })
@@ -11152,7 +11152,7 @@ mod tests {
         let expected: [&[&str]; 4] = [
             &["New console", "Close tab", "Reopen closed tab", "Settings…"],
             &[
-                "Send",
+                "Run",
                 "Cancel",
                 "Format body",
                 "Suggest completions",
@@ -11213,7 +11213,7 @@ mod tests {
             "New console",
             "Close tab",
             "Reopen closed tab",
-            "Send",
+            "Run",
             "Cancel",
             "Format body",
             "Suggest completions",

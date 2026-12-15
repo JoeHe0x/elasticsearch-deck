@@ -74,8 +74,8 @@ app:
       en: Request
       zh-CN: 请求
     send:
-      en: Send
-      zh-CN: 发送
+      en: Run
+      zh-CN: 运行
     cancel:
       en: Cancel
       zh-CN: 取消
@@ -314,8 +314,8 @@ app:
       en: Connections
       zh-CN: 连接
     send:
-      en: Send request
-      zh-CN: 发送请求
+      en: Run request
+      zh-CN: 运行请求
     cancel:
       en: Cancel request
       zh-CN: 取消请求

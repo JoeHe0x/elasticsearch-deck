@@ -44,8 +44,8 @@ app:
         zh-CN: '控制台 %{n}'
     menu:
       send_request:
-        en: 'Send request'
-        zh-CN: '发送请求'
+        en: 'Run request'
+        zh-CN: '运行请求'
       format_body:
         en: 'Format body'
         zh-CN: '格式化请求体'
@@ -78,11 +78,11 @@ app:
         zh-CN: '全选'
     status:
       sending:
-        en: 'Sending request'
-        zh-CN: '正在发送请求'
+        en: 'Running request'
+        zh-CN: '正在运行请求'
       sending_label:
-        en: 'Sending'
-        zh-CN: '发送中'
+        en: 'Running'
+        zh-CN: '运行中'
       response:
         en: 'Response %{status}, %{ms} ms, %{size}'
         zh-CN: '响应 %{status}，耗时 %{ms} 毫秒，大小 %{size}'
@@ -181,14 +181,14 @@ app:
         en: 'Console hidden'
         zh-CN: '控制台已隐藏'
       console_hidden_detail:
-        en: 'The request was not sent. Open the Console page and send it again.'
-        zh-CN: '请求未发送。请打开控制台页面后重新发送。'
+        en: 'The request did not run. Open the Console page and run it again.'
+        zh-CN: '请求未运行。请打开控制台页面后重新运行。'
       console_changed_title:
         en: 'Console changed'
         zh-CN: '控制台已更改'
       console_changed_detail:
-        en: 'The request was not sent. Send it again from this console.'
-        zh-CN: '请求未发送。请在此控制台中重新发送。'
+        en: 'The request did not run. Run it again from this console.'
+        zh-CN: '请求未运行。请在此控制台中重新运行。'
       no_docs:
         en: 'No documentation for this request.'
         zh-CN: '此请求没有文档。'
@@ -274,8 +274,8 @@ app:
           en: 'Editor'
           zh-CN: '编辑器'
       send:
-        en: 'Send the request at the cursor'
-        zh-CN: '发送光标处的请求'
+        en: 'Run the request at the cursor'
+        zh-CN: '运行光标处的请求'
       format:
         en: 'Re-indent the request body'
         zh-CN: '重新缩进请求体'
