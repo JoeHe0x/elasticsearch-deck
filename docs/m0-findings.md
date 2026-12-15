@@ -471,6 +471,74 @@ full 0.13 diff. Nothing was rendered or interacted with on a real display, so th
 header-tint and tooltip changes are known from the source only, and the inlay hints were not seen in the editor.
 Multi-column sorting was not tried.
 
+## GPUI Kit 1.0.0: doc re-check
+
+The workspace is pinned at `gpui-kit = "=1.0.0"`, released 2026-12-14. The published crate ships no changelog, so the
+GitHub release notes for `v1.0.0` (`gh release view v1.0.0 -R longbridge/gpui-kit`) were used. Only the items named
+below were matched against this repo's code (by grep); the 1.0 sources were not read in full.
+
+What 1.0 changes at the platform level:
+
+- The default backend moves from the Kit-maintained `gpui-pre` snapshots to the official standalone GPUI 0.3.0 crates.
+  The `gpui-pre` feature keeps its name and now selects them. This app depends only on `gpui-kit`, so no dependency edit
+  was needed beyond the version.
+- From 1.0 the Kit's own public API follows semantic versioning. GPUI itself is still 0.x and is re-exported, so
+  GPUI-level API changes arrive only in 1.x minor releases, with a "GPUI upgrade" section in the notes. Keep the exact
+  pin and read those notes before each minor upgrade.
+
+Breaking changes, and what this repo does about them:
+
+- `IconName` is `#[non_exhaustive]`. Nothing here matches it exhaustively; the build is unchanged.
+- `Colorize::mix` now weights `other` on all channels. This repo never calls `.mix(`.
+- `Sheet::title` takes `'static`, `bundled` feature for `gpui-kit-assets`, `SidebarMenu::children` appending, GPUI Shell
+  `set_props` rollback, GPUI Fast Windows manifest: none of these components or backends are used here.
+- `cargo check --workspace --all-targets` needed no source change.
+
+Behavior changes that can reach this app, without a code change:
+
+- Scroll areas, including `VirtualList` and the Component scrollables, scroll just far enough to reveal the control that
+  gets focus from Tab, arrows, Home/End or Page Up/Down, with no opt-out. This touches the result tables and the console
+  panes; check keyboard navigation in the 100k-row table.
+- Pasting several lines into a single-line input turns each line break into one space instead of joining the lines
+  (connection form fields).
+- An input that becomes read-only or disabled clears its undo history.
+- The completion menu consumes handled navigation, so one Down moves one item, and a reopened completion is replaced from
+  its own trigger. Both concern the console editor's completion popup.
+
+Available and relevant, not adopted yet:
+
+- `gpui_kit::driver` (Cargo feature `driver`) drives the app's real windows in-process: pointer and keyboard input,
+  element queries, screenshots. It only starts in debug builds with `GPUI_KIT_DRIVER` set, and `driver::deny_input`
+  refuses input to a window such as one holding credentials. It is the likely route to the real-window IME and popup
+  checks listed under M0; enabling it adds a feature, so it needs a decision first.
+- `InputAccessibility::with_expanded` reports whether an editor's popup is open, which the completion popup tests could
+  assert on.
+- `Field::error` shows a validation error next to the field; the connection form currently has its own error text.
+- `TreeItem::folder` lets an empty folder expand so children load lazily (the console tree in `console.rs`).
+- `TextareaState::undo_history(false)` for output panes that need no undo; `EditorState::set_initial_folded_lines` for
+  folding large JSON responses; `TextView::on_selection_change` and `TextViewState::is_parsing` for Markdown views.
+- Accessibility names, roles and states were added across many components (icon-only buttons named from their tooltip,
+  expanded state on `Select` and `DropdownButton`, row positions for tabs and radios). This helps the accessibility
+  checklist in `docs/gpui-kit.md` without code changes, but it was not verified in this app.
+
+Available but not relevant: whole-word search toggle (this app has no custom search UI), `Button::active`,
+`DockArea::set_center_min_size` / `set_center_emptiable` (no `DockArea`), `Sheet`, `SidebarMenu`, `Breadcrumb`, `Diff`,
+`Combobox`, GPUI Shell, and the new Spanish, Arabic, Ukrainian, Danish and French translations (the app ships its own
+zh-CN and English strings).
+
+The earlier note "menus and popovers can extend past the window only with GPUI Fast; this app keeps the default gpui-pre
+backend" still holds in intent: 1.0 adds `gpui_base::set_popups_beyond_window(false)` for GPUI Fast only, and the default
+backend is now official GPUI rather than gpui-pre.
+
+Verification: after the upgrade, `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+pass, and `cargo test --workspace` passes everything except `es-deck-schema`'s `completion_cases`, which needs
+`ES_SPEC_SCHEMA` and fails the same way before the upgrade (315 es-deck tests, 98 es-dsl-core tests).
+
+Not verified: nothing was rendered or interacted with on a real display, so the scroll-into-view, paste, completion-menu
+and accessibility changes are known from the release notes only. The 1.0 diff against 0.13 was not read beyond the
+items above. The visual conclusions in earlier sections were taken on earlier versions and were not re-checked on the
+official GPUI backend.
+
 ## Installer packaging (survey, no code yet)
 
 Today the app ships only as a bare `cargo build --release` binary. Survey order per CLAUDE.md: repo -> GPUI Kit -> standard tooling -> third-party -> hand-written. The repo and GPUI Kit have no packaging support; the options below are third-party cargo subcommands (checked via crates.io and GitHub READMEs on 2026-11-19).
