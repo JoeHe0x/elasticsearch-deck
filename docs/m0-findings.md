@@ -505,21 +505,34 @@ Behavior changes that can reach this app, without a code change:
 - The completion menu consumes handled navigation, so one Down moves one item, and a reopened completion is replaced from
   its own trigger. Both concern the console editor's completion popup.
 
-Available and relevant, not adopted yet:
+Adopted in this repo:
 
-- `gpui_kit::driver` (Cargo feature `driver`) drives the app's real windows in-process: pointer and keyboard input,
-  element queries, screenshots. It only starts in debug builds with `GPUI_KIT_DRIVER` set, and `driver::deny_input`
-  refuses input to a window such as one holding credentials. It is the likely route to the real-window IME and popup
-  checks listed under M0; enabling it adds a feature, so it needs a decision first.
-- `InputAccessibility::with_expanded` reports whether an editor's popup is open, which the completion popup tests could
-  assert on.
-- `Field::error` shows a validation error next to the field; the connection form currently has its own error text.
-- `TreeItem::folder` lets an empty folder expand so children load lazily (the console tree in `console.rs`).
-- `TextareaState::undo_history(false)` for output panes that need no undo; `EditorState::set_initial_folded_lines` for
-  folding large JSON responses; `TextView::on_selection_change` and `TextViewState::is_parsing` for Markdown views.
-- Accessibility names, roles and states were added across many components (icon-only buttons named from their tooltip,
-  expanded state on `Select` and `DropdownButton`, row positions for tabs and radios). This helps the accessibility
-  checklist in `docs/gpui-kit.md` without code changes, but it was not verified in this app.
+- **`Field::error` in the connection form** (`crates/es-deck/src/connect.rs`). A missing name and a URL that is empty
+  or does not start with `http://` / `https://` now show under their field, and the live region repeats them. Before,
+  a missing name was a toast and a bad URL surfaced as a client error after the attempt. A message clears when its
+  field is edited (`InputEvent::Change`; `set_value` does not emit it, so filling the form from a saved connection
+  clears them explicitly). Headless tests cover the URL rule and the show / clear cycle. The timeout field still keeps
+  the default for anything that is not a whole number; turning that into an error is a product decision. The form's
+  labels now use `Field`'s own label style instead of the earlier muted `text_sm`, which was not looked at on screen.
+- **`driver` feature** on `es-deck` (`driver = ["gpui-kit/driver"]`, off by default). With
+  `cargo build -p es-deck --features driver` and `GPUI_KIT_DRIVER=stdin`, a debug build takes one command per line
+  (`windows`, `find role:button`, `click label:...`, `type`, `key`, `wait`) and answers with JSON. Tried on Windows:
+  `windows` and `find` returned the real window and its 49 buttons. Screenshots and recordings need an offscreen
+  renderer the kit documents for macOS and Linux only, so they were not available here. `driver::deny_input` is not
+  used: it denies a whole window, and the credential form is a dialog inside the main window. The driver acts on
+  whatever connection the app restores, so run it against a disposable cluster.
+
+Looked at and not adopted:
+
+- `InputAccessibility::with_expanded`: 1.0 reports an input with a list as a combo box on its own, and this app has no
+  custom accessibility node for the completion popup to extend.
+- `TreeItem::folder`: the console tree shows an already parsed response, and the targets list is not a `TreeItem`
+  tree, so nothing loads lazily there.
+- `TextareaState::undo_history(false)`: the console panes are `EditorState` / `InputState`, not `TextareaState`;
+  1.0 already clears history for a readonly input.
+- `EditorState::set_initial_folded_lines`: default folding of large responses changes what the user sees first and is
+  a product decision.
+- `TextView::on_selection_change` / `is_parsing`: nothing in the app needs the selection or the parsing state yet.
 
 Available but not relevant: whole-word search toggle (this app has no custom search UI), `Button::active`,
 `DockArea::set_center_min_size` / `set_center_emptiable` (no `DockArea`), `Sheet`, `SidebarMenu`, `Breadcrumb`, `Diff`,
@@ -530,7 +543,7 @@ The earlier note "menus and popovers can extend past the window only with GPUI F
 backend" still holds in intent: 1.0 adds `gpui_base::set_popups_beyond_window(false)` for GPUI Fast only, and the default
 backend is now official GPUI rather than gpui-pre.
 
-Verification: after the upgrade, `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+Verification of the upgrade alone: `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
 pass, and `cargo test --workspace` passes everything except `es-deck-schema`'s `completion_cases`, which needs
 `ES_SPEC_SCHEMA` and fails the same way before the upgrade (315 es-deck tests, 98 es-dsl-core tests).
 
