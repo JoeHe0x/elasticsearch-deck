@@ -553,6 +553,21 @@ and accessibility changes are known from the release notes only. The 1.0 diff ag
 items above. The visual conclusions in earlier sections were taken on earlier versions and were not re-checked on the
 official GPUI backend.
 
+Real-window check of the connection form (Windows, debug build with `--features driver`, `GPUI_KIT_DRIVER=stdin`):
+
+- Method: the driver found and clicked the real controls (`"label:Add connection…"`, the Connect button) and typed into
+  the fields. The driver cannot take screenshots on Windows, so the window was captured from outside with `PrintWindow`
+  on the process window handle (a full-screen capture was covered by another window, and the process had to be made
+  DPI aware first).
+- Result: an empty name shows its error under Name and typing clears it; a URL without an http(s) scheme shows its error
+  under URL; a timeout that is not a positive whole number shows its error under Timeout; fixing the timeout clears only
+  that error and leaves the URL error. Every click happened while at least one error existed, so no request was sent
+  and nothing was saved.
+- Pitfall: `target/debug/es-deck.exe` was stale on the first run, so the timeout error did not appear. Rebuild with
+  `cargo build -p es-deck --features driver` before driving the app.
+- Still not verified: the dark theme, larger font sizes, the zh-CN strings, and validation on Save (it was not clicked
+  so that no saved connection could change).
+
 ## Installer packaging (survey, no code yet)
 
 Today the app ships only as a bare `cargo build --release` binary. Survey order per CLAUDE.md: repo -> GPUI Kit -> standard tooling -> third-party -> hand-written. The repo and GPUI Kit have no packaging support; the options below are third-party cargo subcommands (checked via crates.io and GitHub READMEs on 2026-11-19).
