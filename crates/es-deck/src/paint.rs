@@ -9,13 +9,15 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{EditorState, TextDecoration, TextDecorationCollection};
 use gpui_kit::{AnyElement, App, Entity, FontWeight, HighlightStyle, Hsla, IntoElement, rgb};
 
-use crate::active_frame::{self, HintLabels, Lines};
+use crate::active_frame::{self, HintLabels, Lines, Starts};
 
 pub struct Paint {
     colors: TextDecorationCollection,
     editor: Entity<EditorState>,
     /// The lines of the request the cursor is in, for [`crate::active_frame::overlay`].
     frame: Lines,
+    /// The first line of every request, where its run control goes.
+    starts: Starts,
     /// The inlay hint labels the outline has to leave room for.
     hints: HintLabels,
     /// A response body: plain JSON, with no request lines.
@@ -110,6 +112,7 @@ impl Paint {
             colors: state.create_decorations_collection(Vec::new(), cx),
             editor: editor.clone(),
             frame: Lines::default(),
+            starts: Starts::default(),
             hints: HintLabels::default(),
         })
     }
@@ -120,21 +123,33 @@ impl Paint {
         self
     }
 
-    /// The outline over the editor, with `lead` in the gutter on its first line and `footer`, when there is
-    /// one, below it; place it in a `relative` container with the editor and the room they need
-    /// above the first line and below the last.
+    /// The outline over the editor, with one of `leads` in the gutter on the first line of each
+    /// request (in the order of [`Self::set_requests`]) and `footer`, when there is one, below the
+    /// outline; place it in a `relative` container with the editor and the room they need above
+    /// the first line and below the last.
     pub fn frame_overlay(
         &self,
-        lead: Option<AnyElement>,
+        leads: Vec<AnyElement>,
         footer: Option<AnyElement>,
     ) -> impl IntoElement + use<> {
         active_frame::overlay(
             self.editor.clone(),
-            self.frame.clone(),
+            (self.frame.clone(), self.starts.clone()),
             self.hints.clone(),
-            lead,
+            leads,
             footer,
         )
+    }
+
+    /// Records where the requests of `text` start (byte offsets of their request lines), so the
+    /// overlay can place a control on each. Callers skip unchanged starts: this notifies the
+    /// editor so the controls are placed again.
+    pub fn set_requests(&self, starts: &[usize], text: &str, cx: &mut App) {
+        *self.starts.borrow_mut() = starts
+            .iter()
+            .map(|&start| active_frame::first_line(text, start))
+            .collect();
+        self.editor.update(cx, |_, cx| cx.notify());
     }
 
     /// Records the schema's classes of keys and repaints.

@@ -27,6 +27,22 @@ use gpui_kit::{
 /// between [`crate::paint::Paint`], which sets it, and the overlay, which reads it each frame.
 pub type Lines = Rc<RefCell<Option<Vec<Range<usize>>>>>;
 
+/// The first line of every request in the editor as a UTF-16 range, in document order. The run
+/// control of each request is placed on its line; shared between [`crate::paint::Paint`], which
+/// sets it, and the overlay, which reads it each frame.
+pub type Starts = Rc<RefCell<Vec<Range<usize>>>>;
+
+/// The UTF-16 range of the line of `text` that starts at byte `start`, without its newline.
+pub fn first_line(text: &str, start: usize) -> Range<usize> {
+    let end = text.get(start..).map_or(start, |rest| {
+        start + rest.find('\n').map_or(rest.len(), |at| at + 1)
+    });
+    line_ranges(text, start..end)
+        .into_iter()
+        .next()
+        .unwrap_or(0..0)
+}
+
 /// The labels of the editor's inlay hints, as (UTF-16 offset, label). The editor draws a hint past
 /// the end of its line's text and does not count it in the line's measured bounds, so the outline
 /// adds the labels' widths itself or the hint would stick out of the box.
@@ -183,35 +199,40 @@ pub fn dock_below(frame: Row, tool: (f32, f32), view: Row) -> (f32, f32) {
     (x, y)
 }
 
-/// What the prepaint pass hands to the paint pass: the outline, with the toolbar and the footer
-/// already placed.
+/// What the prepaint pass hands to the paint pass: the outline, if the caret is in a request, with
+/// the leads and the footer already placed.
 struct Prepared {
-    corners: Vec<(f32, f32)>,
-    lead: Option<AnyElement>,
+    corners: Option<Vec<(f32, f32)>>,
+    leads: Vec<AnyElement>,
     footer: Option<AnyElement>,
 }
 
 /// The overlay to place over the request editor, inside a container that is `relative`.
-/// `lead`, when there is one, is shown in the gutter on the request's first line while the caret is
-/// in a request and that line is on screen, and not at all otherwise;
-/// `footer` is shown below it on the same terms. The overlay covers the whole container, so the
-/// container decides how far above the first line and below the last line they may go.
+/// `leads` holds one element per request, in the order of [`Starts`]; each is shown in the gutter
+/// on its request's first line while that line is on screen, whether or not the caret is in the
+/// request, and not at all otherwise. `footer` is shown below the outline of the request the caret
+/// is in, and only then. The overlay covers the whole container, so the container decides how far
+/// above the first line and below the last line they may go.
 pub fn overlay(
     editor: Entity<EditorState>,
-    lines: Lines,
+    (lines, starts): (Lines, Starts),
     hints: HintLabels,
-    lead: Option<AnyElement>,
+    leads: Vec<AnyElement>,
     footer: Option<AnyElement>,
 ) -> impl IntoElement {
     canvas(
         move |bounds, window, cx| {
-            prepare(bounds, &editor, (&lines, &hints), lead, footer, window, cx)
+            prepare(
+                bounds,
+                &editor,
+                (&lines, &starts, &hints),
+                leads,
+                footer,
+                window,
+                cx,
+            )
         },
-        |_, prepared, window, cx| {
-            if let Some(prepared) = prepared {
-                paint(prepared, window, cx);
-            }
-        },
+        |_, prepared, window, cx| paint(prepared, window, cx),
     )
     .absolute()
     .size_full()
@@ -226,15 +247,14 @@ pub fn to_row(b: Bounds<Pixels>) -> Row {
     }
 }
 
-/// The request's visible lines in window coordinates, and whether the first of the request's lines
-/// is among them (it is not when it has scrolled out above).
+/// The request's visible lines in window coordinates.
 fn measure_rows(
     editor: &Entity<EditorState>,
     lines: &[Range<usize>],
     hints: &HintLabels,
     window: &mut Window,
     cx: &mut App,
-) -> (Vec<Row>, bool) {
+) -> Vec<Row> {
     let candidates: Vec<(bool, Row)> = editor.update(cx, |state, cx| {
         let Some(at) = state.text_bounds() else {
             return Vec::new();
@@ -252,12 +272,35 @@ fn measure_rows(
             })
             .collect()
     });
-    let rows = visible_run(&candidates);
-    let first_visible = match (rows.first(), candidates.first()) {
-        (Some(row), Some((_, first))) => row == first,
-        _ => false,
-    };
-    (rows, first_visible)
+    visible_run(&candidates)
+}
+
+/// Where each request's first line is on screen, in window coordinates, in the order of `starts`.
+/// `None` for a line the editor is not showing: scrolled out, inside a fold, or only partly inside
+/// the text area, where a control placed on it would be drawn over the area's edge.
+fn measure_firsts(
+    editor: &Entity<EditorState>,
+    starts: &[Range<usize>],
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<Option<Row>> {
+    editor.update(cx, |state, cx| {
+        let Some(at) = state.text_bounds() else {
+            return vec![None; starts.len()];
+        };
+        let area = to_row(at);
+        starts
+            .iter()
+            .map(|range| {
+                let row = to_row(state.bounds_for_range(range.clone(), at, window, cx)?);
+                // The editor answers a line it is not showing with a one-pixel row at the caret.
+                let shown = row.right - row.left > 1.5
+                    && row.top >= area.top - 0.5
+                    && row.bottom <= area.bottom + 0.5;
+                shown.then_some(row)
+            })
+            .collect()
+    })
 }
 
 /// The corners of the outline around the request's visible lines, in window coordinates.
@@ -268,7 +311,7 @@ fn measure(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Vec<(f32, f32)>> {
-    outline(&measure_rows(editor, lines, hints, window, cx).0)
+    outline(&measure_rows(editor, lines, hints, window, cx))
 }
 
 /// The box around a request's `lines`, in window coordinates, as the outline draws it. `None`
@@ -283,86 +326,94 @@ pub fn request_frame(
     measure(editor, lines, hints, window, cx).map(|corners| bounding_row(&corners))
 }
 
-/// Measures the request's lines and places the lead and the footer. This runs in prepaint, after
-/// the editor's own prepaint has stored this frame's layout, and before paint, because their
-/// buttons register their hit areas while being prepainted.
+/// Measures the lines and places the leads and the footer. This runs in prepaint, after the
+/// editor's own prepaint has stored this frame's layout, and before paint, because their buttons
+/// register their hit areas while being prepainted.
 fn prepare(
     view: Bounds<Pixels>,
     editor: &Entity<EditorState>,
-    (lines, hints): (&Lines, &HintLabels),
-    mut lead: Option<AnyElement>,
+    (lines, starts, hints): (&Lines, &Starts, &HintLabels),
+    leads: Vec<AnyElement>,
     mut footer: Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
-) -> Option<Prepared> {
-    let lines = lines.borrow().clone()?;
-    let (rows, first_visible) = measure_rows(editor, &lines, hints, window, cx);
-    let corners = outline(&rows)?;
-    let frame = bounding_row(&corners);
-    match (lead.as_mut(), rows.first()) {
-        (Some(lead), Some(first)) if first_visible => {
-            let measured = lead.layout_as_root(
-                size(AvailableSpace::MinContent, AvailableSpace::MinContent),
-                window,
-                cx,
-            );
-            let (x, y) = lead_slot(
-                *first,
-                (f32::from(measured.width), f32::from(measured.height)),
-                to_row(view),
-            );
-            lead.prepaint_at(point(px(x), px(y)), window, cx);
-        }
-        // Not placed, so not painted: its hit area would sit at the wrong line.
-        _ => lead = None,
-    }
-    if let Some(footer) = footer.as_mut() {
-        let measured = footer.layout_as_root(
+) -> Prepared {
+    let firsts = measure_firsts(editor, &starts.borrow(), window, cx);
+    let mut placed = Vec::new();
+    // A lead without a line on screen is dropped, not painted: its hit area would sit at the
+    // wrong line. A lead without a start (the lists are out of step for a frame) is dropped too.
+    for (mut lead, first) in leads.into_iter().zip(firsts) {
+        let Some(first) = first else { continue };
+        let measured = lead.layout_as_root(
             size(AvailableSpace::MinContent, AvailableSpace::MinContent),
             window,
             cx,
         );
-        let (x, y) = dock_below(
-            frame,
+        let (x, y) = lead_slot(
+            first,
             (f32::from(measured.width), f32::from(measured.height)),
             to_row(view),
         );
-        footer.prepaint_at(point(px(x), px(y)), window, cx);
+        lead.prepaint_at(point(px(x), px(y)), window, cx);
+        placed.push(lead);
     }
-    Some(Prepared {
+    let corners = lines.borrow().clone().and_then(|lines| {
+        let rows = measure_rows(editor, &lines, hints, window, cx);
+        outline(&rows)
+    });
+    match (footer.as_mut(), corners.as_deref()) {
+        (Some(footer), Some(corners)) => {
+            let measured = footer.layout_as_root(
+                size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+                window,
+                cx,
+            );
+            let (x, y) = dock_below(
+                bounding_row(corners),
+                (f32::from(measured.width), f32::from(measured.height)),
+                to_row(view),
+            );
+            footer.prepaint_at(point(px(x), px(y)), window, cx);
+        }
+        // Without an outline there is nothing to hang from.
+        _ => footer = None,
+    }
+    Prepared {
         corners,
-        lead,
+        leads: placed,
         footer,
-    })
+    }
 }
 
 fn paint(prepared: Prepared, window: &mut Window, cx: &mut App) {
     let Prepared {
         corners,
-        lead,
+        leads,
         footer,
     } = prepared;
-    let color: Hsla = if cx.theme().is_dark() {
-        Hsla::from(rgb(0xFFFFFF)).opacity(0.22)
-    } else {
-        Hsla::from(rgb(0x000000)).opacity(0.22)
-    };
-    // A one-pixel line is only crisp when it sits on a device pixel.
-    let scale = window.scale_factor();
-    let snap = |v: f32| px(((v * scale).round() + 0.5) / scale);
-    let mut builder = PathBuilder::stroke(px(1.0));
-    let mut points = corners.iter().map(|&(x, y)| point(snap(x), snap(y)));
-    if let Some(first) = points.next() {
-        builder.move_to(first);
-        for p in points {
-            builder.line_to(p);
-        }
-        builder.close();
-        if let Ok(path) = builder.build() {
-            window.paint_path(path, color);
+    if let Some(corners) = corners {
+        let color: Hsla = if cx.theme().is_dark() {
+            Hsla::from(rgb(0xFFFFFF)).opacity(0.22)
+        } else {
+            Hsla::from(rgb(0x000000)).opacity(0.22)
+        };
+        // A one-pixel line is only crisp when it sits on a device pixel.
+        let scale = window.scale_factor();
+        let snap = |v: f32| px(((v * scale).round() + 0.5) / scale);
+        let mut builder = PathBuilder::stroke(px(1.0));
+        let mut points = corners.iter().map(|&(x, y)| point(snap(x), snap(y)));
+        if let Some(first) = points.next() {
+            builder.move_to(first);
+            for p in points {
+                builder.line_to(p);
+            }
+            builder.close();
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
         }
     }
-    if let Some(mut lead) = lead {
+    for mut lead in leads {
         lead.paint(window, cx);
     }
     if let Some(mut footer) = footer {
@@ -513,6 +564,18 @@ mod tests {
             (b.left, b.right, b.top, b.bottom),
             (100.0 - PAD_LEFT, 300.0 + PAD_RIGHT, 0.0, 40.0)
         );
+    }
+
+    #[test]
+    fn the_first_line_is_utf16_and_stops_at_the_newline() {
+        let text = "x\nGET 你好/_search\n{\n}\nPOST b\n";
+        let at = text.find("GET").unwrap();
+        // "x\n" is 2 units; the URL line is 14 (two BMP characters count one each).
+        assert_eq!(first_line(text, at), 2..16);
+        let post = text.find("POST").unwrap();
+        assert_eq!(first_line(text, post), 21..27);
+        // A start past the end is not a line.
+        assert_eq!(first_line(text, text.len() + 5), 0..0);
     }
 
     #[test]
