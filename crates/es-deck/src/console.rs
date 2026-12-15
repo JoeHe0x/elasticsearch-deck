@@ -5101,6 +5101,9 @@ fn install(
     lsp.set_completion_highlighter(Rc::new(crate::completion::highlight_subsequence));
 }
 
+/// The project's home page.
+const REPOSITORY_URL: &str = "https://github.com/JoeHe0x/elasticsearch-deck";
+
 impl Console {
     fn render_titlebar(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
@@ -5119,9 +5122,6 @@ impl Console {
             // macOS draws the menus in the screen's menu bar; a second copy here would repeat
             // every command inside the window.
             .when(!cfg!(target_os = "macos"), |this| {
-                // The bar takes its content width; flex_none keeps it from growing so it
-                // does not take the row and push the crumbs against the toolbar.
-                .child(div().flex_none().child(self.menu_bar.clone()))
                 // The logo leads the row, in front of the menus; it is decoration, so it has no
                 // accessible name of its own. It is sized in rems like the rest of the chrome.
                 this.child(
@@ -5131,6 +5131,9 @@ impl Console {
                         .mr_2()
                         .object_fit(ObjectFit::Contain),
                 )
+                // The bar takes its content width; flex_none keeps it from growing so it
+                // does not take the row and push the crumbs against the toolbar.
+                .child(div().flex_none().child(self.menu_bar.clone()))
             })
             // The menus are commands, the crumbs say where the window is; a hairline keeps the
             // first crumb from reading as one more menu. With no crumbs there is nothing to
@@ -5843,6 +5846,17 @@ impl Console {
                     .child(summary.version.clone()),
             );
         }
+        // The project's home, at the far end: it is not about the connection, so it stays
+        // available without one. The address is the repository the crate is built from.
+        bar = bar.right(
+            Button::new("project-repository")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Github)
+                .tooltip(t!("app.console.status.repository").to_string())
+                .accessibility_label(t!("app.console.status.repository").to_string())
+                .on_click(cx.listener(|_, _, _, cx| cx.open_url(REPOSITORY_URL))),
+        );
         bar
     }
 

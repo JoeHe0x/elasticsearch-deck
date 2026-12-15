@@ -89,6 +89,9 @@ app:
       sending:
         en: 'Running request'
         zh-CN: '正在运行请求'
+      repository:
+        en: 'Project on GitHub'
+        zh-CN: 'GitHub 项目主页'
       sending_label:
         en: 'Running'
         zh-CN: '运行中'
