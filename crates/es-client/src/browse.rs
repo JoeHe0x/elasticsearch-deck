@@ -56,12 +56,14 @@ impl Page {
     }
 }
 
-/// One staged document write from the Data Browser. `Create` lets Elasticsearch assign the id;
+/// One staged document write from the Data Browser. `Create` lets Elasticsearch assign the id
+/// unless one is given, and never overwrites: a given id that already exists is rejected.
 /// `Replace` sends the document's source as the whole document, so removing a field removes it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Create {
         index: String,
+        id: Option<String>,
         source: Value,
     },
     Replace {
@@ -86,8 +88,25 @@ pub fn bulk_request(changes: &[Change]) -> Request {
     let mut body = String::new();
     for change in changes {
         match change {
-            Change::Create { index, source } => {
+            Change::Create {
+                index,
+                id: None,
+                source,
+            } => {
                 line(&mut body, &json!({ "index": { "_index": index } }));
+                line(&mut body, source);
+            }
+            // `create`, not `index`: a typed id that already exists must fail instead of
+            // silently replacing that document.
+            Change::Create {
+                index,
+                id: Some(id),
+                source,
+            } => {
+                line(
+                    &mut body,
+                    &json!({ "create": { "_index": index, "_id": id } }),
+                );
                 line(&mut body, source);
             }
             Change::Replace { index, id, source } => {
@@ -337,6 +356,11 @@ fn kql_term(t: &[Tok], at: &mut usize) -> Option<Value> {
     };
     *at += 1;
     Some(match (op.as_str(), quoted) {
+        // `_id` is not a mapped field, so `match` on it is unreliable; the `ids` query is the
+        // documented way to look a document up by id.
+        (":", _) if field == "_id" && !value.contains('*') => {
+            json!({ "ids": { "values": [value] } })
+        }
         (":", false) if value == "*" => json!({ "exists": { "field": field } }),
         (":", false) if value.contains('*') => {
             json!({ "query_string": { "query": value, "default_field": field } })
@@ -478,6 +502,8 @@ mod tests {
                 json!({ "query_string": { "query": "S*", "default_field": "Title" } }),
             ),
             ("m: *", json!({ "exists": { "field": "m" } })),
+            ("_id : abc-1", json!({ "ids": { "values": ["abc-1"] } })),
+            ("_id : \"a b\"", json!({ "ids": { "values": ["a b"] } })),
             (
                 "m: \"why do you\"",
                 json!({ "match_phrase": { "m": "why do you" } }),
@@ -585,7 +611,13 @@ mod tests {
         let changes = [
             Change::Create {
                 index: "logs".into(),
+                id: None,
                 source: json!({ "msg": "new" }),
+            },
+            Change::Create {
+                index: "logs".into(),
+                id: Some("7".into()),
+                source: json!({ "msg": "with id" }),
             },
             Change::Replace {
                 index: "logs".into(),
@@ -614,6 +646,9 @@ mod tests {
             [
                 json!({ "index": { "_index": "logs" } }),
                 json!({ "msg": "new" }),
+                // A typed id uses `create`, so an existing document is rejected, not replaced.
+                json!({ "create": { "_index": "logs", "_id": "7" } }),
+                json!({ "msg": "with id" }),
                 json!({ "index": { "_index": "logs", "_id": "1" } }),
                 json!({ "msg": "changed" }),
                 json!({ "delete": { "_index": "logs", "_id": "2" } }),
