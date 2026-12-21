@@ -1,6 +1,6 @@
 # 索引与别名操作
 
-日期:2026-12-07;2026-12-21 增加创建与删除索引(PRD RM2)、模板只读详情(RM3)和任务详情与取消(RM4)。状态:**已实现并通过无头测试;未在真实窗口与真实集群上验证。**
+日期:2026-12-07;2026-12-21 增加创建与删除索引(PRD RM2)、模板只读详情(RM3)、任务详情与取消(RM4)和分片恢复只读视图(RM5)。状态:**已实现并通过无头测试;未在真实窗口与真实集群上验证。**
 入口是左侧树中索引行与别名行的右键菜单(`crates/es-deck/src/targets.rs` 的 `target_menu`),请求由 `crates/es-client/src/manage.rs` 发出。
 
 ## 1. 范围
@@ -8,6 +8,7 @@
 | 行 | 菜单项 | 请求 |
 |---|---|---|
 | 模板 | Show template | `GET _index_template/<name>` 或 `GET _template/<name>`(取行自带的请求行,只接受这两个前缀);结果以只读对话框展示格式化 JSON,可复制;不写入编辑器,双击行仍把请求放进 REST 控制台 |
+| 索引、Indices 标题 | Show shard recovery | `GET _cat/recovery[/<index>]?format=json&h=index,shard,type,stage,source_node,target_node,files_percent,bytes_percent,time`;只读对话框展示对齐的文本表,未完成的恢复排在前面,最多 500 行;行菜单只看该索引,标题菜单看全部;已关闭的索引行不提供。不提供重试或移动分片等任何操作 |
 | 任务 | Show task | `GET _tasks/<id>`(取行自带的请求行,只接受 `_tasks/` 前缀);只读对话框展示格式化 JSON,可复制 |
 | 任务 | Cancel task… | `POST _tasks/<node>:<number>/_cancel`;写操作:只读模式置灰并在执行时再检查,点击后先弹确认框(说明已完成的部分不回滚、只有标明可取消的任务能取消、取消后任务可能继续运行一会儿)。只接受 `<节点id>:<数字>`,空 id、通配符、列表都在本地拒绝,不会变成无 id 或按 `actions`/`nodes` 的批量取消 |
 | 索引 | Show / Hide mapping | 无请求;展开或收起 mapping 字段,与行首箭头同一操作 |
