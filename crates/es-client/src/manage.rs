@@ -192,6 +192,30 @@ pub async fn delete_index(client: &Client, name: &str) -> Result<Response> {
         .await
 }
 
+/// Whether `id` is one task id, `<node id>:<number>`. The cancel API also takes no id or filters
+/// (`actions`, `nodes`), which would cancel many tasks; those are never built from a tree row.
+pub fn is_task_id(id: &str) -> bool {
+    let Some((node, number)) = id.split_once(':') else {
+        return false;
+    };
+    !node.is_empty()
+        && node
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Asks the cluster to cancel one running task. The cluster only cancels tasks that report
+/// `cancellable`, and a cancelled task can keep running for a while; the response is returned
+/// as it came. Anything that is not exactly one task id is refused here.
+pub async fn cancel_task(client: &Client, task_id: &str) -> Result<Response> {
+    if !is_task_id(task_id) {
+        return Ok(refused("Only one task, named by its id, can be cancelled."));
+    }
+    run(client, format!("_tasks/{}/_cancel", segment(task_id)), None).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +448,50 @@ mod tests {
             200
         );
         delete.assert_async().await;
+    }
+
+    #[test]
+    fn only_a_node_and_number_is_a_task_id() {
+        for ok in ["oTUltX4IQMOUUVeiohTt8A:12345", "node-1:7"] {
+            assert!(is_task_id(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ":1",
+            "n:",
+            "n:x",
+            "n",
+            "n:1,m:2",
+            "n:1/_cancel",
+            "*",
+            "n:*",
+            "n:1?x",
+        ] {
+            assert!(!is_task_id(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_posts_to_one_task_and_refuses_anything_wider() {
+        let server = MockServer::start_async().await;
+        let cancel = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/_tasks/abc:42/_cancel");
+                then.status(200).body(r#"{"nodes":{}}"#);
+            })
+            .await;
+        let any = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/_tasks/_cancel");
+                then.status(200).body("{}");
+            })
+            .await;
+        let c = client(&server);
+        assert_eq!(cancel_task(&c, "abc:42").await.unwrap().status, 200);
+        for id in ["", "*", "abc", "abc:1,abc:2"] {
+            assert_eq!(cancel_task(&c, id).await.unwrap().status, 400, "{id}");
+        }
+        cancel.assert_async().await;
+        assert_eq!(any.calls_async().await, 0);
     }
 }
