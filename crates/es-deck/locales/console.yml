@@ -358,6 +358,13 @@ app:
       removed:
         en: 'Alias "%{alias}" removed.'
         zh-CN: '已移除别名“%{alias}”。'
+    templates:
+      title:
+        en: 'Template "%{name}"'
+        zh-CN: '模板“%{name}”'
+      could_not_read:
+        en: 'Could not read the template'
+        zh-CN: '无法读取模板'
     indices:
       opened:
         en: 'Index "%{index}" is open.'

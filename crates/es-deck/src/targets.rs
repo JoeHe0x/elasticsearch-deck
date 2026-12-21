@@ -116,6 +116,10 @@ pub enum ConsoleOp {
     CreateIndex,
     /// Index rows only; the console asks before sending it, because the documents go with it.
     DeleteIndex,
+    /// Template rows only: read the template and show it in a read-only dialog. The row name is
+    /// the request line the row already carries, so a composable and a legacy template that share
+    /// a name are told apart.
+    ShowTemplate,
     /// Alias chips: narrow the tree to the rows that answer the alias named by the row.
     FilterByAlias,
     /// Alias chips: put the name in the clipboard.
@@ -1851,10 +1855,11 @@ impl ListDelegate for Targets {
                 )
             }
             Line::Item(slot, i) => {
-                let (label, closed, size, health, docs, group, mut aliases) = {
+                let (label, text, closed, size, health, docs, group, mut aliases) = {
                     let r = self.shown[slot].get(i)?;
                     (
                         r.label.clone(),
+                        r.text.clone(),
                         r.closed,
                         r.size,
                         r.health,
@@ -2032,6 +2037,26 @@ impl ListDelegate for Targets {
                                         menu.clone(),
                                         window,
                                         cx,
+                                    )
+                                })
+                                .occlude(true),
+                        )
+                    }
+                    (Some(menu), Folder::Templates) => {
+                        let menu = menu.clone();
+                        entry.child(
+                            inner
+                                .id(("tree-template", id as usize))
+                                .test_support()
+                                .context_menu(move |popup, _, _| {
+                                    popup.item(
+                                        PopupMenuItem::new(t!("app.targets.show_template"))
+                                            .icon(IconName::Eye)
+                                            .on_click(op_handler(
+                                                menu.clone(),
+                                                ConsoleOp::ShowTemplate,
+                                                text.clone(),
+                                            )),
                                     )
                                 })
                                 .occlude(true),
@@ -3161,6 +3186,7 @@ mod tests {
             ConsoleOp::OpenConsole,
             ConsoleOp::ToggleFields(Folder::Indices),
             ConsoleOp::ShowSettings,
+            ConsoleOp::ShowTemplate,
             ConsoleOp::FilterByAlias,
             ConsoleOp::CopyName,
         ] {

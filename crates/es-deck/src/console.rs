@@ -3502,9 +3502,109 @@ impl Console {
             ConsoleOp::CloseIndex => self.confirm_close_index(name, window, cx),
             ConsoleOp::CreateIndex => self.create_index_dialog(window, cx),
             ConsoleOp::DeleteIndex => self.confirm_delete_index(name, window, cx),
+            ConsoleOp::ShowTemplate => self.show_template(name, window, cx),
             ConsoleOp::FilterByAlias => self.set_tree_filter(&name, window, cx),
             ConsoleOp::CopyName => cx.write_to_clipboard(ClipboardItem::new_string(name)),
         }
+    }
+
+    /// Reads one index template and shows it in a read-only dialog. `request` is the row's own
+    /// request line; anything that is not a template read is refused, so a row can never turn
+    /// this into another call.
+    fn show_template(&mut self, request: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = request.strip_prefix("GET ").map(str::trim) else {
+            return;
+        };
+        if !(path.starts_with("_index_template/") || path.starts_with("_template/")) {
+            return;
+        }
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let (path, title) = (
+            path.to_string(),
+            path.rsplit('/').next().unwrap_or_default().to_string(),
+        );
+        let generation = self.generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = http
+                .send(Request {
+                    method: "GET".into(),
+                    path,
+                    body: None,
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let failure = t!("app.console.templates.could_not_read").to_string();
+                match result {
+                    Ok(response) if (200..300).contains(&response.status) => {
+                        let text = serde_json::from_str::<serde_json::Value>(&response.body)
+                            .and_then(|v| serde_json::to_string_pretty(&v))
+                            .unwrap_or(response.body);
+                        this.open_template_dialog(title, text, window, cx);
+                    }
+                    Ok(response) => {
+                        let reason = es_client::browse::error_reason(&response.body)
+                            .unwrap_or_else(|| response.body.chars().take(300).collect());
+                        this.fail(
+                            window,
+                            failure,
+                            format!("{}: {reason}", response.status),
+                            cx,
+                        );
+                    }
+                    Err(e) => this.fail(window, failure, e.reason(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_template_dialog(
+        &mut self,
+        name: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .soft_wrap(true)
+        });
+        editor.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (editor, copy) = (editor.clone(), text.clone());
+            dialog
+                .title(t!("app.console.templates.title", name = name.as_str()).to_string())
+                .w(px(720.))
+                .child(
+                    div()
+                        .h(px(420.))
+                        .child(Editor::new(&editor).bordered(false).readonly(true).h_full()),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("template-copy")
+                                .small()
+                                .label(t!("app.action.copy").to_string())
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                                }),
+                        )
+                        .child(
+                            Button::new("template-close")
+                                .small()
+                                .primary()
+                                .label(t!("app.action.close").to_string())
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                )
+        });
     }
 
     /// Puts `text` in the tree's filter field and narrows the tree to it. Setting a field's value
@@ -10595,6 +10695,60 @@ mod tests {
         })
         .unwrap();
         wait_for(cx, || close.calls() == 1);
+    }
+
+    /// A template row reads the template and shows it read-only; a request line that is not a
+    /// template read sends nothing.
+    #[gpui_kit::test]
+    fn show_template_reads_one_template_and_shows_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let read = server.mock(|when, then| {
+            when.method(GET).path("/_index_template/t1");
+            then.status(200)
+                .body(r#"{"index_templates":[{"name":"t1","index_template":{"priority":5}}]}"#);
+        });
+        let other = server.mock(|when, then| {
+            when.method(GET).path("/_cluster/settings");
+            then.status(200).body("{}");
+        });
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| {
+                this.run_tree_op(
+                    ConsoleOp::ShowTemplate,
+                    "GET _cluster/settings".into(),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(other.calls(), 0, "only template reads are sent");
+
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| {
+                this.run_tree_op(
+                    ConsoleOp::ShowTemplate,
+                    "GET _index_template/t1".into(),
+                    window,
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        wait_for(cx, || read.calls() == 1);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Template \"t1\"").is_some());
+            assert!(window.within("dialog").try_find("template-copy").is_some());
+        })
+        .unwrap();
     }
 
     /// Deleting an index asks first and names it; cancelling sends nothing and confirming sends

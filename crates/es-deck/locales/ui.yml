@@ -276,6 +276,9 @@ app:
     show_settings:
       en: Show settings
       zh-CN: 显示设置
+    show_template:
+      en: Show template
+      zh-CN: 查看模板
     open_index:
       en: Open index
       zh-CN: 打开索引
