@@ -1,12 +1,13 @@
 # 索引与别名操作
 
-日期:2026-12-07;2026-12-21 增加创建与删除索引(PRD RM2)。状态:**已实现并通过无头测试;未在真实窗口与真实集群上验证。**
+日期:2026-12-07;2026-12-21 增加创建与删除索引(PRD RM2)和模板只读详情(RM3)。状态:**已实现并通过无头测试;未在真实窗口与真实集群上验证。**
 入口是左侧树中索引行与别名行的右键菜单(`crates/es-deck/src/targets.rs` 的 `target_menu`),请求由 `crates/es-client/src/manage.rs` 发出。
 
 ## 1. 范围
 
 | 行 | 菜单项 | 请求 |
 |---|---|---|
+| 模板 | Show template | `GET _index_template/<name>` 或 `GET _template/<name>`(取行自带的请求行,只接受这两个前缀);结果以只读对话框展示格式化 JSON,可复制;不写入编辑器,双击行仍把请求放进 REST 控制台 |
 | 索引 | Show / Hide mapping | 无请求;展开或收起 mapping 字段,与行首箭头同一操作 |
 | 索引 | Add alias… | `POST _aliases` `{"actions":[{"add":{"index":…,"alias":…}}]}` |
 | 索引 | Remove alias ▸ `<name>` | `POST _aliases` `{"actions":[{"remove":{"index":…,"alias":…}}]}` |
