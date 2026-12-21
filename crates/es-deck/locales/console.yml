@@ -380,6 +380,78 @@ app:
       could_not_close:
         en: 'Could not close index'
         zh-CN: '无法关闭索引'
+      create_title:
+        en: 'Create index'
+        zh-CN: '创建索引'
+      create_name:
+        en: 'Index name'
+        zh-CN: '索引名称'
+      create_name_placeholder:
+        en: 'Index name'
+        zh-CN: '索引名称'
+      create_shards:
+        en: 'Number of primary shards'
+        zh-CN: '主分片数'
+      create_shards_placeholder:
+        en: 'Primary shards (optional)'
+        zh-CN: '主分片数（可选）'
+      create_replicas:
+        en: 'Number of replicas'
+        zh-CN: '副本数'
+      create_replicas_placeholder:
+        en: 'Replicas (optional)'
+        zh-CN: '副本数（可选）'
+      create_hint:
+        en: 'Leave the counts empty to use the cluster defaults. Mappings and other settings can be added later from the console.'
+        zh-CN: '分片数留空则使用集群默认值。映射和其他设置之后可在控制台中添加。'
+      create_button:
+        en: 'Create'
+        zh-CN: '创建'
+      created:
+        en: 'Index "%{index}" created.'
+        zh-CN: '已创建索引“%{index}”。'
+      could_not_create:
+        en: 'Could not create index'
+        zh-CN: '无法创建索引'
+      name_empty:
+        en: 'Enter a name for the index.'
+        zh-CN: '请输入索引名称。'
+      name_uppercase:
+        en: 'Index names must be lowercase.'
+        zh-CN: '索引名称必须为小写。'
+      name_forbidden:
+        en: 'An index name cannot contain "%{ch}".'
+        zh-CN: '索引名称不能包含“%{ch}”。'
+      name_leading:
+        en: 'An index name cannot start with "%{ch}".'
+        zh-CN: '索引名称不能以“%{ch}”开头。'
+      name_dots:
+        en: 'An index name cannot be "." or "..".'
+        zh-CN: '索引名称不能是“.”或“..”。'
+      name_too_long:
+        en: 'An index name cannot be longer than 255 bytes.'
+        zh-CN: '索引名称不能超过 255 字节。'
+      shards_invalid:
+        en: 'The number of primary shards must be a whole number of at least 1.'
+        zh-CN: '主分片数必须是不小于 1 的整数。'
+      replicas_invalid:
+        en: 'The number of replicas must be a whole number of at least 0.'
+        zh-CN: '副本数必须是不小于 0 的整数。'
+      delete_title:
+        en: 'Delete index "%{index}"?'
+        zh-CN: '删除索引“%{index}”？'
+      delete_detail:
+        en: 'The index and all of its documents are removed. This cannot be undone.'
+        zh-CN: '该索引及其全部文档将被删除，且无法恢复。'
+      delete_button:
+        en: 'Delete index'
+        zh-CN: '删除索引'
+      deleted:
+        en: 'Index "%{index}" deleted.'
+        zh-CN: '已删除索引“%{index}”。'
+      could_not_delete:
+        en: 'Could not delete index'
+        zh-CN: '无法删除索引'
     consoles:
       delete_title:
         en: 'Delete console "%{name}"?'

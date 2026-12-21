@@ -3500,6 +3500,8 @@ impl Console {
             }
             ConsoleOp::OpenIndex => self.open_index(name, window, cx),
             ConsoleOp::CloseIndex => self.confirm_close_index(name, window, cx),
+            ConsoleOp::CreateIndex => self.create_index_dialog(window, cx),
+            ConsoleOp::DeleteIndex => self.confirm_delete_index(name, window, cx),
             ConsoleOp::FilterByAlias => self.set_tree_filter(&name, window, cx),
             ConsoleOp::CopyName => cx.write_to_clipboard(ClipboardItem::new_string(name)),
         }
@@ -3909,6 +3911,243 @@ impl Console {
             call,
             t!("app.console.indices.closed", index = index.as_str()).to_string(),
             t!("app.console.indices.could_not_close").to_string(),
+            window,
+            cx,
+        );
+    }
+
+    /// Asks for the new index's name and, optionally, its shard and replica counts. A name or
+    /// number that cannot be used is reported and the dialog stays, so the typing is not lost.
+    fn create_index_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = |placeholder: String, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        };
+        let name = field(
+            t!("app.console.indices.create_name_placeholder").to_string(),
+            window,
+            cx,
+        );
+        let shards = field(
+            t!("app.console.indices.create_shards_placeholder").to_string(),
+            window,
+            cx,
+        );
+        let replicas = field(
+            t!("app.console.indices.create_replicas_placeholder").to_string(),
+            window,
+            cx,
+        );
+        // The dialog belongs to the connection it was opened on; a switch while it is open must
+        // not create the index on whatever cluster answers now.
+        let generation = self.generation;
+        let submit = {
+            let (name, shards, replicas) = (name.clone(), shards.clone(), replicas.clone());
+            move |console: &Entity<Self>, window: &mut Window, cx: &mut App| {
+                let (name, shards, replicas) = (
+                    name.read(cx).value().trim().to_string(),
+                    shards.read(cx).value().trim().to_string(),
+                    replicas.read(cx).value().trim().to_string(),
+                );
+                let close = console.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return true;
+                    }
+                    this.submit_create_index(&name, &shards, &replicas, window, cx)
+                });
+                if close {
+                    window.close_dialog(cx);
+                }
+            }
+        };
+        let console = cx.entity();
+        {
+            let (submit, console) = (submit.clone(), console.clone());
+            cx.subscribe_in(&name, window, move |_, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    submit(&console, window, cx);
+                }
+            })
+            .detach();
+        }
+        let focus = name.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let muted = cx.theme().muted_foreground;
+            let (name, shards, replicas) = (name.clone(), shards.clone(), replicas.clone());
+            let (submit, console) = (submit.clone(), console.clone());
+            dialog
+                .title(t!("app.console.indices.create_title").to_string())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            Input::new(&name)
+                                .aria_label(t!("app.console.indices.create_name").to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&shards).aria_label(
+                                    t!("app.console.indices.create_shards").to_string(),
+                                )))
+                                .child(div().flex_1().child(Input::new(&replicas).aria_label(
+                                    t!("app.console.indices.create_replicas").to_string(),
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(t!("app.console.indices.create_hint").to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("create-index-cancel")
+                                        .small()
+                                        .label(t!("app.console.dialogs.cancel").to_string())
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("create-index-ok")
+                                        .primary()
+                                        .small()
+                                        .label(t!("app.console.indices.create_button").to_string())
+                                        .on_click(move |_, window, cx| {
+                                            submit(&console, window, cx)
+                                        }),
+                                ),
+                        ),
+                )
+        });
+        window.defer(cx, move |window, cx| {
+            focus.update(cx, |state, cx| state.focus(window, cx))
+        });
+    }
+
+    /// Checks what the create dialog holds and sends the request. Returns whether the dialog is
+    /// done: `false` after a problem the user can fix by editing.
+    fn submit_create_index(
+        &mut self,
+        name: &str,
+        shards: &str,
+        replicas: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use es_client::manage::NameProblem;
+        let title = t!("app.console.indices.could_not_create").to_string();
+        if let Err(problem) = es_client::manage::check_index_name(name) {
+            let detail = match problem {
+                NameProblem::Empty => t!("app.console.indices.name_empty").to_string(),
+                NameProblem::Uppercase => t!("app.console.indices.name_uppercase").to_string(),
+                NameProblem::Forbidden(c) => {
+                    t!("app.console.indices.name_forbidden", ch = c.to_string()).to_string()
+                }
+                NameProblem::Leading(c) => {
+                    t!("app.console.indices.name_leading", ch = c.to_string()).to_string()
+                }
+                NameProblem::Dots => t!("app.console.indices.name_dots").to_string(),
+                NameProblem::TooLong => t!("app.console.indices.name_too_long").to_string(),
+            };
+            self.fail(window, title, detail, cx);
+            return false;
+        }
+        // Empty keeps the cluster's default; anything else must be a whole number in range.
+        let count = |text: &str, least: u32| -> Result<Option<u32>, ()> {
+            if text.is_empty() {
+                return Ok(None);
+            }
+            text.parse::<u32>()
+                .ok()
+                .filter(|n| *n >= least)
+                .map(Some)
+                .ok_or(())
+        };
+        let Ok(shard_count) = count(shards, 1) else {
+            self.fail(
+                window,
+                title,
+                t!("app.console.indices.shards_invalid").to_string(),
+                cx,
+            );
+            return false;
+        };
+        let Ok(replica_count) = count(replicas, 0) else {
+            self.fail(
+                window,
+                title,
+                t!("app.console.indices.replicas_invalid").to_string(),
+                cx,
+            );
+            return false;
+        };
+        self.create_index(name.to_string(), shard_count, replica_count, window, cx);
+        true
+    }
+
+    fn create_index(
+        &mut self,
+        index: String,
+        shards: Option<u32>,
+        replicas: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let target = index.clone();
+        let call =
+            async move { es_client::manage::create_index(&http, &target, shards, replicas).await };
+        self.apply_write(
+            call,
+            t!("app.console.indices.created", index = index.as_str()).to_string(),
+            t!("app.console.indices.could_not_create").to_string(),
+            window,
+            cx,
+        );
+    }
+
+    /// Deleting an index removes its documents for good, so it always asks first and names the
+    /// index; only the confirm button sends the request.
+    fn confirm_delete_index(&mut self, index: String, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity();
+        let generation = self.generation;
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, index) = (this.clone(), index.clone());
+            alert
+                .title(t!("app.console.indices.delete_title", index = index.as_str()).to_string())
+                .description(t!("app.console.indices.delete_detail").to_string())
+                .ok_text(t!("app.console.indices.delete_button").to_string())
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            this.delete_index(index.clone(), window, cx);
+                        }
+                    });
+                    true
+                })
+        });
+    }
+
+    fn delete_index(&mut self, index: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let target = index.clone();
+        let call = async move { es_client::manage::delete_index(&http, &target).await };
+        self.apply_write(
+            call,
+            t!("app.console.indices.deleted", index = index.as_str()).to_string(),
+            t!("app.console.indices.could_not_delete").to_string(),
             window,
             cx,
         );
@@ -10137,9 +10376,11 @@ mod tests {
             assert_eq!(menu.find(6usize).label(), Some("Add alias…"));
             assert_eq!(menu.find(7usize).label(), Some("Remove alias"));
             assert_eq!(menu.find(9usize).label(), Some("Close index…"));
+            assert_eq!(menu.find(10usize).label(), Some("Delete index…"));
             // An enabled item reports no disabled state at all.
             assert_ne!(menu.find(6usize).disabled(), Some(true));
             assert_ne!(menu.find(9usize).disabled(), Some(true));
+            assert_ne!(menu.find(10usize).disabled(), Some(true));
         })
         .unwrap();
     }
@@ -10195,6 +10436,7 @@ mod tests {
             assert_eq!(menu.find(6usize).disabled(), Some(true));
             assert_eq!(menu.find(7usize).disabled(), Some(true));
             assert_eq!(menu.find(9usize).disabled(), Some(true));
+            assert_eq!(menu.find(10usize).disabled(), Some(true));
         })
         .unwrap();
     }
@@ -10207,10 +10449,17 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             console.update(cx, |this, cx| {
                 this.toggle_readonly(cx);
-                this.run_tree_op(ConsoleOp::CloseIndex, "logs".into(), window, cx);
-                assert!(this.readonly);
-                let notice = this.notice.clone().unwrap_or_default();
-                assert!(notice.contains("Read-only"), "{notice}");
+                for op in [
+                    ConsoleOp::CloseIndex,
+                    ConsoleOp::CreateIndex,
+                    ConsoleOp::DeleteIndex,
+                ] {
+                    this.notice = None;
+                    this.run_tree_op(op, "logs".into(), window, cx);
+                    assert!(this.readonly);
+                    let notice = this.notice.clone().unwrap_or_default();
+                    assert!(notice.contains("Read-only"), "{notice}");
+                }
             });
         })
         .unwrap();
@@ -10346,6 +10595,178 @@ mod tests {
         })
         .unwrap();
         wait_for(cx, || close.calls() == 1);
+    }
+
+    /// Deleting an index asks first and names it; cancelling sends nothing and confirming sends
+    /// one DELETE for exactly that index.
+    #[gpui_kit::test]
+    fn deleting_an_index_asks_first_and_then_sends_the_delete(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let delete = server.mock(|when, then| {
+            when.method(DELETE).path("/logs-1");
+            then.status(200).body(r#"{"acknowledged":true}"#);
+        });
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+
+        let ask = |window: &mut Window, cx: &mut App| {
+            console.update(cx, |this, cx| {
+                this.run_tree_op(ConsoleOp::DeleteIndex, "logs-1".into(), window, cx)
+            });
+        };
+        cx.update_window(window, |_, window, cx| ask(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Delete index \"logs-1\"?")
+                    .is_some()
+            );
+            window.within("dialog").click("cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(delete.calls(), 0, "cancel sends nothing");
+
+        cx.update_window(window, |_, window, cx| ask(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("dialog").click("ok", cx);
+        })
+        .unwrap();
+        wait_for(cx, || delete.calls() == 1);
+    }
+
+    /// The Indices heading offers Create index from a button and from its right-click menu; both
+    /// are greyed out in read-only mode.
+    #[gpui_kit::test]
+    fn the_indices_heading_offers_to_create_an_index(cx: &mut TestAppContext) {
+        let (window, console, _targets, _filter) = console_and_tree(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.right_click(("tree-folder-row", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            assert_eq!(menu.find(0usize).label(), Some("Create index…"));
+            assert_ne!(menu.find(0usize).disabled(), Some(true));
+        })
+        .unwrap();
+
+        // The button opens the dialog; Cancel leaves without a request.
+        cx.update_window(window, |_, window, cx| {
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_none(), "the menu closed");
+            window.click(("tree-create-index", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Create index").is_some());
+            window.within("dialog").click("create-index-cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update(|cx| console.update(cx, |this, cx| this.toggle_readonly(cx)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(("tree-folder-row", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let menu = window.within("popup-menu");
+            assert_eq!(menu.find(0usize).disabled(), Some(true));
+        })
+        .unwrap();
+    }
+
+    /// An unusable name or count is explained and nothing is sent; a usable one sends one PUT with
+    /// only the settings that were typed.
+    #[gpui_kit::test]
+    fn creating_an_index_checks_the_input_and_then_puts_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let bare = server.mock(|when, then| {
+            when.method(PUT).path("/logs-2").body("");
+            then.status(200).body(r#"{"acknowledged":true}"#);
+        });
+        let sized = server.mock(|when, then| {
+            when.method(PUT)
+                .path("/logs-3")
+                .json_body(serde_json::json!({
+                    "settings": { "number_of_shards": 2, "number_of_replicas": 1 },
+                }));
+            then.status(200).body(r#"{"acknowledged":true}"#);
+        });
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+
+        // Each of these stays in the dialog (`false`) and reaches no cluster.
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| {
+                for (name, shards, replicas) in [
+                    ("", "", ""),
+                    ("Logs", "", ""),
+                    ("a b", "", ""),
+                    ("logs", "0", ""),
+                    ("logs", "x", ""),
+                    ("logs", "", "-1"),
+                ] {
+                    assert!(
+                        !this.submit_create_index(name, shards, replicas, window, cx),
+                        "{name:?} {shards:?} {replicas:?}"
+                    );
+                }
+                assert!(this.submit_create_index("logs-2", "", "", window, cx));
+                assert!(this.submit_create_index("logs-3", "2", "1", window, cx));
+            });
+        })
+        .unwrap();
+        wait_for(cx, || bare.calls() == 1 && sized.calls() == 1);
+    }
+
+    /// The dialog's Create button with an empty name keeps the dialog open.
+    #[gpui_kit::test]
+    fn the_create_dialog_stays_open_until_the_name_is_usable(cx: &mut TestAppContext) {
+        let (window, console) = console_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            console.update(cx, |this, cx| {
+                this.run_tree_op(ConsoleOp::CreateIndex, String::new(), window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("dialog").click("create-index-ok", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("dialog").is_some(), "the dialog stays");
+        })
+        .unwrap();
     }
 
     /// The last tab has nothing to its right, so that command is unavailable there.

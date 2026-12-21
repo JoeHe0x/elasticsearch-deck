@@ -112,6 +112,10 @@ pub enum ConsoleOp {
     OpenIndex,
     /// Index rows only; the console asks before sending it.
     CloseIndex,
+    /// The Indices heading: create an index, named in a dialog. The row name is empty.
+    CreateIndex,
+    /// Index rows only; the console asks before sending it, because the documents go with it.
+    DeleteIndex,
     /// Alias chips: narrow the tree to the rows that answer the alias named by the row.
     FilterByAlias,
     /// Alias chips: put the name in the clipboard.
@@ -129,6 +133,8 @@ impl ConsoleOp {
                 | Self::RemoveAliasEverywhere
                 | Self::OpenIndex
                 | Self::CloseIndex
+                | Self::CreateIndex
+                | Self::DeleteIndex
         )
     }
 }
@@ -1578,12 +1584,16 @@ fn target_menu(
         );
     }
     popup = popup.separator();
-    if closed {
+    let popup = if closed {
         popup.item(
             PopupMenuItem::new(t!("app.targets.open_index"))
                 .icon(IconName::LockOpen)
                 .disabled(!writes_allowed)
-                .on_click(op_handler(menu, ConsoleOp::OpenIndex, label)),
+                .on_click(op_handler(
+                    menu.clone(),
+                    ConsoleOp::OpenIndex,
+                    label.clone(),
+                )),
         )
     } else {
         popup.item(
@@ -1591,9 +1601,30 @@ fn target_menu(
                 .icon(IconName::Lock)
                 .danger()
                 .disabled(!writes_allowed)
-                .on_click(op_handler(menu, ConsoleOp::CloseIndex, label)),
+                .on_click(op_handler(
+                    menu.clone(),
+                    ConsoleOp::CloseIndex,
+                    label.clone(),
+                )),
         )
-    }
+    };
+    popup.item(
+        PopupMenuItem::new(t!("app.targets.delete_index"))
+            .icon(IconName::Trash)
+            .danger()
+            .disabled(!writes_allowed)
+            .on_click(op_handler(menu, ConsoleOp::DeleteIndex, label)),
+    )
+}
+
+/// The right-click menu of the Indices heading: the one place an index can be created from.
+fn indices_heading_menu(popup: PopupMenu, writes_allowed: bool, menu: ConsoleMenu) -> PopupMenu {
+    popup.item(
+        PopupMenuItem::new(t!("app.targets.create_index"))
+            .icon(IconName::Plus)
+            .disabled(!writes_allowed)
+            .on_click(op_handler(menu, ConsoleOp::CreateIndex, String::new())),
+    )
 }
 
 impl ListDelegate for Targets {
@@ -1717,38 +1748,86 @@ impl ListDelegate for Targets {
                 // folder icon in front of `Indices` made the tree read as a file explorer. The
                 // label is small, upper case and dark, so the group is easy to find without
                 // competing with the rows under it.
-                item(("tree-folder", slot)).child(
-                    row()
-                        .relative()
-                        // A hairline between one group and the one above it. Every row of the
-                        // list has to keep one height, so the gap cannot be extra padding.
-                        .children((ix.row > 0).then(|| {
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_2()
-                                .right_2()
-                                .h(px(1.))
-                                .bg(divider)
-                        }))
-                        .child(chevron)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child(FOLDERS[slot].title().to_uppercase()),
-                        )
-                        .children((!empty).then(|| {
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(self.folder_count(slot))
-                        })),
-                )
+                let heading = row()
+                    .relative()
+                    // A hairline between one group and the one above it. Every row of the
+                    // list has to keep one height, so the gap cannot be extra padding.
+                    .children((ix.row > 0).then(|| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_2()
+                            .right_2()
+                            .h(px(1.))
+                            .bg(divider)
+                    }))
+                    .child(chevron)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(FOLDERS[slot].title().to_uppercase()),
+                    )
+                    .children((!empty).then(|| {
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(self.folder_count(slot))
+                    }));
+                // Only the Indices heading creates anything: a button for finding it and the same
+                // command in the right-click menu.
+                let heading = match (&self.menu, FOLDERS[slot]) {
+                    (Some(menu), Folder::Indices) => {
+                        let writes_allowed = self.writes_allowed;
+                        let (button_menu, menu) = (menu.clone(), menu.clone());
+                        let create = div()
+                            .id(("tree-create-index", slot))
+                            .test_support()
+                            .role(Role::Button)
+                            .aria_label(t!("app.targets.create_index").to_string())
+                            .flex_none()
+                            .size_4()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(radius)
+                            .child(tree_icon(IconName::Plus).text_color(muted));
+                        let create = if writes_allowed {
+                            create
+                                .cursor_pointer()
+                                .hover(|hover| hover.bg(muted.opacity(0.15)))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(SharedString::from(
+                                        t!("app.targets.create_index").to_string(),
+                                    ))
+                                    .build(window, cx)
+                                })
+                                .on_click(move |_, window, cx| {
+                                    // The button is its own control: the heading under it
+                                    // would otherwise fold the group.
+                                    cx.stop_propagation();
+                                    button_menu(ConsoleOp::CreateIndex, String::new(), window, cx);
+                                })
+                        } else {
+                            create.opacity(0.4)
+                        };
+                        heading
+                            .child(create)
+                            .id(("tree-folder-row", slot))
+                            .test_support()
+                            .context_menu(move |popup, _, _| {
+                                indices_heading_menu(popup, writes_allowed, menu.clone())
+                            })
+                            .occlude(true)
+                            .into_any_element()
+                    }
+                    _ => heading.into_any_element(),
+                };
+                item(("tree-folder", slot)).child(heading)
             }
             Line::Closed(slot) => {
                 let open = self.is_closed_open();
@@ -3070,6 +3149,8 @@ mod tests {
             ConsoleOp::RemoveAliasEverywhere,
             ConsoleOp::OpenIndex,
             ConsoleOp::CloseIndex,
+            ConsoleOp::CreateIndex,
+            ConsoleOp::DeleteIndex,
         ] {
             assert!(op.is_write(), "{op:?}");
         }
