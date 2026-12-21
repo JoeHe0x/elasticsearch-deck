@@ -120,6 +120,12 @@ pub enum ConsoleOp {
     /// the request line the row already carries, so a composable and a legacy template that share
     /// a name are told apart.
     ShowTemplate,
+    /// Task rows only: read the task and show it in a read-only dialog. The row name is the
+    /// row's request line.
+    ShowTask,
+    /// Task rows only: ask the cluster to cancel the task. The row name is the request line; the
+    /// console asks first.
+    CancelTask,
     /// Alias chips: narrow the tree to the rows that answer the alias named by the row.
     FilterByAlias,
     /// Alias chips: put the name in the clipboard.
@@ -139,6 +145,7 @@ impl ConsoleOp {
                 | Self::CloseIndex
                 | Self::CreateIndex
                 | Self::DeleteIndex
+                | Self::CancelTask
         )
     }
 }
@@ -2062,6 +2069,39 @@ impl ListDelegate for Targets {
                                 .occlude(true),
                         )
                     }
+                    (Some(menu), Folder::Tasks) => {
+                        let menu = menu.clone();
+                        entry.child(
+                            inner
+                                .id(("tree-task", id as usize))
+                                .test_support()
+                                .context_menu(move |popup, _, _| {
+                                    popup
+                                        .item(
+                                            PopupMenuItem::new(t!("app.targets.show_task"))
+                                                .icon(IconName::Eye)
+                                                .on_click(op_handler(
+                                                    menu.clone(),
+                                                    ConsoleOp::ShowTask,
+                                                    text.clone(),
+                                                )),
+                                        )
+                                        .separator()
+                                        .item(
+                                            PopupMenuItem::new(t!("app.targets.cancel_task"))
+                                                .icon(IconName::Trash)
+                                                .danger()
+                                                .disabled(!writes_allowed)
+                                                .on_click(op_handler(
+                                                    menu.clone(),
+                                                    ConsoleOp::CancelTask,
+                                                    text.clone(),
+                                                )),
+                                        )
+                                })
+                                .occlude(true),
+                        )
+                    }
                     (Some(menu), Folder::Consoles) if label != es_client::saved::AUTO_CONSOLE => {
                         let menu = menu.clone();
                         entry.child(
@@ -3176,6 +3216,7 @@ mod tests {
             ConsoleOp::CloseIndex,
             ConsoleOp::CreateIndex,
             ConsoleOp::DeleteIndex,
+            ConsoleOp::CancelTask,
         ] {
             assert!(op.is_write(), "{op:?}");
         }
@@ -3187,6 +3228,7 @@ mod tests {
             ConsoleOp::ToggleFields(Folder::Indices),
             ConsoleOp::ShowSettings,
             ConsoleOp::ShowTemplate,
+            ConsoleOp::ShowTask,
             ConsoleOp::FilterByAlias,
             ConsoleOp::CopyName,
         ] {

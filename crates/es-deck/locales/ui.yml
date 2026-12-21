@@ -279,6 +279,12 @@ app:
     show_template:
       en: Show template
       zh-CN: 查看模板
+    show_task:
+      en: Show task
+      zh-CN: 查看任务
+    cancel_task:
+      en: Cancel task…
+      zh-CN: 取消任务…
     open_index:
       en: Open index
       zh-CN: 打开索引

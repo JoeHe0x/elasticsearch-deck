@@ -365,6 +365,28 @@ app:
       could_not_read:
         en: 'Could not read the template'
         zh-CN: '无法读取模板'
+    tasks:
+      title:
+        en: 'Task "%{id}"'
+        zh-CN: '任务“%{id}”'
+      could_not_read:
+        en: 'Could not read the task'
+        zh-CN: '无法读取任务'
+      cancel_title:
+        en: 'Cancel task "%{id}"?'
+        zh-CN: '取消任务“%{id}”?'
+      cancel_detail:
+        en: 'The cluster stops the work this task is doing, and what it had finished is not rolled back. Only tasks that report themselves as cancellable can be cancelled, and a cancelled task may keep running for a while.'
+        zh-CN: '集群会停止该任务正在做的工作,已完成的部分不会回滚。只有标明可取消的任务才能取消,取消后任务可能还会运行一段时间。'
+      cancel_button:
+        en: 'Cancel task'
+        zh-CN: '取消任务'
+      cancelled:
+        en: 'Cancellation of task "%{id}" requested.'
+        zh-CN: '已请求取消任务“%{id}”。'
+      could_not_cancel:
+        en: 'Could not cancel the task'
+        zh-CN: '无法取消任务'
     indices:
       opened:
         en: 'Index "%{index}" is open.'

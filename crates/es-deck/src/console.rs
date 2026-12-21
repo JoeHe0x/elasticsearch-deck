@@ -3502,20 +3502,33 @@ impl Console {
             ConsoleOp::CloseIndex => self.confirm_close_index(name, window, cx),
             ConsoleOp::CreateIndex => self.create_index_dialog(window, cx),
             ConsoleOp::DeleteIndex => self.confirm_delete_index(name, window, cx),
-            ConsoleOp::ShowTemplate => self.show_template(name, window, cx),
+            ConsoleOp::ShowTemplate => self.show_catalog_json(name, false, window, cx),
+            ConsoleOp::ShowTask => self.show_catalog_json(name, true, window, cx),
+            ConsoleOp::CancelTask => self.confirm_cancel_task(name, window, cx),
             ConsoleOp::FilterByAlias => self.set_tree_filter(&name, window, cx),
             ConsoleOp::CopyName => cx.write_to_clipboard(ClipboardItem::new_string(name)),
         }
     }
 
-    /// Reads one index template and shows it in a read-only dialog. `request` is the row's own
-    /// request line; anything that is not a template read is refused, so a row can never turn
-    /// this into another call.
-    fn show_template(&mut self, request: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Reads one index template or task and shows it in a read-only dialog. `request` is the
+    /// row's own request line; anything that is not a read of that kind is refused, so a row can
+    /// never turn this into another call.
+    fn show_catalog_json(
+        &mut self,
+        request: String,
+        task: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = request.strip_prefix("GET ").map(str::trim) else {
             return;
         };
-        if !(path.starts_with("_index_template/") || path.starts_with("_template/")) {
+        let allowed: &[&str] = if task {
+            &["_tasks/"]
+        } else {
+            &["_index_template/", "_template/"]
+        };
+        if !allowed.iter().any(|prefix| path.starts_with(prefix)) {
             return;
         }
         let Some(http) = self.http.clone() else {
@@ -3538,13 +3551,17 @@ impl Console {
                 if this.generation != generation {
                     return;
                 }
-                let failure = t!("app.console.templates.could_not_read").to_string();
+                let failure = if task {
+                    t!("app.console.tasks.could_not_read").to_string()
+                } else {
+                    t!("app.console.templates.could_not_read").to_string()
+                };
                 match result {
                     Ok(response) if (200..300).contains(&response.status) => {
                         let text = serde_json::from_str::<serde_json::Value>(&response.body)
                             .and_then(|v| serde_json::to_string_pretty(&v))
                             .unwrap_or(response.body);
-                        this.open_template_dialog(title, text, window, cx);
+                        this.open_json_dialog(title, text, task, window, cx);
                     }
                     Ok(response) => {
                         let reason = es_client::browse::error_reason(&response.body)
@@ -3563,10 +3580,11 @@ impl Console {
         .detach();
     }
 
-    fn open_template_dialog(
+    fn open_json_dialog(
         &mut self,
         name: String,
         text: String,
+        task: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3579,7 +3597,11 @@ impl Console {
         window.open_dialog(cx, move |dialog, _, _| {
             let (editor, copy) = (editor.clone(), text.clone());
             dialog
-                .title(t!("app.console.templates.title", name = name.as_str()).to_string())
+                .title(if task {
+                    t!("app.console.tasks.title", id = name.as_str()).to_string()
+                } else {
+                    t!("app.console.templates.title", name = name.as_str()).to_string()
+                })
                 .w(px(720.))
                 .child(
                     div()
@@ -3605,6 +3627,56 @@ impl Console {
                         ),
                 )
         });
+    }
+
+    /// Asks before cancelling the task a row names; only the confirm button sends the request.
+    fn confirm_cancel_task(
+        &mut self,
+        request: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = request
+            .strip_prefix("GET _tasks/")
+            .filter(|id| es_client::manage::is_task_id(id))
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let this = cx.entity();
+        let generation = self.generation;
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, id) = (this.clone(), id.clone());
+            alert
+                .title(t!("app.console.tasks.cancel_title", id = id.as_str()).to_string())
+                .description(t!("app.console.tasks.cancel_detail").to_string())
+                .ok_text(t!("app.console.tasks.cancel_button").to_string())
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            this.cancel_task(id.clone(), window, cx);
+                        }
+                    });
+                    true
+                })
+        });
+    }
+
+    fn cancel_task(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let target = id.clone();
+        let call = async move { es_client::manage::cancel_task(&http, &target).await };
+        self.apply_write(
+            call,
+            t!("app.console.tasks.cancelled", id = id.as_str()).to_string(),
+            t!("app.console.tasks.could_not_cancel").to_string(),
+            window,
+            cx,
+        );
     }
 
     /// Puts `text` in the tree's filter field and narrows the tree to it. Setting a field's value
@@ -10553,6 +10625,7 @@ mod tests {
                     ConsoleOp::CloseIndex,
                     ConsoleOp::CreateIndex,
                     ConsoleOp::DeleteIndex,
+                    ConsoleOp::CancelTask,
                 ] {
                     this.notice = None;
                     this.run_tree_op(op, "logs".into(), window, cx);
@@ -10749,6 +10822,79 @@ mod tests {
             assert!(window.within("dialog").try_find("template-copy").is_some());
         })
         .unwrap();
+    }
+
+    /// A task row reads the task read-only; cancelling asks first, names the task, and sends one
+    /// POST for exactly that task only after confirming. Anything but one task id sends nothing.
+    #[gpui_kit::test]
+    fn a_task_can_be_read_and_cancelled_after_confirming(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let read = server.mock(|when, then| {
+            when.method(GET).path("/_tasks/n1:42");
+            then.status(200)
+                .body(r#"{"completed":false,"task":{"id":42,"cancellable":true}}"#);
+        });
+        let cancel = server.mock(|when, then| {
+            when.method(POST).path("/_tasks/n1:42/_cancel");
+            then.status(200).body(r#"{"nodes":{}}"#);
+        });
+        let wide = server.mock(|when, then| {
+            when.method(POST).path("/_tasks/_cancel");
+            then.status(200).body("{}");
+        });
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+        let run = |cx: &mut TestAppContext, op: ConsoleOp, row: &str| {
+            let row = row.to_string();
+            cx.update_window(window, |_, window, cx| {
+                console.update(cx, |this, cx| this.run_tree_op(op, row, window, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+
+        run(cx, ConsoleOp::ShowTask, "GET _tasks/n1:42");
+        wait_for(cx, || read.calls() == 1);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Task \"n1:42\"").is_some());
+            window.within("dialog").click("template-close", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        run(cx, ConsoleOp::CancelTask, "GET _tasks");
+        run(cx, ConsoleOp::CancelTask, "GET _tasks/n1:1,n2:2");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("dialog").is_none(),
+                "no dialog for a wide id"
+            );
+        })
+        .unwrap();
+
+        run(cx, ConsoleOp::CancelTask, "GET _tasks/n1:42");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Cancel task \"n1:42\"?").is_some());
+            window.within("dialog").click("cancel", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cancel.calls(), 0, "declining sends nothing");
+
+        run(cx, ConsoleOp::CancelTask, "GET _tasks/n1:42");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("dialog").click("ok", cx);
+        })
+        .unwrap();
+        wait_for(cx, || cancel.calls() == 1);
+        assert_eq!(wide.calls(), 0);
     }
 
     /// Deleting an index asks first and names it; cancelling sends nothing and confirming sends
