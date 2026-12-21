@@ -704,6 +704,57 @@ app:
     draft_hint:
       en: "Edit the JSON, then press Submit to add it to \"%{target}\"."
       zh-CN: "编辑 JSON，然后点击提交将其添加到“%{target}”。"
+    draft_id_placeholder:
+      en: _id (optional; leave empty to let Elasticsearch assign one)
+      zh-CN: _id（可选；留空则由 Elasticsearch 分配）
+    draft_id_aria:
+      en: Document _id
+      zh-CN: 文档 _id
+    draft_id_hint:
+      en: A typed _id is created only if it does not exist yet; an existing document is never replaced.
+      zh-CN: 指定的 _id 只会在它不存在时创建；不会替换已有文档。
+    open_id:
+      en: Open by _id
+      zh-CN: 按 _id 打开
+    open_id_tooltip:
+      en: Look up one document by its _id
+      zh-CN: 按 _id 查找单个文档
+    open_id_title:
+      en: "Open a document in \"%{target}\""
+      zh-CN: "在“%{target}”中打开文档"
+    open_id_placeholder:
+      en: The document's _id
+      zh-CN: 文档的 _id
+    open_id_aria:
+      en: Document _id to open
+      zh-CN: 要打开的文档 _id
+    open_id_button:
+      en: Open
+      zh-CN: 打开
+    id_has_quote:
+      en: An _id that contains a double quote cannot be looked up here.
+      zh-CN: 含有双引号的 _id 无法在此查找。
+    edit_document:
+      en: Edit the whole document
+      zh-CN: 编辑整篇文档
+    document_title:
+      en: "Document · %{id}"
+      zh-CN: "文档 · %{id}"
+    document_hint_edit:
+      en: "Edit the JSON of document \"%{id}\". Stage change queues a whole-document replace; Submit asks before writing."
+      zh-CN: "编辑文档“%{id}”的 JSON。暂存更改会加入整篇文档替换；提交时会先询问再写入。"
+    document_hint_readonly:
+      en: Read-only mode is on, so the document can be read but not changed.
+      zh-CN: 只读模式已开启，文档只能查看，不能修改。
+    no_source_edit:
+      en: This hit has no _source, so the document cannot be edited.
+      zh-CN: 该命中没有 _source，无法编辑文档。
+    document_not_object:
+      en: The document must be a JSON object.
+      zh-CN: 文档必须是 JSON 对象。
+    invalid_document_json:
+      en: "The document is not valid JSON: %{error}"
+      zh-CN: "文档不是有效的 JSON：%{error}"
     summary_of:
       en: " of %{total}"
       zh-CN: "，共 %{total} 条"

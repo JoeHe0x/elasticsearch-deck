@@ -15,7 +15,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{
-    Editor, EditorState, InputEvent, TextDecoration, TextDecorationCollection,
+    Editor, EditorState, Input, InputEvent, InputState, TextDecoration, TextDecorationCollection,
 };
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::notification::Notification;
@@ -85,11 +85,23 @@ struct CellEdit {
     source: serde_json::Map<String, serde_json::Value>,
 }
 
+/// The whole-document dialog: the document's `_source` as editable JSON. Staging it queues one
+/// whole-document replace, exactly like a cell edit does.
+struct DocEdit {
+    /// `(_index, _id)` of the document being edited.
+    key: (String, String),
+    editor: Entity<EditorState>,
+    /// Keeps the editor's syntax colors alive for as long as the dialog reads them.
+    _paint: Paint,
+}
+
 pub struct DataBrowser {
     client: Arc<Client>,
     meta: Option<ClusterMeta>,
     target: String,
     filter: Entity<EditorState>,
+    /// The filter box's syntax colors, kept so text set from code is painted like typed text.
+    filter_colors: TextDecorationCollection,
     /// The filter in effect; the box may hold text that was not applied yet.
     applied: String,
     /// Zero-based.
@@ -116,6 +128,12 @@ pub struct DataBrowser {
     edits: BTreeMap<(String, String), serde_json::Value>,
     /// The cell preview dialog, while it is open.
     cell: Option<CellEdit>,
+    /// The whole-document dialog, while it is open.
+    document: Option<DocEdit>,
+    /// The optional `_id` of the new document. Empty lets Elasticsearch assign one.
+    draft_id: Entity<InputState>,
+    /// Set by "open by _id": once the lookup arrives, its only hit opens in the side panel.
+    open_hit: bool,
     /// The row whose whole document the side panel shows.
     detail: Option<usize>,
     /// The panel that just closed, drawn while its exit transition runs. It holds the content
@@ -209,6 +227,7 @@ impl DataBrowser {
         let colors = filter.update(cx, |state, cx| {
             state.create_decorations_collection(Vec::new(), cx)
         });
+        let filter_colors = colors.clone();
         cx.subscribe_in(
             &filter,
             window,
@@ -240,6 +259,10 @@ impl DataBrowser {
                 .soft_wrap(true)
         });
         let doc_paint = Paint::new(&doc_view, true, cx);
+        let draft_id = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("app.browse.draft_id_placeholder").to_string())
+        });
         let mut this = Self {
             client,
             meta,
@@ -247,6 +270,7 @@ impl DataBrowser {
             doc_view,
             doc_paint,
             filter,
+            filter_colors,
             applied: String::new(),
             page: 0,
             size: DEFAULT_SIZE,
@@ -263,6 +287,9 @@ impl DataBrowser {
             draft: None,
             edits: BTreeMap::new(),
             cell: None,
+            document: None,
+            draft_id,
+            open_hit: false,
             state: State::Loading,
             load: None,
             write: None,
@@ -356,13 +383,21 @@ impl DataBrowser {
                             took,
                             server_ms,
                         };
+                        // An id lookup answers with the document itself: show it.
+                        if std::mem::take(&mut this.open_hit) && rows > 0 {
+                            this.show_detail(0, window, cx);
+                        }
                     }
                     (Ok(r), _) => {
+                        this.open_hit = false;
                         let reason = browse::error_reason(&r.body)
                             .unwrap_or_else(|| r.body.chars().take(300).collect());
                         this.fail(format!("{}: {reason}", r.status), window, cx);
                     }
-                    (Err(e), _) => this.fail(transport_failure(&base, &e), window, cx),
+                    (Err(e), _) => {
+                        this.open_hit = false;
+                        this.fail(transport_failure(&base, &e), window, cx)
+                    }
                 }
                 cx.notify();
             });
@@ -414,7 +449,7 @@ impl DataBrowser {
         cx.subscribe_in(
             &table,
             window,
-            |this, table, ev: &TableEvent, window, cx| {
+            |this, _table, ev: &TableEvent, window, cx| {
                 match ev {
                     // Only the row-number column opens the document; selecting a field cell
                     // leaves the side panel as it is.
@@ -425,20 +460,7 @@ impl DataBrowser {
                         if this.detail == Some(row) {
                             return;
                         }
-                        // A new selection replaces whatever was fading out.
-                        this.closing = None;
-                        this.detail = Some(row);
-                        let text = table
-                            .read(cx)
-                            .delegate()
-                            .doc(row)
-                            .unwrap_or_default()
-                            .to_string();
-                        // `set_value` emits no change event, so the colors are refreshed by hand.
-                        this.doc_view
-                            .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
-                        this.doc_paint.refresh(&text, cx);
-                        cx.notify();
+                        this.show_detail(row, window, cx);
                     }
                     // A double click on a field cell opens its full value.
                     TableEvent::DoubleClickedCell(row, col) => {
@@ -450,6 +472,27 @@ impl DataBrowser {
         )
         .detach();
         self.table = Some(table);
+        cx.notify();
+    }
+
+    /// Shows the whole document of `row` in the side panel.
+    fn show_detail(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(table) = self.table.as_ref() else {
+            return;
+        };
+        let text = table
+            .read(cx)
+            .delegate()
+            .doc(row)
+            .unwrap_or_default()
+            .to_string();
+        // A new selection replaces whatever was fading out.
+        self.closing = None;
+        self.detail = Some(row);
+        // `set_value` emits no change event, so the colors are refreshed by hand.
+        self.doc_view
+            .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        self.doc_paint.refresh(&text, cx);
         cx.notify();
     }
 
@@ -590,6 +633,8 @@ impl DataBrowser {
         // Braces only: submitting an untouched draft creates an empty document, which is legal
         // but rarely intended, while the user still sees where to type.
         draft.update(cx, |state, cx| state.set_value("{\n  \n}", window, cx));
+        self.draft_id
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.draft = Some(draft);
         self.detail = None;
         self.closing = None;
@@ -853,6 +898,263 @@ impl DataBrowser {
         true
     }
 
+    /// Looks a document up by `_id`: puts `_id : "<id>"` in the filter box, which the filter turns
+    /// into an `ids` query, and opens the hit in the side panel when it arrives. Going through the
+    /// filter keeps one read path, so an alias or a wildcard target works the same way.
+    fn find_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        // The filter's quoted form has no escape for a quote, so such an id cannot be expressed.
+        if id.contains('"') {
+            self.notice(t!("app.browse.id_has_quote").to_string(), window, cx);
+            return;
+        }
+        let text = format!("_id : \"{id}\"");
+        self.filter
+            .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        paint_filter(&self.filter_colors, &text, cx);
+        self.applied = text;
+        self.page = 0;
+        self.open_hit = true;
+        self.load(window, cx);
+    }
+
+    /// Asks for an `_id`, then looks the document up. Enter does what the button does.
+    fn open_id_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("app.browse.open_id_placeholder").to_string())
+        });
+        let browser = cx.entity();
+        cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let id = input.read(cx).value().to_string();
+                    window.close_dialog(cx);
+                    this.find_id(&id, window, cx);
+                }
+            },
+        )
+        .detach();
+        let focus = input.clone();
+        let target = self.target.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (input, browser) = (input.clone(), browser.clone());
+            dialog
+                .title(t!("app.browse.open_id_title", target = target.as_str()).to_string())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            Input::new(&input)
+                                .aria_label(t!("app.browse.open_id_aria").to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("open-id-cancel")
+                                        .small()
+                                        .label(t!("app.console.dialogs.cancel").to_string())
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("open-id-ok")
+                                        .primary()
+                                        .small()
+                                        .label(t!("app.browse.open_id_button").to_string())
+                                        .on_click(move |_, window, cx| {
+                                            let id = input.read(cx).value().to_string();
+                                            window.close_dialog(cx);
+                                            browser.update(cx, |this, cx| {
+                                                this.find_id(&id, window, cx)
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+        });
+        window.defer(cx, move |window, cx| {
+            focus.update(cx, |state, cx| state.focus(window, cx))
+        });
+    }
+
+    /// Opens the selected document's whole `_source` as editable JSON. Stage turns it into one
+    /// whole-document replace, sent only by Submit after its confirmation.
+    fn open_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.detail else {
+            return;
+        };
+        let Some(doc) = self
+            .hits
+            .as_ref()
+            .and_then(|hits| hits.docs.get(row))
+            .cloned()
+        else {
+            return;
+        };
+        let Ok(hit) = serde_json::from_str::<serde_json::Value>(&doc) else {
+            return;
+        };
+        let (Some(index), Some(id)) = (
+            hit.get("_index").and_then(|v| v.as_str()),
+            hit.get("_id").and_then(|v| v.as_str()),
+        ) else {
+            self.notice(t!("app.browse.no_id_edit").to_string(), window, cx);
+            return;
+        };
+        let key = (index.to_string(), id.to_string());
+        // A staged edit is shown, so a second edit builds on the first instead of undoing it.
+        let source = match self.edits.get(&key) {
+            Some(staged) => staged.clone(),
+            None => match hit.get("_source") {
+                Some(source) => source.clone(),
+                None => {
+                    self.notice(t!("app.browse.no_source_edit").to_string(), window, cx);
+                    return;
+                }
+            },
+        };
+        let text = serde_json::to_string_pretty(&source).unwrap_or_default();
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .soft_wrap(true)
+                .undo_group_interval(UNDO_GROUP_INTERVAL)
+        });
+        editor.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        let paint = Paint::new(&editor, true, cx);
+        paint.refresh(&text, cx);
+        self.document = Some(DocEdit {
+            key: key.clone(),
+            editor: editor.clone(),
+            _paint: paint,
+        });
+
+        let locked = self.readonly;
+        let hint = if locked {
+            t!("app.browse.document_hint_readonly").to_string()
+        } else {
+            t!("app.browse.document_hint_edit", id = key.1.as_str()).to_string()
+        };
+        let muted = cx.theme().muted_foreground;
+        let this = cx.entity().downgrade();
+        let close_this = this.clone();
+        let focus = editor.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (this, close_this, editor) = (this.clone(), close_this.clone(), editor.clone());
+            dialog
+                .title(t!("app.browse.document_title", id = key.1.as_str()).to_string())
+                .w(px(720.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(SharedString::from(hint.clone())),
+                        )
+                        .child(
+                            div().h(px(420.)).child(
+                                Editor::new(&editor)
+                                    .bordered(false)
+                                    .readonly(locked)
+                                    .h_full(),
+                            ),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("document-stage")
+                                .primary()
+                                .small()
+                                .label(t!("app.browse.stage_change").to_string())
+                                .tooltip(t!("app.browse.stage_change_tooltip").to_string())
+                                .disabled(locked)
+                                .on_click(move |_, window, cx| {
+                                    let staged = this
+                                        .update(cx, |this, cx| this.stage_document(window, cx))
+                                        .unwrap_or(false);
+                                    if staged {
+                                        window.close_dialog(cx);
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("document-close")
+                                .small()
+                                .label(t!("app.action.close").to_string())
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                )
+                .on_close(move |_, _, cx| {
+                    let _ = close_this.update(cx, |this, cx| {
+                        this.document = None;
+                        cx.notify();
+                    });
+                })
+        });
+        window.defer(cx, move |window, cx| {
+            focus.update(cx, |state, cx| state.focus(window, cx))
+        });
+    }
+
+    /// Stages the dialog's text as a whole-document replace. Returns whether it was staged; on a
+    /// JSON error the dialog stays open so the text can be fixed.
+    fn stage_document(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(document) = self.document.as_ref() else {
+            return false;
+        };
+        if self.readonly {
+            self.readonly_notice(window, cx);
+            return false;
+        }
+        let text = document.editor.read(cx).value().to_string();
+        let key = document.key.clone();
+        let value = match serde_json::from_str::<serde_json::Value>(text.trim()) {
+            Ok(value) if value.is_object() => value,
+            Ok(_) => {
+                self.stage_error(t!("app.browse.document_not_object").to_string(), window, cx);
+                return false;
+            }
+            Err(e) => {
+                self.stage_error(
+                    t!("app.browse.invalid_document_json", error = e).to_string(),
+                    window,
+                    cx,
+                );
+                return false;
+            }
+        };
+        // An edit supersedes a staged deletion of the same document.
+        self.deleted.remove(&key);
+        self.edits.insert(key, value);
+        self.document = None;
+        cx.notify();
+        true
+    }
+
+    fn stage_error(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification(
+            Notification::error(message)
+                .title(t!("app.browse.stage_failed_title").to_string())
+                .id1::<WriteFailure>(self.target.clone()),
+            cx,
+        );
+    }
+
     /// The draft as a document source. `None` when no draft is open; an error when the text is
     /// not a JSON object, because a bulk `index` action needs an object.
     fn draft_source(&self, cx: &gpui_kit::App) -> Result<Option<serde_json::Value>, String> {
@@ -891,8 +1193,10 @@ impl DataBrowser {
                 }),
         );
         if let Some(source) = source {
+            let id = self.draft_id.read(cx).value().trim().to_string();
             changes.push(Change::Create {
                 index: self.target.clone(),
+                id: (!id.is_empty()).then_some(id),
                 source,
             });
         }
@@ -1041,7 +1345,10 @@ impl DataBrowser {
                         this.deleted.clear();
                         this.edits.clear();
                         this.cell = None;
+                        this.document = None;
                         this.draft = None;
+                        this.draft_id
+                            .update(cx, |state, cx| state.set_value("", window, cx));
                         this.load(window, cx);
                     }
                     // The request itself was refused, so nothing is known to have been written;
@@ -1102,6 +1409,14 @@ impl Render for DataBrowser {
                     .icon(IconName::RefreshCw)
                     .tooltip(t!("app.browse.reload_page").to_string())
                     .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
+            )
+            .child(
+                Button::new("browse-open-id")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Hash)
+                    .tooltip(t!("app.browse.open_id_tooltip").to_string())
+                    .on_click(cx.listener(|this, _, window, cx| this.open_id_dialog(window, cx))),
             )
             .child(div().w(px(1.)).h_4().bg(theme.border))
             .child(
@@ -1272,6 +1587,17 @@ impl Render for DataBrowser {
                                             .text_color(theme.danger)
                                             .child(t!("app.browse.staged_for_deletion"))
                                     }))
+                                    .children((!editable).then(|| {
+                                        Button::new("detail-edit")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Pencil)
+                                            .tooltip(t!("app.browse.edit_document").to_string())
+                                            .disabled(exiting)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_document(window, cx)
+                                            }))
+                                    }))
                                     .child(
                                         Button::new("detail-copy")
                                             .ghost()
@@ -1302,6 +1628,24 @@ impl Render for DataBrowser {
                                             .to_string(),
                                     ),
                                 )
+                            }))
+                            .children(editable.then(|| {
+                                div()
+                                    .px_2()
+                                    .pb_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        Input::new(&self.draft_id)
+                                            .disabled(self.readonly || exiting)
+                                            .aria_label(t!("app.browse.draft_id_aria").to_string()),
+                                    )
+                                    .child(div().text_xs().text_color(muted).child(
+                                        SharedString::from(
+                                            t!("app.browse.draft_id_hint").to_string(),
+                                        ),
+                                    ))
                             }))
                             .child(
                                 div().flex_1().min_h_0().child(
@@ -1430,6 +1774,8 @@ mod tests {
     #[gpui_kit::test]
     fn paging_and_filtering_send_the_request_and_stop_at_the_window(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        // The mock cluster answers on another thread, possibly before the first `settle`.
+        cx.executor().allow_parking();
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(GET).path("/logs/_settings");
@@ -1557,6 +1903,8 @@ mod tests {
     #[gpui_kit::test]
     fn a_rejected_filter_shows_the_servers_reason(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        // The mock cluster answers on another thread, possibly before the first `settle`.
+        cx.executor().allow_parking();
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(GET).path("/logs/_settings");
@@ -1626,6 +1974,8 @@ mod tests {
     #[gpui_kit::test]
     fn a_bulk_write_asks_first_and_sends_one_ndjson_request(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        // The mock cluster answers on another thread, possibly before the first `settle`.
+        cx.executor().allow_parking();
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(GET).path("/logs/_settings");
@@ -1743,11 +2093,260 @@ mod tests {
         });
     }
 
+    /// A typed `_id` is written with `create`, so an existing document is rejected rather than
+    /// replaced; the id box is cleared once the write is accepted.
+    #[gpui_kit::test]
+    fn a_new_document_can_carry_its_own_id(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The mock cluster answers on another thread, possibly before the first `settle`.
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/logs/_settings");
+            then.status(200).body("{}");
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/logs/_search");
+            then.status(200).body(HITS);
+        });
+        let bulk = server.mock(|when, then| {
+            when.method(POST)
+                .path("/_bulk")
+                .body_includes(r#"{"create":{"_index":"logs","_id":"doc-9"}}"#)
+                .body_includes(r#"{"msg":"new"}"#);
+            then.status(200)
+                .body(r#"{"errors":false,"items":[{"create":{"status":201}}]}"#);
+        });
+        let client = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        let (window, browser) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
+                })
+            })
+            .wait(cx);
+        settle(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.click("browse-add", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            browser.update(cx, |browser, cx| {
+                let draft = browser.draft.clone().expect("Add row opened the draft");
+                draft.update(cx, |state, cx| {
+                    state.set_value(r#"{"msg":"new"}"#, window, cx)
+                });
+                browser
+                    .draft_id
+                    .update(cx, |state, cx| state.set_value(" doc-9 ", window, cx));
+            });
+            window.render_frame(cx);
+            window.click("browse-submit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("dialog").click("ok", cx);
+        })
+        .unwrap();
+        settle(cx);
+        assert_eq!(bulk.calls(), 1);
+        cx.update(|cx| {
+            let browser = browser.read(cx);
+            assert!(browser.draft.is_none());
+            assert_eq!(browser.draft_id.read(cx).value().as_ref(), "");
+        });
+    }
+
+    /// Opening by `_id` goes through the filter as an `ids` query and shows the one hit in the
+    /// side panel.
+    #[gpui_kit::test]
+    fn opening_by_id_looks_the_document_up_and_shows_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The mock cluster answers on another thread, possibly before the first `settle`.
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/logs/_settings");
+            then.status(200).body("{}");
+        });
+        // The more specific mock first: the lookup must not be answered with the whole page.
+        let lookup = server.mock(|when, then| {
+            when.method(POST)
+                .path("/logs/_search")
+                .body_includes(r#""ids":{"values":["2"]}"#);
+            then.status(200).body(
+                r#"{"hits":{"total":{"value":1,"relation":"eq"},"hits":[
+                    {"_id":"2","_index":"logs","_score":1.0,"_source":{"msg":"b"}}]}}"#,
+            );
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/logs/_search");
+            then.status(200).body(HITS);
+        });
+        let client = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        let (window, browser) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
+                })
+            })
+            .wait(cx);
+        settle(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            assert!(window.try_find("browse-open-id").is_some());
+            browser.update(cx, |browser, cx| browser.find_id(" 2 ", window, cx));
+        })
+        .unwrap();
+        settle(cx);
+        assert_eq!(lookup.calls(), 1);
+        cx.update(|cx| {
+            let browser = browser.read(cx);
+            assert_eq!(browser.detail, Some(0), "the hit is open in the side panel");
+            assert_eq!(browser.applied, r#"_id : "2""#);
+            assert_eq!(browser.filter.read(cx).value().as_ref(), r#"_id : "2""#);
+            assert!(!browser.open_hit, "the request is consumed");
+        });
+
+        // A quote cannot be written in the filter's quoted form, so nothing is sent.
+        cx.update_window(window, |_, window, cx| {
+            browser.update(cx, |browser, cx| browser.find_id("a\"b", window, cx));
+        })
+        .unwrap();
+        settle(cx);
+        assert_eq!(lookup.calls(), 1);
+    }
+
+    /// The whole `_source` is editable from the side panel; staging queues one whole-document
+    /// replace that only Submit sends.
+    #[gpui_kit::test]
+    fn editing_the_whole_document_stages_one_replace(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The mock cluster answers on another thread, possibly before the first `settle`.
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/logs/_settings");
+            then.status(200).body("{}");
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/logs/_search");
+            then.status(200).body(HITS);
+        });
+        let bulk = server.mock(|when, then| {
+            when.method(POST)
+                .path("/_bulk")
+                .body_includes(r#"{"index":{"_index":"logs","_id":"1"}}"#)
+                // Key order is not part of the contract, so each field is matched on its own.
+                .body_includes(r#""msg":"whole""#)
+                .body_includes(r#""extra":1"#);
+            then.status(200)
+                .body(r#"{"errors":false,"items":[{"index":{"status":200}}]}"#);
+        });
+        let client = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        let (window, browser) = cx
+            .update(|cx| {
+                gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| DataBrowser::new("logs".into(), client, None, false, window, cx))
+                })
+            })
+            .wait(cx);
+        settle(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            browser.update(cx, |browser, cx| browser.show_detail(0, window, cx));
+            window.render_frame(cx);
+            window.click("detail-edit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let document = browser
+                .read(cx)
+                .document
+                .as_ref()
+                .expect("the dialog state");
+            assert_eq!(document.key, ("logs".to_string(), "1".to_string()));
+            let shown: serde_json::Value =
+                serde_json::from_str(document.editor.read(cx).value().as_ref()).unwrap();
+            assert_eq!(shown, serde_json::json!({ "msg": "a" }));
+        });
+
+        // Text that is not an object is refused and the dialog stays open.
+        cx.update_window(window, |_, window, cx| {
+            // The dialog is drawn one frame after it opens.
+            window.render_frame(cx);
+            browser.update(cx, |browser, cx| {
+                let editor = browser.document.as_ref().unwrap().editor.clone();
+                editor.update(cx, |state, cx| state.set_value("[1]", window, cx));
+            });
+            window.render_frame(cx);
+            window.within("dialog").click("document-stage", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let browser = browser.read(cx);
+            assert!(browser.document.is_some(), "the dialog stays open");
+            assert!(browser.edits.is_empty());
+        });
+
+        // A valid object is staged; nothing is sent yet.
+        cx.update_window(window, |_, window, cx| {
+            browser.update(cx, |browser, cx| {
+                let editor = browser.document.as_ref().unwrap().editor.clone();
+                editor.update(cx, |state, cx| {
+                    state.set_value(r#"{"msg":"whole","extra":1}"#, window, cx)
+                });
+            });
+            window.render_frame(cx);
+            window.within("dialog").click("document-stage", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(bulk.calls(), 0, "staging sends nothing");
+        cx.update(|cx| {
+            let browser = browser.read(cx);
+            assert!(browser.document.is_none());
+            assert_eq!(
+                browser.edits[&("logs".to_string(), "1".to_string())],
+                serde_json::json!({ "msg": "whole", "extra": 1 })
+            );
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            // The refusal's toast sits over the toolbar and would take the click.
+            window.remove_notification1::<WriteFailure>("logs".to_string(), cx);
+            window.render_frame(cx);
+            window.click("browse-submit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.within("dialog").click("ok", cx);
+        })
+        .unwrap();
+        settle(cx);
+        assert_eq!(bulk.calls(), 1);
+    }
+
     /// Double-clicking a cell opens its uncut value. Copy takes the value itself, and Stage turns
     /// an edited value into one whole-document replace after the usual Submit confirmation.
     #[gpui_kit::test]
     fn a_double_click_previews_copies_and_stages_a_cell(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        // The mock cluster answers on another thread, possibly before the first `settle`.
+        cx.executor().allow_parking();
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(GET).path("/logs/_settings");
@@ -1857,6 +2456,8 @@ mod tests {
     #[gpui_kit::test]
     fn read_only_disables_and_refuses_the_write_controls(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        // The mock cluster answers on another thread, possibly before the first `settle`.
+        cx.executor().allow_parking();
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(GET).path("/logs/_settings");
