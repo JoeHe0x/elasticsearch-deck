@@ -1,5 +1,5 @@
-//! Writes that manage an index or an alias from the tree: add or remove an alias, open or close an
-//! index, and remove an alias from every index that answers it.
+//! Writes that manage an index or an alias from the tree: add or remove an alias, open, close,
+//! create or delete an index, and remove an alias from every index that answers it.
 //!
 //! These are writes, so the caller checks read-only mode and confirms anything destructive. The
 //! response is returned as it came: Elasticsearch explains a refusal in the body, and the caller
@@ -91,6 +91,105 @@ pub async fn open_index(client: &Client, index: &str) -> Result<Response> {
 /// Closes an index. Its data stays on disk, but it cannot be searched until it is reopened.
 pub async fn close_index(client: &Client, index: &str) -> Result<Response> {
     run(client, format!("{}/_close", segment(index)), None).await
+}
+
+/// Why a name cannot name a new index. Checked before the request so a typo is explained at once;
+/// the cluster stays the authority and may still refuse a name this accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameProblem {
+    Empty,
+    Uppercase,
+    /// A character Elasticsearch does not allow anywhere in an index name.
+    Forbidden(char),
+    /// A character an index name may not start with.
+    Leading(char),
+    /// The name is `.` or `..`.
+    Dots,
+    TooLong,
+}
+
+/// Checks `name` against the rules in the create-index documentation: lowercase only, none of
+/// `\ / * ? " < > | , #` or a space, no leading `-`, `_` or `+`, not `.` or `..`, at most 255
+/// bytes. A colon is not rejected: the documentation only calls it deprecated before 7.0.
+pub fn check_index_name(name: &str) -> std::result::Result<(), NameProblem> {
+    if name.is_empty() {
+        return Err(NameProblem::Empty);
+    }
+    if name == "." || name == ".." {
+        return Err(NameProblem::Dots);
+    }
+    if name.len() > 255 {
+        return Err(NameProblem::TooLong);
+    }
+    if let Some(c) = name.chars().find(|c| {
+        matches!(
+            c,
+            '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|' | ' ' | ',' | '#'
+        )
+    }) {
+        return Err(NameProblem::Forbidden(c));
+    }
+    if let Some(c) = name.chars().next().filter(|c| matches!(c, '-' | '_' | '+')) {
+        return Err(NameProblem::Leading(c));
+    }
+    if name != name.to_lowercase() {
+        return Err(NameProblem::Uppercase);
+    }
+    Ok(())
+}
+
+/// A refusal made here rather than by the cluster, in the shape the cluster uses, so the caller
+/// reports both the same way.
+fn refused(reason: &str) -> Response {
+    Response {
+        status: 400,
+        body: json!({ "error": { "type": "illegal_argument_exception", "reason": reason } })
+            .to_string(),
+    }
+}
+
+/// Creates the index `name`. `shards` and `replicas` are sent only when given; otherwise the
+/// cluster's defaults apply.
+pub async fn create_index(
+    client: &Client,
+    name: &str,
+    shards: Option<u32>,
+    replicas: Option<u32>,
+) -> Result<Response> {
+    if check_index_name(name).is_err() {
+        return Ok(refused("The index name is not valid."));
+    }
+    let mut settings = serde_json::Map::new();
+    if let Some(shards) = shards {
+        settings.insert("number_of_shards".into(), json!(shards));
+    }
+    if let Some(replicas) = replicas {
+        settings.insert("number_of_replicas".into(), json!(replicas));
+    }
+    let body = (!settings.is_empty()).then(|| json!({ "settings": settings }).to_string());
+    client
+        .send(Request {
+            method: "PUT".into(),
+            path: segment(name),
+            body,
+        })
+        .await
+}
+
+/// Deletes one index and its documents; this cannot be undone. A name that could match more
+/// than one index (a wildcard, a list, `_all`) is refused here, so a tree row can never widen
+/// into a bulk delete.
+pub async fn delete_index(client: &Client, name: &str) -> Result<Response> {
+    if name.is_empty() || name.starts_with('_') || name.contains(['*', ',']) {
+        return Ok(refused("Only one concrete index can be deleted at a time."));
+    }
+    client
+        .send(Request {
+            method: "DELETE".into(),
+            path: segment(name),
+            body: None,
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -219,5 +318,111 @@ mod tests {
         let response = close_index(&client(&server), "logs").await.unwrap();
         assert_eq!(response.status, 403);
         assert!(response.body.contains("no close"));
+    }
+
+    #[test]
+    fn index_names_follow_the_documented_rules() {
+        for ok in ["logs", "logs-2026.12", "a_b", "x:y", ".hidden", "日志"] {
+            assert_eq!(check_index_name(ok), Ok(()), "{ok}");
+        }
+        for (name, problem) in [
+            ("", NameProblem::Empty),
+            (".", NameProblem::Dots),
+            ("..", NameProblem::Dots),
+            ("Logs", NameProblem::Uppercase),
+            ("my index", NameProblem::Forbidden(' ')),
+            ("a,b", NameProblem::Forbidden(',')),
+            ("a*", NameProblem::Forbidden('*')),
+            ("a\\b", NameProblem::Forbidden('\\')),
+            ("a#b", NameProblem::Forbidden('#')),
+            ("-a", NameProblem::Leading('-')),
+            ("_a", NameProblem::Leading('_')),
+            ("+a", NameProblem::Leading('+')),
+        ] {
+            assert_eq!(check_index_name(name), Err(problem), "{name}");
+        }
+        assert_eq!(
+            check_index_name(&"a".repeat(256)),
+            Err(NameProblem::TooLong)
+        );
+        assert_eq!(check_index_name(&"a".repeat(255)), Ok(()));
+        // The limit is in bytes: 86 three-byte characters are 258 bytes.
+        assert_eq!(
+            check_index_name(&"日".repeat(86)),
+            Err(NameProblem::TooLong)
+        );
+    }
+
+    #[tokio::test]
+    async fn creating_an_index_sends_only_the_settings_that_were_given() {
+        let server = MockServer::start_async().await;
+        let bare = server
+            .mock_async(|when, then| {
+                when.method(PUT).path("/logs").body("");
+                then.status(200).body(r#"{"acknowledged":true}"#);
+            })
+            .await;
+        let sized = server
+            .mock_async(|when, then| {
+                when.method(PUT).path("/logs-2").json_body(json!({
+                    "settings": { "number_of_shards": 3, "number_of_replicas": 0 },
+                }));
+                then.status(200).body(r#"{"acknowledged":true}"#);
+            })
+            .await;
+        let c = client(&server);
+        assert_eq!(
+            create_index(&c, "logs", None, None).await.unwrap().status,
+            200
+        );
+        assert_eq!(
+            create_index(&c, "logs-2", Some(3), Some(0))
+                .await
+                .unwrap()
+                .status,
+            200
+        );
+        bare.assert_async().await;
+        sized.assert_async().await;
+    }
+
+    /// An invalid name is refused before any request: the mock would fail the test if hit.
+    #[tokio::test]
+    async fn an_invalid_name_is_refused_without_a_request() {
+        let server = MockServer::start_async().await;
+        let any = server
+            .mock_async(|when, then| {
+                when.any_request();
+                then.status(200).body("{}");
+            })
+            .await;
+        let c = client(&server);
+        let created = create_index(&c, "Bad Name", None, None).await.unwrap();
+        assert_eq!(created.status, 400);
+        assert!(crate::browse::error_reason(&created.body).is_some());
+        for name in ["", "*", "logs-*", "a,b", "_all"] {
+            let deleted = delete_index(&c, name).await.unwrap();
+            assert_eq!(deleted.status, 400, "{name}");
+        }
+        assert_eq!(any.calls_async().await, 0);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_index_escapes_the_segment_and_sends_delete() {
+        let server = MockServer::start_async().await;
+        let delete = server
+            .mock_async(|when, then| {
+                when.method(DELETE).path("/my%20index");
+                then.status(200).body(r#"{"acknowledged":true}"#);
+            })
+            .await;
+        assert_eq!(
+            delete_index(&client(&server), "my index")
+                .await
+                .unwrap()
+                .status,
+            200
+        );
+        delete.assert_async().await;
     }
 }
