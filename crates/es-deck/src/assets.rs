@@ -8,6 +8,7 @@ use gpui_kit::{AssetSource, SharedString};
 icon_assets!(
     ExtraIcons,
     [
+        Bell,
         Bookmark,
         Boxes,
         Braces,
@@ -156,6 +157,8 @@ mod tests {
             IconName::Play,
             IconName::RefreshCw,
             IconName::TriangleAlert,
+            // The alerts button in the Dashboard header.
+            IconName::Bell,
         ] {
             let path = name.path();
             assert!(

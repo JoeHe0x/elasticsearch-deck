@@ -528,6 +528,84 @@ app:
       not_loaded:
         en: "Not loaded yet"
         zh-CN: "尚未加载"
+    alerts:
+      title:
+        en: "Alerts"
+        zh-CN: "告警"
+      unread:
+        en: "Alerts, %{count} unread"
+        zh-CN: "告警，%{count} 条未读"
+      none:
+        en: "No alerts this session"
+        zh-CN: "本次会话没有告警"
+      off:
+        en: "Alerts are off"
+        zh-CN: "告警已关闭"
+      more:
+        en: "%{count} older alerts not shown"
+        zh-CN: "另有 %{count} 条更早的告警未显示"
+      mark_read:
+        en: "Mark all as read"
+        zh-CN: "全部标为已读"
+      clear:
+        en: "Clear alerts"
+        zh-CN: "清除告警"
+      settings:
+        en: "Alert settings"
+        zh-CN: "告警设置"
+      enabled:
+        en: "Alerts on"
+        zh-CN: "启用告警"
+      heap_threshold:
+        en: "Heap threshold: %{percent}%"
+        zh-CN: "堆内存阈值：%{percent}%"
+      disk_threshold:
+        en: "Disk threshold: %{percent}%"
+        zh-CN: "磁盘阈值：%{percent}%"
+      cooldown:
+        en: "Cooldown: %{minutes} min"
+        zh-CN: "冷却时间：%{minutes} 分钟"
+      minutes:
+        en: "%{count} min"
+        zh-CN: "%{count} 分钟"
+      rule:
+        cluster_red:
+          en: "Cluster health is red"
+          zh-CN: "集群健康变红"
+        unassigned_shards:
+          en: "Unassigned shards"
+          zh-CN: "存在未分配分片"
+        node_missing:
+          en: "A node leaves the cluster"
+          zh-CN: "节点离开集群"
+        heap_high:
+          en: "Heap use above threshold"
+          zh-CN: "堆内存超过阈值"
+        disk_high:
+          en: "Disk use above threshold"
+          zh-CN: "磁盘使用超过阈值"
+        rejections:
+          en: "Thread pool rejections"
+          zh-CN: "线程池拒绝任务"
+      message:
+        cluster_red:
+          en: "Cluster health turned red"
+          zh-CN: "集群健康变为红色"
+        unassigned_shards:
+          en: "Unassigned shards: %{count}"
+          zh-CN: "未分配分片：%{count}"
+        node_missing:
+          en: "Node %{node} left the cluster"
+          zh-CN: "节点 %{node} 已离开集群"
+        heap_high:
+          en: "Heap on %{node} is at %{percent}%"
+          zh-CN: "%{node} 的堆内存已达 %{percent}%"
+        disk_high:
+          en: "Disk on %{node} is at %{percent}%"
+          zh-CN: "%{node} 的磁盘已用 %{percent}%"
+        rejections:
+          en: "Thread pools rejected %{count} tasks"
+          zh-CN: "线程池拒绝了 %{count} 个任务"
     history:
       title:
         en: "History"

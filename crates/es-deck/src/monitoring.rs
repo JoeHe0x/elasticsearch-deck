@@ -22,6 +22,7 @@ use es_client::monitoring::{
     parse_shard_health, parse_shard_stats, parse_stats, pool_rejections, rates,
     shard_health_request, shard_stats_request, stats_request,
 };
+use es_client::monitoring_alerts::{Alert, AlertConfig, AlertRule};
 use es_client::monitoring_history::{HistoryPoint, connection_key, from_unix_millis, unix_millis};
 use es_client::{Client, Request, Response};
 use futures::StreamExt as _;
@@ -31,7 +32,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::dialog::AlertDialog;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
@@ -49,6 +50,7 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 
+use crate::dashboard_alerts::{self, AlertCenter};
 use crate::dashboard_history::{self, Range as HistoryRange};
 use crate::surface::Surfaces;
 
@@ -1786,6 +1788,8 @@ pub struct Monitoring {
     shard_table: Entity<TableState<ShardTable>>,
     /// Local, cross-restart samples and the history view's controls.
     history: HistoryState,
+    /// In-app alert rules and the alerts raised this session. Never leaves the application.
+    alerts: AlertCenter,
 }
 
 impl Monitoring {
@@ -1890,6 +1894,7 @@ impl Monitoring {
             shard_task: None,
             shard_table,
             history,
+            alerts: AlertCenter::load(dashboard_alerts::config_path()),
         };
         // The node table drops a column instead of scrolling for it when the window is narrow.
         cx.observe_window_bounds(window, |this, window, cx| {
@@ -1994,6 +1999,8 @@ impl Monitoring {
         self.history.reset(connection.map(connection_key));
         self.history.prune();
         self.ensure_history_loaded(cx);
+        // Alerts describe one cluster; the previous sample and cooldowns mean nothing for another.
+        self.alerts.reset_connection();
         let empty = self.node_empty_message();
         self.node_table.update(cx, |state, cx| {
             state.delegate_mut().set_rows(Vec::new(), empty);
@@ -2172,6 +2179,7 @@ impl Monitoring {
         // endpoint but do not invent a sample with a value left over from an older response.
         if let Some((health, nodes)) = fresh {
             let sample = es_client::monitoring::ClusterSample { at, health, nodes };
+            self.alerts.observe(&sample);
             self.record_history(&sample);
             self.push_sample(sample);
         }
@@ -2959,10 +2967,58 @@ impl Monitoring {
                     .into_any_element(),
             })
             .child(div().flex_1())
+            .child(self.render_alerts_button(cx))
             .child(interval)
             .child(pause)
             .child(refresh)
             .child(self.age.clone())
+    }
+
+    /// Changes the alert settings and saves them.
+    fn update_alert_config(
+        &mut self,
+        change: impl FnOnce(&mut AlertConfig),
+        cx: &mut Context<Self>,
+    ) {
+        self.alerts.update_config(change);
+        cx.notify();
+    }
+
+    fn mark_alerts_read(&mut self, cx: &mut Context<Self>) {
+        self.alerts.mark_read();
+        cx.notify();
+    }
+
+    fn clear_alerts(&mut self, cx: &mut Context<Self>) {
+        self.alerts.clear();
+        cx.notify();
+    }
+
+    /// The bell: an unread count beside it, and a menu with the alerts and their settings. A menu
+    /// rather than a panel because it already has the keyboard model, focus return and dismissal
+    /// the page would otherwise have to rebuild.
+    fn render_alerts_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let unread = self.alerts.unread();
+        let config = *self.alerts.config();
+        let total = self.alerts.alerts().len();
+        let shown: Vec<Alert> = self.alerts.alerts().take(ALERTS_IN_MENU).cloned().collect();
+        let label = if unread > 0 {
+            t!("app.monitoring.alerts.unread", count = unread).to_string()
+        } else {
+            t!("app.monitoring.alerts.title").to_string()
+        };
+        Button::new("monitoring-alerts")
+            .ghost()
+            .small()
+            .icon(IconName::Bell)
+            .when(unread > 0, |button| button.label(unread.to_string()))
+            .dropdown_caret(true)
+            .tooltip(label.clone())
+            .accessibility_label(label)
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, cx| {
+                alerts_menu(menu, &entity, config, &shown, total, unread, window, cx)
+            })
     }
 
     fn render_health(&self, surfaces: Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5700,6 +5756,240 @@ impl Render for Monitoring {
                     .child(body),
             )
     }
+}
+
+/// The most alerts the bell's menu lists; the rest stay in the count line below them.
+const ALERTS_IN_MENU: usize = 12;
+/// The threshold and cooldown choices in the alert settings.
+const ALERT_PERCENTS: [u32; 4] = [80, 85, 90, 95];
+const ALERT_COOLDOWNS: [u64; 4] = [5, 15, 30, 60];
+
+/// One alert as a sentence. The value is rounded: a threshold on a percentage needs no decimals.
+fn alert_text(alert: &Alert) -> String {
+    let node = alert.subject.as_deref().unwrap_or_default();
+    let value = alert.value.unwrap_or_default();
+    match alert.rule {
+        AlertRule::ClusterRed => t!("app.monitoring.alerts.message.cluster_red").to_string(),
+        AlertRule::UnassignedShards => t!(
+            "app.monitoring.alerts.message.unassigned_shards",
+            count = format!("{value:.0}")
+        )
+        .to_string(),
+        AlertRule::NodeMissing => {
+            t!("app.monitoring.alerts.message.node_missing", node = node).to_string()
+        }
+        AlertRule::HeapHigh => t!(
+            "app.monitoring.alerts.message.heap_high",
+            node = node,
+            percent = format!("{value:.0}")
+        )
+        .to_string(),
+        AlertRule::DiskHigh => t!(
+            "app.monitoring.alerts.message.disk_high",
+            node = node,
+            percent = format!("{value:.0}")
+        )
+        .to_string(),
+        AlertRule::Rejections => t!(
+            "app.monitoring.alerts.message.rejections",
+            count = format!("{value:.0}")
+        )
+        .to_string(),
+    }
+}
+
+fn alert_rule_label(rule: AlertRule) -> String {
+    match rule {
+        AlertRule::ClusterRed => t!("app.monitoring.alerts.rule.cluster_red").to_string(),
+        AlertRule::UnassignedShards => {
+            t!("app.monitoring.alerts.rule.unassigned_shards").to_string()
+        }
+        AlertRule::NodeMissing => t!("app.monitoring.alerts.rule.node_missing").to_string(),
+        AlertRule::HeapHigh => t!("app.monitoring.alerts.rule.heap_high").to_string(),
+        AlertRule::DiskHigh => t!("app.monitoring.alerts.rule.disk_high").to_string(),
+        AlertRule::Rejections => t!("app.monitoring.alerts.rule.rejections").to_string(),
+    }
+}
+
+/// The bell's menu: recent alerts, then the actions on them, then the settings in a submenu.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the menu builder is handed its inputs by value"
+)]
+fn alerts_menu(
+    menu: PopupMenu,
+    entity: &Entity<Monitoring>,
+    config: AlertConfig,
+    shown: &[Alert],
+    total: usize,
+    unread: usize,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let now = SystemTime::now();
+    let mut menu = menu.scrollable(true).check_side(Side::Right);
+    if shown.is_empty() {
+        menu = menu.label(if config.enabled {
+            t!("app.monitoring.alerts.none").to_string()
+        } else {
+            t!("app.monitoring.alerts.off").to_string()
+        });
+    }
+    for alert in shown {
+        menu = menu.label(format!(
+            "{} · {}",
+            alert_text(alert),
+            age_text(alert.at, now)
+        ));
+    }
+    if total > shown.len() {
+        menu =
+            menu.label(t!("app.monitoring.alerts.more", count = total - shown.len()).to_string());
+    }
+    let read = {
+        let entity = entity.clone();
+        PopupMenuItem::new(t!("app.monitoring.alerts.mark_read").to_string())
+            .disabled(unread == 0)
+            .on_click(move |_, _, cx| entity.update(cx, |this, cx| this.mark_alerts_read(cx)))
+    };
+    let clear = {
+        let entity = entity.clone();
+        PopupMenuItem::new(t!("app.monitoring.alerts.clear").to_string())
+            .disabled(total == 0)
+            .on_click(move |_, _, cx| entity.update(cx, |this, cx| this.clear_alerts(cx)))
+    };
+    let settings_entity = entity.clone();
+    menu.separator().item(read).item(clear).separator().submenu(
+        t!("app.monitoring.alerts.settings").to_string(),
+        window,
+        cx,
+        move |menu, window, cx| alert_settings_menu(menu, &settings_entity, config, window, cx),
+    )
+}
+
+fn alert_settings_menu(
+    menu: PopupMenu,
+    entity: &Entity<Monitoring>,
+    config: AlertConfig,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let master = {
+        let entity = entity.clone();
+        PopupMenuItem::new(t!("app.monitoring.alerts.enabled").to_string())
+            .checked(config.enabled)
+            .on_click(move |_, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.update_alert_config(|config| config.enabled = !config.enabled, cx)
+                })
+            })
+    };
+    let mut menu = menu.check_side(Side::Right).item(master).separator();
+    for rule in AlertRule::ALL {
+        let entity = entity.clone();
+        menu = menu.item(
+            PopupMenuItem::new(alert_rule_label(rule))
+                .checked(config.is_rule_enabled(rule))
+                .disabled(!config.enabled)
+                .on_click(move |_, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.update_alert_config(
+                            |config| {
+                                let on = config.is_rule_enabled(rule);
+                                config.set_rule_enabled(rule, !on);
+                            },
+                            cx,
+                        )
+                    })
+                }),
+        );
+    }
+    let heap_entity = entity.clone();
+    let disk_entity = entity.clone();
+    let cooldown_entity = entity.clone();
+    menu.separator()
+        .submenu(
+            t!(
+                "app.monitoring.alerts.heap_threshold",
+                percent = config.heap_percent
+            )
+            .to_string(),
+            window,
+            cx,
+            move |menu, _, _| {
+                percent_menu(menu, &heap_entity, config.heap_percent, |config, value| {
+                    config.heap_percent = value
+                })
+            },
+        )
+        .submenu(
+            t!(
+                "app.monitoring.alerts.disk_threshold",
+                percent = config.disk_percent
+            )
+            .to_string(),
+            window,
+            cx,
+            move |menu, _, _| {
+                percent_menu(menu, &disk_entity, config.disk_percent, |config, value| {
+                    config.disk_percent = value
+                })
+            },
+        )
+        .submenu(
+            t!(
+                "app.monitoring.alerts.cooldown",
+                minutes = config.cooldown_minutes
+            )
+            .to_string(),
+            window,
+            cx,
+            move |menu, _, _| {
+                let menu = menu.check_side(Side::Right);
+                ALERT_COOLDOWNS.iter().fold(menu, |menu, minutes| {
+                    let entity = cooldown_entity.clone();
+                    let minutes = *minutes;
+                    menu.item(
+                        PopupMenuItem::new(
+                            t!("app.monitoring.alerts.minutes", count = minutes).to_string(),
+                        )
+                        .checked(config.cooldown_minutes == minutes)
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.update_alert_config(
+                                    |config| config.cooldown_minutes = minutes,
+                                    cx,
+                                )
+                            })
+                        }),
+                    )
+                })
+            },
+        )
+}
+
+/// A list of percentages to pick a threshold from. `set` writes the choice into the config.
+fn percent_menu(
+    menu: PopupMenu,
+    entity: &Entity<Monitoring>,
+    current: f64,
+    set: fn(&mut AlertConfig, f64),
+) -> PopupMenu {
+    ALERT_PERCENTS
+        .iter()
+        .fold(menu.check_side(Side::Right), |menu, percent| {
+            let entity = entity.clone();
+            let value = f64::from(*percent);
+            menu.item(
+                PopupMenuItem::new(format!("{percent}%"))
+                    .checked((current - value).abs() < f64::EPSILON)
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.update_alert_config(|config| set(config, value), cx)
+                        })
+                    }),
+            )
+        })
 }
 
 /// The failure text for one endpoint, naming whether old data is still on screen.
@@ -9008,5 +9298,85 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("the shard request did not arrive");
+    }
+    /// A polled sample that starts an alert reaches the bell: the count appears on the button, the
+    /// header still fits the window, and a later healthy sample adds nothing.
+    #[gpui_kit::test]
+    fn a_polled_alert_reaches_the_bell(cx: &mut TestAppContext) {
+        let (window, page) = page(cx);
+        cx.simulate_window_resize(window, size(px(1280.), px(801.)));
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| {
+                let mut red = sample();
+                red.status = HealthStatus::Red;
+                red.unassigned_shards = Some(2);
+                page.apply(
+                    Fetched {
+                        health: Some(Ok(red)),
+                        nodes: Some(Ok(vec![node("n1", 10.0, 50.0, 10, 100, 1, 1)])),
+                        stats: None,
+                        index_health: None,
+                        slow_attempted: false,
+                    },
+                    cx,
+                );
+                assert_eq!(page.alerts.unread(), 2, "red health and unassigned shards");
+            });
+            window.render_frame(cx);
+            let bell = window.find("monitoring-alerts").bounds();
+            let header = window.find("monitoring-header").bounds();
+            assert!(bell.size.width > px(0.));
+            assert!(
+                bell.right() <= header.right(),
+                "the bell stays inside the header"
+            );
+
+            page.update(cx, |page, cx| {
+                page.apply(
+                    Fetched {
+                        health: Some(Ok(sample())),
+                        nodes: Some(Ok(vec![node("n1", 10.0, 50.0, 10, 100, 2, 2)])),
+                        stats: None,
+                        index_health: None,
+                        slow_attempted: false,
+                    },
+                    cx,
+                );
+                assert_eq!(page.alerts.unread(), 2, "a healthy sample adds nothing");
+                page.mark_alerts_read(cx);
+                assert_eq!(page.alerts.unread(), 0);
+                page.clear_alerts(cx);
+                assert_eq!(page.alerts.alerts().len(), 0);
+            });
+        })
+        .unwrap();
+    }
+
+    /// Every alert sentence and rule label resolves to text: a missing translation key would show
+    /// the key itself in the menu.
+    #[test]
+    fn alert_texts_resolve_for_every_rule() {
+        for rule in AlertRule::ALL {
+            let alert = Alert {
+                rule,
+                at: SystemTime::UNIX_EPOCH,
+                subject: Some("node-1".into()),
+                value: Some(92.4),
+            };
+            for text in [alert_text(&alert), alert_rule_label(rule)] {
+                assert!(
+                    !text.is_empty() && !text.starts_with("app."),
+                    "{rule:?} resolves to {text:?}"
+                );
+            }
+        }
+        let heap = Alert {
+            rule: AlertRule::HeapHigh,
+            at: SystemTime::UNIX_EPOCH,
+            subject: Some("node-1".into()),
+            value: Some(92.4),
+        };
+        let text = alert_text(&heap);
+        assert!(text.contains("node-1") && text.contains("92"), "{text}");
     }
 }

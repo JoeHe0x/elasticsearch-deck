@@ -8,6 +8,7 @@ mod assets;
 mod completion;
 mod connect;
 mod console;
+mod dashboard_alerts;
 mod dashboard_history;
 mod data_browser;
 mod docs_page;
