@@ -3505,6 +3505,7 @@ impl Console {
             ConsoleOp::ShowTemplate => self.show_catalog_json(name, false, window, cx),
             ConsoleOp::ShowTask => self.show_catalog_json(name, true, window, cx),
             ConsoleOp::CancelTask => self.confirm_cancel_task(name, window, cx),
+            ConsoleOp::ShowRecovery => self.show_recovery(name, window, cx),
             ConsoleOp::FilterByAlias => self.set_tree_filter(&name, window, cx),
             ConsoleOp::CopyName => cx.write_to_clipboard(ClipboardItem::new_string(name)),
         }
@@ -3561,7 +3562,12 @@ impl Console {
                         let text = serde_json::from_str::<serde_json::Value>(&response.body)
                             .and_then(|v| serde_json::to_string_pretty(&v))
                             .unwrap_or(response.body);
-                        this.open_json_dialog(title, text, task, window, cx);
+                        let title = if task {
+                            t!("app.console.tasks.title", id = title.as_str()).to_string()
+                        } else {
+                            t!("app.console.templates.title", name = title.as_str()).to_string()
+                        };
+                        this.open_read_only_dialog(title, text, "json", window, cx);
                     }
                     Ok(response) => {
                         let reason = es_client::browse::error_reason(&response.body)
@@ -3580,28 +3586,25 @@ impl Console {
         .detach();
     }
 
-    fn open_json_dialog(
+    /// A dialog that shows `text` read-only, highlighted as `language`, with Copy and Close.
+    fn open_read_only_dialog(
         &mut self,
-        name: String,
+        title: String,
         text: String,
-        task: bool,
+        language: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language("json")
+                .language(language)
                 .soft_wrap(true)
         });
         editor.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
         window.open_dialog(cx, move |dialog, _, _| {
             let (editor, copy) = (editor.clone(), text.clone());
             dialog
-                .title(if task {
-                    t!("app.console.tasks.title", id = name.as_str()).to_string()
-                } else {
-                    t!("app.console.templates.title", name = name.as_str()).to_string()
-                })
+                .title(title.clone())
                 .w(px(720.))
                 .child(
                     div()
@@ -3627,6 +3630,59 @@ impl Console {
                         ),
                 )
         });
+    }
+
+    /// Reads the shard recoveries, for the index `name` or, when it is empty, for all of them,
+    /// and shows them as a read-only table. It only reads: nothing here moves or retries a shard.
+    fn show_recovery(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(http) = self.http.clone() else {
+            return;
+        };
+        let request = es_client::catalog::recovery_request((!name.is_empty()).then_some(&name[..]));
+        let generation = self.generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = http.send(request).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let failure = t!("app.console.recovery.could_not_read").to_string();
+                match result {
+                    Ok(response) if (200..300).contains(&response.status) => {
+                        let recovery = es_client::catalog::Recovery::parse(&response.body);
+                        let title = if name.is_empty() {
+                            t!("app.console.recovery.title_all").to_string()
+                        } else {
+                            t!("app.console.recovery.title", index = name.as_str()).to_string()
+                        };
+                        let text = if recovery.rows.is_empty() {
+                            t!("app.console.recovery.empty").to_string()
+                        } else {
+                            let summary = t!(
+                                "app.console.recovery.summary",
+                                active = recovery.active(),
+                                total = recovery.rows.len()
+                            )
+                            .to_string();
+                            format!("{summary}\n\n{}", recovery.render())
+                        };
+                        this.open_read_only_dialog(title, text, "text", window, cx);
+                    }
+                    Ok(response) => {
+                        let reason = es_client::browse::error_reason(&response.body)
+                            .unwrap_or_else(|| response.body.chars().take(300).collect());
+                        this.fail(
+                            window,
+                            failure,
+                            format!("{}: {reason}", response.status),
+                            cx,
+                        );
+                    }
+                    Err(e) => this.fail(window, failure, e.reason(), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Asks before cancelling the task a row names; only the confirm button sends the request.
@@ -10545,14 +10601,15 @@ mod tests {
             assert_eq!(menu.find(1usize).label(), Some("Open in REST Console"));
             assert_eq!(menu.find(3usize).label(), Some("Show mapping"));
             assert_eq!(menu.find(4usize).label(), Some("Show settings"));
-            assert_eq!(menu.find(6usize).label(), Some("Add alias…"));
-            assert_eq!(menu.find(7usize).label(), Some("Remove alias"));
-            assert_eq!(menu.find(9usize).label(), Some("Close index…"));
-            assert_eq!(menu.find(10usize).label(), Some("Delete index…"));
+            assert_eq!(menu.find(5usize).label(), Some("Show shard recovery"));
+            assert_eq!(menu.find(7usize).label(), Some("Add alias…"));
+            assert_eq!(menu.find(8usize).label(), Some("Remove alias"));
+            assert_eq!(menu.find(10usize).label(), Some("Close index…"));
+            assert_eq!(menu.find(11usize).label(), Some("Delete index…"));
             // An enabled item reports no disabled state at all.
-            assert_ne!(menu.find(6usize).disabled(), Some(true));
-            assert_ne!(menu.find(9usize).disabled(), Some(true));
+            assert_ne!(menu.find(7usize).disabled(), Some(true));
             assert_ne!(menu.find(10usize).disabled(), Some(true));
+            assert_ne!(menu.find(11usize).disabled(), Some(true));
         })
         .unwrap();
     }
@@ -10605,10 +10662,11 @@ mod tests {
             // The mapping is a read and stays available.
             assert_ne!(menu.find(3usize).disabled(), Some(true));
             assert_ne!(menu.find(4usize).disabled(), Some(true));
-            assert_eq!(menu.find(6usize).disabled(), Some(true));
+            assert_ne!(menu.find(5usize).disabled(), Some(true));
             assert_eq!(menu.find(7usize).disabled(), Some(true));
-            assert_eq!(menu.find(9usize).disabled(), Some(true));
+            assert_eq!(menu.find(8usize).disabled(), Some(true));
             assert_eq!(menu.find(10usize).disabled(), Some(true));
+            assert_eq!(menu.find(11usize).disabled(), Some(true));
         })
         .unwrap();
     }
@@ -10895,6 +10953,61 @@ mod tests {
         .unwrap();
         wait_for(cx, || cancel.calls() == 1);
         assert_eq!(wide.calls(), 0);
+    }
+
+    /// Shard recovery is a read: the heading and an index row both open one read-only table,
+    /// scoped to the index when a row asked.
+    #[gpui_kit::test]
+    fn shard_recovery_is_read_and_shown_read_only(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockServer::start();
+        let body = r#"[{"index":"logs-1","shard":"0","type":"peer","stage":"index","source_node":"n1","target_node":"n2","files_percent":"40.0%","bytes_percent":"12.5%","time":"3s"}]"#;
+        let all = server.mock(|when, then| {
+            when.method(GET)
+                .path("/_cat/recovery")
+                .query_param("format", "json");
+            then.status(200).body(body);
+        });
+        let one = server.mock(|when, then| {
+            when.method(GET).path("/_cat/recovery/logs-1");
+            then.status(200).body("[]");
+        });
+        let (window, console) = console_window(cx);
+        let http = Arc::new(Client::new(es_client::Config::new(server.base_url())).unwrap());
+        cx.update(|cx| console.update(cx, |this, _| this.http = Some(http)));
+        let run = |cx: &mut TestAppContext, name: &str| {
+            let name = name.to_string();
+            cx.update_window(window, |_, window, cx| {
+                console.update(cx, |this, cx| {
+                    this.run_tree_op(ConsoleOp::ShowRecovery, name, window, cx)
+                });
+            })
+            .unwrap();
+        };
+
+        run(cx, "");
+        wait_for(cx, || all.calls() == 1);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Shard recovery").is_some());
+            window.within("dialog").click("template-close", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        run(cx, "logs-1");
+        wait_for(cx, || one.calls() == 1);
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Shard recovery of \"logs-1\"")
+                    .is_some()
+            );
+        })
+        .unwrap();
     }
 
     /// Deleting an index asks first and names it; cancelling sends nothing and confirming sends

@@ -365,6 +365,22 @@ app:
       could_not_read:
         en: 'Could not read the template'
         zh-CN: '无法读取模板'
+    recovery:
+      title_all:
+        en: 'Shard recovery'
+        zh-CN: '分片恢复'
+      title:
+        en: 'Shard recovery of "%{index}"'
+        zh-CN: '“%{index}”的分片恢复'
+      summary:
+        en: '%{active} in progress, %{total} listed. Read-only: nothing here moves or retries a shard.'
+        zh-CN: '进行中 %{active} 个,共 %{total} 条。只读:这里不会移动或重试任何分片。'
+      empty:
+        en: 'No shard recoveries.'
+        zh-CN: '没有分片恢复记录。'
+      could_not_read:
+        en: 'Could not read the shard recovery'
+        zh-CN: '无法读取分片恢复'
     tasks:
       title:
         en: 'Task "%{id}"'

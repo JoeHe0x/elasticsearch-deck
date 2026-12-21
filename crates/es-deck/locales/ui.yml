@@ -285,6 +285,12 @@ app:
     cancel_task:
       en: Cancel task…
       zh-CN: 取消任务…
+    show_recovery:
+      en: Show shard recovery
+      zh-CN: 查看分片恢复
+    show_recovery_all:
+      en: Show shard recovery
+      zh-CN: 查看分片恢复
     open_index:
       en: Open index
       zh-CN: 打开索引

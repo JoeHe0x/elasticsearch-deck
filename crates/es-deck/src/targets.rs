@@ -126,6 +126,9 @@ pub enum ConsoleOp {
     /// Task rows only: ask the cluster to cancel the task. The row name is the request line; the
     /// console asks first.
     CancelTask,
+    /// Index rows and the Indices heading: show the shard recoveries of the named index, or of
+    /// every index when the row name is empty. Read-only.
+    ShowRecovery,
     /// Alias chips: narrow the tree to the rows that answer the alias named by the row.
     FilterByAlias,
     /// Alias chips: put the name in the clipboard.
@@ -1554,6 +1557,18 @@ fn target_menu(
                     label.clone(),
                 )),
         );
+        // A closed index has no shards in recovery to show.
+        if !closed {
+            popup = popup.item(
+                PopupMenuItem::new(t!("app.targets.show_recovery"))
+                    .icon(IconName::Eye)
+                    .on_click(op_handler(
+                        menu.clone(),
+                        ConsoleOp::ShowRecovery,
+                        label.clone(),
+                    )),
+            );
+        }
     }
     if folder == Folder::Aliases {
         return popup.separator().item(
@@ -1630,12 +1645,23 @@ fn target_menu(
 
 /// The right-click menu of the Indices heading: the one place an index can be created from.
 fn indices_heading_menu(popup: PopupMenu, writes_allowed: bool, menu: ConsoleMenu) -> PopupMenu {
-    popup.item(
-        PopupMenuItem::new(t!("app.targets.create_index"))
-            .icon(IconName::Plus)
-            .disabled(!writes_allowed)
-            .on_click(op_handler(menu, ConsoleOp::CreateIndex, String::new())),
-    )
+    popup
+        .item(
+            PopupMenuItem::new(t!("app.targets.create_index"))
+                .icon(IconName::Plus)
+                .disabled(!writes_allowed)
+                .on_click(op_handler(
+                    menu.clone(),
+                    ConsoleOp::CreateIndex,
+                    String::new(),
+                )),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(t!("app.targets.show_recovery_all"))
+                .icon(IconName::Eye)
+                .on_click(op_handler(menu, ConsoleOp::ShowRecovery, String::new())),
+        )
 }
 
 impl ListDelegate for Targets {
@@ -3229,6 +3255,7 @@ mod tests {
             ConsoleOp::ShowSettings,
             ConsoleOp::ShowTemplate,
             ConsoleOp::ShowTask,
+            ConsoleOp::ShowRecovery,
             ConsoleOp::FilterByAlias,
             ConsoleOp::CopyName,
         ] {
