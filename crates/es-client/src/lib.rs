@@ -14,6 +14,7 @@ mod hits;
 pub mod manage;
 mod meta;
 pub mod monitoring;
+pub mod monitoring_alerts;
 pub mod monitoring_history;
 pub mod profile;
 pub mod saved;
