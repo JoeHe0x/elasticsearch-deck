@@ -764,3 +764,26 @@ hide or reshape `_nodes/stats`; a real large cluster and the UI at that size.
   `es-dsl-core`). Licence, maintenance and size are not yet checked for any of them.
 - **Hand-off wording.** A gate that could not run (missing tool, platform limit) is reported as
   skipped, never as passed.
+
+## GPUI Kit 1.1.0: doc re-check
+
+The workspace is pinned at `gpui-kit = "=1.1.0"`, released 2026-12-21. The notes come from
+`gh release view v1.1.0 -R longbridge/gpui-kit`; the 1.1 sources were not read. The notes state there are no breaking
+changes for 1.0 code, and `es-deck` needed no source change. The lockfile moves GPUI Fast from 0.1.23 to 0.1.24 and
+drops `xim-ctext`, `xim-parser` and `zed-xim`.
+
+Changes that can reach this app without a code change:
+
+- Input: IME composition commits on blur, and caret popups stay inside the window. Both touch the open M0 IME item
+  (item 1 in `CLAUDE.md`); that item stays Not verified until it is tried with a real IME.
+- Dialog: Enter goes to the focused control first. This can change which button an Enter press reaches in the danger
+  confirmation dialog; check it by hand.
+- Table, List and Tree gain multiple selection and Table opens the row menu with Shift+F10; neither is wired up here.
+- Every labelled component exposes `accessibility_id`. Not used yet.
+
+Verification: `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
+`cargo test --workspace` run in parallel failed a different `es-deck` UI test on each of two runs
+(`shard_recovery_is_read_and_shown_read_only`, `show_template_reads_one_template_and_shows_it`,
+`monitoring_samples_while_the_page_is_open_and_running`); the first two pass alone, and
+`cargo test -p es-deck --bin es-deck -- --test-threads=1` passes 366 of 366. Whether 1.0.0 shows the same flakiness
+was not checked. Nothing was run on a real display, and the Linux `xim-*` removal was not exercised.
